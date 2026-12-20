@@ -4,9 +4,9 @@
     "net11.0": {
       "Lumoin.Base": {
         "type": "Direct",
-        "requested": "[0.0.15, )",
-        "resolved": "0.0.15",
-        "contentHash": "OQyV4xge7DR+EGO0P8k+Qdzk56qhpPlONLny0uYuPGuwDROWNZZguE5Y1j7Ut1gF/cmiIkeJPJLz5lJ+5Kplig=="
+        "requested": "[0.0.16, )",
+        "resolved": "0.0.16",
+        "contentHash": "KRdAPr6YNM4Zq3x7iBf1h2NCajpj35h5pJq0/O0lab59eqT+ZvhQMM4M5i6XoBPRJ2vg/amYyZyHd3ABkcW8zA=="
       },
       "Microsoft.CodeAnalysis.BannedApiAnalyzers": {
         "type": "Direct",
@@ -16,9 +16,9 @@
       },
       "Microsoft.NET.ILLink.Tasks": {
         "type": "Direct",
-        "requested": "[11.0.0, )",
-        "resolved": "11.0.0",
-        "contentHash": "gK2aq4XvChj5kvozpPHrkfKkr7zc5Z4xoTrJb4GPZzDEPMlCk0TX632bwY3LsWcX2UVcVRQBBGzsBGC2lq6YhA=="
+        "requested": "[11.0.1, )",
+        "resolved": "11.0.1",
+        "contentHash": "ip8/LkbVXCEuHXMQnySmDfEk0ggxwmpE91sv5gyiDr0V9YHocO2Sy0GqrT6RYunyuIMpIjse5To5t3mom8NtSg=="
       },
       "Microsoft.Sbom.Targets": {
         "type": "Direct",

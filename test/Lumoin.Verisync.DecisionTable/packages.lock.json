@@ -17,14 +17,14 @@
       "lumoin.verisync.core": {
         "type": "Project",
         "dependencies": {
-          "Lumoin.Base": "[0.0.15, )"
+          "Lumoin.Base": "[0.0.16, )"
         }
       },
       "Lumoin.Base": {
         "type": "CentralTransitive",
-        "requested": "[0.0.15, )",
-        "resolved": "0.0.15",
-        "contentHash": "OQyV4xge7DR+EGO0P8k+Qdzk56qhpPlONLny0uYuPGuwDROWNZZguE5Y1j7Ut1gF/cmiIkeJPJLz5lJ+5Kplig=="
+        "requested": "[0.0.16, )",
+        "resolved": "0.0.16",
+        "contentHash": "KRdAPr6YNM4Zq3x7iBf1h2NCajpj35h5pJq0/O0lab59eqT+ZvhQMM4M5i6XoBPRJ2vg/amYyZyHd3ABkcW8zA=="
       }
     }
   }

@@ -181,6 +181,13 @@ public sealed class QuePaxaVersionedRunner<TValue>
     /// faulted nothing is promised, so there is nothing a second flag could say.
     /// </para>
     /// <para>
+    /// A <see cref="LearnDurability.Durable"/> learn faulted by a failed write stands adopted in memory
+    /// when it advanced the host, because the record is installed before the write is attempted.
+    /// <see cref="QuePaxaVersionedNode{TValue}.Committed"/> then answers the learned record while the store
+    /// holds the earlier one. The write stays owed on the node, and a fresh runner over it makes that write
+    /// at its first gate, as <see cref="RunAsync"/> describes.
+    /// </para>
+    /// <para>
     /// A record of another chain faults this call with the host's own refusal and leaves the loop serving,
     /// exactly as a declined request does at <see cref="RecordAsync"/>. The refusal is a fault rather than a
     /// value the result carries, because the result reports adoption and a caller told <see langword="false"/>
@@ -330,6 +337,21 @@ public sealed class QuePaxaVersionedRunner<TValue>
     /// the writer is completed so later producers fail fast, and the exception then propagates out —
     /// the fail-closed posture the sibling loops share, since a host whose durable store is gone cannot
     /// keep promising state it may lose.
+    /// </para>
+    /// <para>
+    /// The returned task is the signal a host reads for the end of its loop. It completes when the queue
+    /// has drained after <see cref="Complete"/>, is cancelled when the runner's token stopped the loop, and
+    /// faults with the exception that ended the loop, which for a failed write is the persist delegate's
+    /// own. A host that neither awaits the task nor reads its status has no other notice until a later
+    /// call faults.
+    /// </para>
+    /// <para>
+    /// After a failed write the node holds in memory what the store does not, and the node's open reads
+    /// answer from memory. A host restarts by building a fresh runner over the same node and running its
+    /// loop. The owed write is made at the first gate that runs there — a request, a
+    /// <see cref="LearnDurability.Durable"/> learn, <see cref="MakeDurableAsync"/> or
+    /// <see cref="ReadCommittedAsync"/> — and starting the loop is not a gate, so a host that wants its
+    /// state durable before it serves awaits <see cref="MakeDurableAsync"/> first.
     /// </para>
     /// <para>
     /// The once-only guard precedes the claim, so a second call on this runner faults before it can
