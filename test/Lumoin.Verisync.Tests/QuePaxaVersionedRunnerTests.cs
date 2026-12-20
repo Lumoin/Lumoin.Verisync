@@ -954,6 +954,8 @@ internal sealed class QuePaxaVersionedRunnerTests
 
         afterFailure.Complete();
         await afterFailureRun.WaitAsync(Bounded, TestContext.CancellationToken).ConfigureAwait(false);
+
+        Assert.HasCount(1, store.States);
     }
 
 
@@ -1144,6 +1146,99 @@ internal sealed class QuePaxaVersionedRunnerTests
         Assert.AreEqual(TaskStatus.Faulted, learn.Status);
         _ = await Assert.ThrowsExactlyAsync<IOException>(() => run.WaitAsync(Bounded, TestContext.CancellationToken)).ConfigureAwait(false);
         Assert.AreEqual(1, store.Attempts);
+    }
+
+
+    [TestMethod]
+    public async Task AFreshRunnersCheckpointWritesWhatAFailedDurableLearnLeftOwed()
+    {
+        VersionedValue<string> learned = Record(5UL, Third);
+        QuePaxaVersionedNode<string> host = await HostOwingAFailedDurableLearnAsync(learned).ConfigureAwait(false);
+        QuePaxaVersionedRunner<string> afterFailure = new(host);
+        RecordingStore store = new();
+        Task afterFailureRun = afterFailure.RunAsync(store.PersistAsync, TestContext.CancellationToken);
+
+        //The first checkpoint carries the write the failed learn left owed with no further learn, and the second
+        //finds nothing owed because the first advanced the baseline.
+        await afterFailure.MakeDurableAsync(TestContext.CancellationToken).AsTask().WaitAsync(Bounded, TestContext.CancellationToken).ConfigureAwait(false);
+        await afterFailure.MakeDurableAsync(TestContext.CancellationToken).AsTask().WaitAsync(Bounded, TestContext.CancellationToken).ConfigureAwait(false);
+
+        afterFailure.Complete();
+        await afterFailureRun.WaitAsync(Bounded, TestContext.CancellationToken).ConfigureAwait(false);
+
+        Assert.HasCount(1, store.States);
+        Assert.AreSame(learned, store.States[0].Committed);
+    }
+
+
+    [TestMethod]
+    public async Task AFreshRunnersCatchUpReadWritesWhatAFailedDurableLearnLeftOwedBeforeItAnswers()
+    {
+        VersionedValue<string> learned = Record(5UL, Third);
+        QuePaxaVersionedNode<string> host = await HostOwingAFailedDurableLearnAsync(learned).ConfigureAwait(false);
+        QuePaxaVersionedRunner<string> afterFailure = new(host);
+        RecordingStore store = new();
+        Task afterFailureRun = afterFailure.RunAsync(store.PersistAsync, TestContext.CancellationToken);
+
+        VersionedValue<string>? read = await afterFailure.ReadCommittedAsync(TestContext.CancellationToken).AsTask().WaitAsync(Bounded, TestContext.CancellationToken).ConfigureAwait(false);
+
+        Assert.AreSame(learned, read);
+
+        afterFailure.Complete();
+        await afterFailureRun.WaitAsync(Bounded, TestContext.CancellationToken).ConfigureAwait(false);
+
+        Assert.HasCount(1, store.States);
+        Assert.AreSame(learned, store.States[0].Committed);
+    }
+
+
+    [TestMethod]
+    public async Task AFreshRunnersRedeliveredDurableLearnWritesWhatTheFailedOneLeftOwed()
+    {
+        VersionedValue<string> learned = Record(5UL, Third);
+        QuePaxaVersionedNode<string> host = await HostOwingAFailedDurableLearnAsync(learned).ConfigureAwait(false);
+        QuePaxaVersionedRunner<string> afterFailure = new(host);
+        RecordingStore store = new();
+        Task afterFailureRun = afterFailure.RunAsync(store.PersistAsync, TestContext.CancellationToken);
+
+        //The redelivery advances nothing because the failed learn already stands adopted in memory, and it
+        //still runs the gate.
+        Assert.IsFalse(await afterFailure.LearnAsync(learned, LearnDurability.Durable, TestContext.CancellationToken).AsTask().WaitAsync(Bounded, TestContext.CancellationToken).ConfigureAwait(false));
+
+        afterFailure.Complete();
+        await afterFailureRun.WaitAsync(Bounded, TestContext.CancellationToken).ConfigureAwait(false);
+
+        Assert.HasCount(1, store.States);
+        Assert.AreSame(learned, store.States[0].Committed);
+    }
+
+
+    [TestMethod]
+    public async Task AFreshRunnerThatStartsAndDrainsWritesNothingAndLeavesTheWriteOwed()
+    {
+        VersionedValue<string> learned = Record(5UL, Third);
+        QuePaxaVersionedNode<string> host = await HostOwingAFailedDurableLearnAsync(learned).ConfigureAwait(false);
+        QuePaxaVersionedRunner<string> idle = new(host);
+        RecordingStore untouched = new();
+        Task idleRun = idle.RunAsync(untouched.PersistAsync, TestContext.CancellationToken);
+
+        idle.Complete();
+        await idleRun.WaitAsync(Bounded, TestContext.CancellationToken).ConfigureAwait(false);
+
+        Assert.IsEmpty(untouched.States);
+
+        //Starting a loop is not a gate, so the owed write survives a runner that never ran one.
+        QuePaxaVersionedRunner<string> afterIdle = new(host);
+        RecordingStore store = new();
+        Task afterIdleRun = afterIdle.RunAsync(store.PersistAsync, TestContext.CancellationToken);
+
+        await afterIdle.MakeDurableAsync(TestContext.CancellationToken).AsTask().WaitAsync(Bounded, TestContext.CancellationToken).ConfigureAwait(false);
+
+        afterIdle.Complete();
+        await afterIdleRun.WaitAsync(Bounded, TestContext.CancellationToken).ConfigureAwait(false);
+
+        Assert.HasCount(1, store.States);
+        Assert.AreSame(learned, store.States[0].Committed);
     }
 
 
@@ -1918,6 +2013,30 @@ internal sealed class QuePaxaVersionedRunnerTests
 
 
     private static string ReadValue(JsonElement element) => element.GetString()!;
+
+
+    /// <summary>
+    /// Builds a host whose durable learn of <paramref name="learned"/> failed at the store and whose loop ended
+    /// on that failure, which leaves the record adopted in memory and its write owed.
+    /// </summary>
+    /// <param name="learned">The record the failed learn carried, one version past the host's own.</param>
+    /// <returns>The host, released by the ended loop.</returns>
+    private async Task<QuePaxaVersionedNode<string>> HostOwingAFailedDurableLearnAsync(VersionedValue<string> learned)
+    {
+        QuePaxaVersionedNode<string> host = new(Configuration, FirstHost, Record(4UL, Second));
+        QuePaxaVersionedRunner<string> failed = new(host);
+        FailingStore failing = new();
+        Task failedRun = failed.RunAsync(failing.PersistAsync, TestContext.CancellationToken);
+
+        _ = await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+            () => failed.LearnAsync(learned, LearnDurability.Durable, TestContext.CancellationToken).AsTask().WaitAsync(Bounded, TestContext.CancellationToken)).ConfigureAwait(false);
+        _ = await Assert.ThrowsExactlyAsync<IOException>(() => failedRun.WaitAsync(Bounded, TestContext.CancellationToken)).ConfigureAwait(false);
+
+        Assert.AreEqual(1, failing.Attempts);
+        Assert.AreSame(learned, host.Committed);
+
+        return host;
+    }
 
 
     /// <summary>A store that records every state it is asked to persist and completes immediately.</summary>

@@ -1,9 +1,9 @@
 {
     "sdk": {
-        "version": "11.0.100"
+        "version": "11.0.101"
     },
     "msbuild-sdks": {
-        "MSTest.Sdk": "4.5.2"
+        "MSTest.Sdk": "4.5.3"
     },
     "test": {
         "runner": "Microsoft.Testing.Platform"

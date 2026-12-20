@@ -77,8 +77,11 @@ namespace Lumoin.Verisync.Core;
 /// <see cref="ToState"/> refuse rather than interleaving with it; the runner's own producers are the
 /// sequenced paths there. <see cref="Committed"/>, <see cref="LiveVersion"/>, <see cref="Serves"/>,
 /// <see cref="Instance"/> and <see cref="Recorder"/> stay open, because each answers from one read of one
-/// reference and an off-loop reader therefore sees a stale answer but never a torn one;
-/// <see cref="QuePaxaVersionedRunner{TValue}.ReadCommittedAsync"/> is the sequenced read.
+/// reference and an off-loop reader therefore sees a stale answer but never a torn one. Each answers from
+/// memory, which runs ahead of the store from a change until the write that makes that change durable. For
+/// a <see cref="LearnDurability.InMemory"/> learn that is the next write the gate makes, and for a change
+/// whose write failed it is the first write that succeeds afterwards.
+/// <see cref="QuePaxaVersionedRunner{TValue}.ReadCommittedAsync"/> is the sequenced read and the durable one.
 /// <see cref="ToState"/> is not among them because a snapshot pairs two references a learn replaces in
 /// two stores, which is the one composite read on this surface.
 /// </para>
@@ -229,6 +232,13 @@ public sealed class QuePaxaVersionedNode<TValue>
     public QuePaxaLeaderSchedule LeaderSchedule { get; private set; }
 
     /// <summary>The committed record this host has learned, or <see langword="null"/> when it has learned none.</summary>
+    /// <remarks>
+    /// This is the record held in memory, which the store does not necessarily hold. It runs ahead of the
+    /// store after a <see cref="LearnDurability.InMemory"/> learn until the next write, and after a learn
+    /// whose write failed until a later write succeeds.
+    /// <see cref="QuePaxaVersionedRunner{TValue}.ReadCommittedAsync"/> answers the record only once it is
+    /// durable, and is the read for a host that reports or republishes what it holds.
+    /// </remarks>
     public VersionedValue<TValue>? Committed
     {
         get;
@@ -241,6 +251,7 @@ public sealed class QuePaxaVersionedNode<TValue>
 
     /// <summary>The one version this host serves, which is the one after the committed record's.</summary>
     /// <exception cref="ConsensusRefusedException">Thrown if the committed record is at <see cref="RegisterVersion.MaxValue"/>, so that no version follows it, carrying <see cref="ConsensusRefusal.VersionRangeSpent"/>.</exception>
+    /// <remarks>Derived from <see cref="Committed"/>, and therefore ahead of the store whenever that record is.</remarks>
     public RegisterVersion LiveVersion => LiveVersionFor(Committed);
 
     /// <summary>
@@ -253,7 +264,8 @@ public sealed class QuePaxaVersionedNode<TValue>
     /// pair them that way: a learn replaces the record and then the derived memos, so separate reads can pair
     /// a new record with an old membership. This is the pairing-safe read, on the rule
     /// <see cref="QuePaxaVersionedRegister{TValue}.Instance"/> exists for one layer up, and it stays open off
-    /// the loop for the reason <see cref="Committed"/> does.
+    /// the loop for the reason <see cref="Committed"/> does. It answers from memory as that property does,
+    /// and is ahead of the store whenever that record is.
     /// </remarks>
     public RegisterInstance Instance
     {
