@@ -165,7 +165,8 @@ jobs:
     # bound is cooperative: when it passes, the harness cancels the token the test was
     # given. The other mode blocks two pool threads for every running test.
     - name: Write the test harness configuration
-      run: echo "{ \"mstest\": { \"timeout\": { \"test\": ${TEST_TIMEOUT_MILLISECONDS}, \"useCooperativeCancellation\": true } } }" > "${RUNNER_TEMP}/verisync.testconfig.json"
+      run: |
+        echo "{ \"mstest\": { \"timeout\": { \"test\": ${TEST_TIMEOUT_MILLISECONDS}, \"useCooperativeCancellation\": true } } }" > "${RUNNER_TEMP}/verisync.testconfig.json"
       shell: bash
 
     # dotnet-coverage runs the test binary as a child process and records cobertura
