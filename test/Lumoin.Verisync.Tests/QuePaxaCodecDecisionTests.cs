@@ -36,8 +36,6 @@ internal sealed class QuePaxaCodecDecisionTests
     /// </summary>
     private const int StepsToExhaustion = 1024;
 
-    private static TimeSpan ProposalTimeout { get; } = TimeSpan.FromSeconds(30);
-
 
     public TestContext TestContext { get; set; } = null!;
 
@@ -127,9 +125,9 @@ internal sealed class QuePaxaCodecDecisionTests
     }
 
 
-    private static async Task<QuePaxaOutcome<TValue>> AwaitProposalAsync<TValue>(Task<QuePaxaOutcome<TValue>> proposal)
+    private async Task<QuePaxaOutcome<TValue>> AwaitProposalAsync<TValue>(Task<QuePaxaOutcome<TValue>> proposal)
     {
-        return await proposal.WaitAsync(ProposalTimeout).ConfigureAwait(false);
+        return await proposal.WaitAsync(TestContext.CancellationToken).ConfigureAwait(false);
     }
 
 

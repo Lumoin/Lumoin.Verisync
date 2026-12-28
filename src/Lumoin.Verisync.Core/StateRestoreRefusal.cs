@@ -7,7 +7,7 @@ namespace Lumoin.Verisync.Core;
 /// <para>
 /// A restore reads one snapshot and refuses every state its protocol cannot hold. Which rule fired is
 /// operationally different information, because the answers lead to different acts: a snapshot whose parts
-/// disagree is a torn write and the store is restored from elsewhere, a snapshot naming another chain is an
+/// disagree is a torn write and the store no longer holds what the host answered from, a snapshot naming another chain is an
 /// operator's filing mistake and the host is re-provisioned, and a snapshot whose shape no transition
 /// produces is a store that was written by something other than this library. Recovering that from exception
 /// prose makes a consumer pin sentences, which a reword breaks while the behaviour stands.
@@ -96,5 +96,20 @@ public enum StateRestoreRefusal
     RaftLogTermsDecrease = 21,
 
     /// <summary>The Raft node's stored last log term stands above its stored current term.</summary>
-    RaftLastLogTermAboveCurrentTerm = 22
+    RaftLastLogTermAboveCurrentTerm = 22,
+
+    /// <summary>The host's recorder carries a proposal whose record is not written at the version the host serves, which is a proposal of another instance.</summary>
+    HostProposalVersionMismatch = 23,
+
+    /// <summary>The host's recorder carries a proposal whose record names a chain other than the genesis membership it was given.</summary>
+    HostProposalForeignChain = 24,
+
+    /// <summary>The acceptor stands promised to a fast ballot above the initial one under the zero accepted ballot, although only an accept raises a promise to such a ballot.</summary>
+    AcceptorFastPromiseWithoutAcceptedBallot = 25,
+
+    /// <summary>
+    /// The host's recorder carries a proposal whose key is owned by a proposer other than the writer, epoch and
+    /// lane its record names, although a proposal is stamped with both from one lane.
+    /// </summary>
+    HostProposalProposerMismatch = 26
 }

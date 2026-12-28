@@ -19,4 +19,4 @@ namespace Lumoin.Verisync.Core;
 /// span, because that per-dot entry is the load-bearing witness the stale-replay detector and invariant TC read;
 /// over-coalescing would fabricate witnesses.
 /// </remarks>
-public sealed record RgaTranslationSpan(ImmutableArray<byte> DroppedReplica, int FromCounter, int ToCounter, DotState Target);
+public sealed record RgaTranslationSpan(ImmutableArray<byte> DroppedReplica, long FromCounter, long ToCounter, DotState Target);

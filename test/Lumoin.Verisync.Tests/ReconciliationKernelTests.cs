@@ -111,8 +111,12 @@ internal sealed class ReconciliationKernelTests
         encoder.Add(A1);
         _ = encoder.ProduceNext();
 
-        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => encoder.SymbolAt(-1));
-        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => encoder.SymbolAt(1));
+        foreach(int index in new[] { -1, 1 })
+        {
+            ArgumentOutOfRangeException exception = Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => encoder.SymbolAt(index));
+            Assert.AreEqual("index", exception.ParamName);
+            Assert.StartsWith("The symbol index must be within the produced range.", exception.Message);
+        }
     }
 
 
@@ -350,7 +354,7 @@ internal sealed class ReconciliationKernelTests
     [TestMethod]
     public void DecoderAbsorbValidationAndPostCompletionAbsorb()
     {
-        using ReconciliationDecoder decoder = new(StructuralContract, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+        using ReconciliationDecoder decoder = new(StructuralContract, ReconciliationTestLimits.MaxAbsorbedSymbols, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
 
         Assert.ThrowsExactly<ArgumentNullException>(() => decoder.Absorb(null!));
         Assert.ThrowsExactly<ArgumentException>(() => decoder.Absorb(new ReconciliationSymbol(new byte[4], new byte[8])));
@@ -390,7 +394,7 @@ internal sealed class ReconciliationKernelTests
         byte[] checksumBytes = new byte[contract.ChecksumWidth];
         ReconciliationChecksum.Write(checksum, checksumBytes);
 
-        using ReconciliationDecoder decoder = new(contract, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+        using ReconciliationDecoder decoder = new(contract, ReconciliationTestLimits.MaxAbsorbedSymbols, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
         decoder.Absorb(new ReconciliationSymbol((byte[])w2.Clone(), (byte[])checksumBytes.Clone()));
         decoder.Absorb(new ReconciliationSymbol((byte[])w2.Clone(), (byte[])checksumBytes.Clone()));
 
@@ -437,7 +441,7 @@ internal sealed class ReconciliationKernelTests
         twoItems.Add(collidingY);
         using ReconciliationEncoder emptyWellKnown = new(toyWellKnown, ReconciliationInjectivityEnforcement.None, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
 
-        using ReconciliationDecoder unkeyed = new(toyWellKnown, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+        using ReconciliationDecoder unkeyed = new(toyWellKnown, ReconciliationTestLimits.MaxAbsorbedSymbols, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
         unkeyed.Absorb(twoItems.ProduceNext().Combine(emptyWellKnown.ProduceNext()));
 
         Assert.IsTrue(unkeyed.IsComplete);
@@ -451,7 +455,7 @@ internal sealed class ReconciliationKernelTests
         twoItemsSecret.Add(collidingY);
         using ReconciliationEncoder emptySecret = new(toySecret, ReconciliationInjectivityEnforcement.None, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
 
-        using ReconciliationDecoder keyed = new(toySecret, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+        using ReconciliationDecoder keyed = new(toySecret, ReconciliationTestLimits.MaxAbsorbedSymbols, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
         keyed.Absorb(twoItemsSecret.ProduceNext().Combine(emptySecret.ProduceNext()));
 
         Assert.IsFalse(keyed.IsComplete);
@@ -495,7 +499,7 @@ internal sealed class ReconciliationKernelTests
 
         using ReconciliationEncoder encoderLeft = LoadEncoder(contract, mergedLeftItems);
         using ReconciliationEncoder encoderRight = LoadEncoder(contract, mergedRightItems);
-        using ReconciliationDecoder decoder = new(contract, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+        using ReconciliationDecoder decoder = new(contract, ReconciliationTestLimits.MaxAbsorbedSymbols, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
         decoder.Absorb(encoderLeft.ProduceNext().Combine(encoderRight.ProduceNext()));
 
         Assert.IsTrue(decoder.IsComplete);
@@ -508,7 +512,7 @@ internal sealed class ReconciliationKernelTests
     {
         using ReconciliationEncoder left = LoadEncoder(contract, leftItems);
         using ReconciliationEncoder right = LoadEncoder(contract, rightItems);
-        using ReconciliationDecoder decoder = new(contract, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+        using ReconciliationDecoder decoder = new(contract, ReconciliationTestLimits.MaxAbsorbedSymbols, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
 
         int cap = 100 + (20 * (leftItems.Length + rightItems.Length));
         for(int n = 0; n < cap && !decoder.IsComplete; n++)
@@ -696,11 +700,57 @@ internal sealed class ReconciliationKernelTests
     [TestMethod]
     public void AbsorbAfterDisposeThrowsTheDecodersOwnObjectDisposedException()
     {
-        ReconciliationDecoder decoder = new(StructuralContract, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+        ReconciliationDecoder decoder = new(StructuralContract, ReconciliationTestLimits.MaxAbsorbedSymbols, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
         decoder.Dispose();
 
         ObjectDisposedException refusal = Assert.ThrowsExactly<ObjectDisposedException>(
             () => decoder.Absorb(new ReconciliationSymbol(new byte[8], new byte[8])));
+
+        Assert.AreEqual(typeof(ReconciliationDecoder).ToString(), refusal.ObjectName);
+    }
+
+
+    /// <summary>A disposed decoder refuses a null symbol as disposed, ahead of the refusal of the argument.</summary>
+    [TestMethod]
+    public void ADisposedDecoderRefusesANullSymbolAsDisposed()
+    {
+        ReconciliationDecoder decoder = new(StructuralContract, ReconciliationTestLimits.MaxAbsorbedSymbols, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+        decoder.Dispose();
+
+        ObjectDisposedException refusal = Assert.ThrowsExactly<ObjectDisposedException>(() => decoder.Absorb(null!));
+
+        Assert.AreEqual(typeof(ReconciliationDecoder).ToString(), refusal.ObjectName);
+    }
+
+
+    /// <summary>
+    /// A history that never adds a present item nor removes an absent one ends under debug assertion in the stream of
+    /// the set it leaves: the two symbols compared are equal. A failed debug assertion ends the test host in a Debug
+    /// build, and a Release build has no such assertion.
+    /// </summary>
+    [TestMethod]
+    public void ALegalHistoryUnderDebugAssertionRaisesNothing()
+    {
+        using ReconciliationEncoder encoder = new(StructuralContract, ReconciliationInjectivityEnforcement.DebugAssert, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+        using ReconciliationEncoder expected = new(StructuralContract, ReconciliationInjectivityEnforcement.None, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+
+        encoder.Add(A1);
+        encoder.Remove(A1);
+        encoder.Add(A1);
+        expected.Add(A1);
+
+        Assert.AreEqual(expected.ProduceNext(), encoder.ProduceNext());
+    }
+
+
+    /// <summary>Reading the decoded items of a disposed decoder throws, naming the decoder.</summary>
+    [TestMethod]
+    public void DecodedItemsAfterDisposeThrowsObjectDisposedException()
+    {
+        ReconciliationDecoder decoder = new(StructuralContract, ReconciliationTestLimits.MaxAbsorbedSymbols, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+        decoder.Dispose();
+
+        ObjectDisposedException refusal = Assert.ThrowsExactly<ObjectDisposedException>(() => _ = decoder.DecodedItems);
 
         Assert.AreEqual(typeof(ReconciliationDecoder).ToString(), refusal.ObjectName);
     }
@@ -758,7 +808,7 @@ internal sealed class ReconciliationKernelTests
     public void DecoderConstructorRejectsNullContract()
     {
         ArgumentNullException refusal = Assert.ThrowsExactly<ArgumentNullException>(
-            () => new ReconciliationDecoder(null!, BaseMemoryPool.Shared, ReconciliationCapacityHint.None));
+            () => new ReconciliationDecoder(null!, ReconciliationTestLimits.MaxAbsorbedSymbols, BaseMemoryPool.Shared, ReconciliationCapacityHint.None));
 
         Assert.AreEqual("contract", refusal.ParamName);
     }

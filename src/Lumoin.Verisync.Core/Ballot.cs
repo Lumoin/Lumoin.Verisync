@@ -11,6 +11,12 @@ namespace Lumoin.Verisync.Core;
 /// Ballots are ordered by round first and by proposer second, so two proposers that pick the same round
 /// still produce distinct, totally ordered ballots. This total order is what lets acceptors reject stale
 /// proposals and lets a higher ballot supersede a lower one.
+/// <para>
+/// A ballot belongs to one change and carries one value. The library allocates none, so the caller never
+/// builds the same round and proposer for two changes, restarts of the proposing process included. It either
+/// makes a round durable before it prepares at it, or takes a fresh proposer identity for each lifetime of
+/// that process.
+/// </para>
 /// </remarks>
 [DebuggerDisplay("Ballot({Round}, {Proposer})")]
 public readonly record struct Ballot: IComparable<Ballot>
@@ -32,12 +38,29 @@ public readonly record struct Ballot: IComparable<Ballot>
     }
 
 
-    /// <summary>The proposer's monotonically increasing round number.</summary>
-    public int Round { get; init; }
+    /// <summary>
+    /// The proposer's monotonically increasing round number, which is zero only in the zero ballot.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">Thrown if the assigned round is less than one.</exception>
+    public int Round
+    {
+        get;
+        init
+        {
+            ArgumentOutOfRangeException.ThrowIfLessThan(value, 1);
+            field = value;
+        }
+    }
 
 
     /// <summary>The replica that issued the ballot.</summary>
     public ReplicaId Proposer { get; init; }
+
+
+    /// <summary>
+    /// Whether this is the zero ballot, the default value, which names no round and which no proposer may use.
+    /// </summary>
+    public bool IsZero => Round == 0;
 
 
     /// <inheritdoc/>

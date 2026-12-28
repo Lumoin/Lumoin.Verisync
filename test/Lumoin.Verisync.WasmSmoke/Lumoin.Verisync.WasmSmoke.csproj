@@ -20,6 +20,26 @@
     <RestorePackagesWithLockFile>false</RestorePackagesWithLockFile>
   </PropertyGroup>
 
+  <!-- An ahead-of-time publish has output and intermediate directories of its own, so it and an
+       interpreted publish never reuse each other's native build or bundle. -->
+  <PropertyGroup Condition="'$(RunAOTCompilation)' == 'true'">
+    <OutputPath>bin/aot/$(Configuration)/</OutputPath>
+    <IntermediateOutputPath>obj/aot/$(Configuration)/</IntermediateOutputPath>
+  </PropertyGroup>
+
+  <!-- The libraries are rooted whole, so the publish analyses and compiles every member and not only
+       those the program reaches. The analysis warnings are on, and each is reported by itself. -->
+  <PropertyGroup>
+    <SuppressTrimAnalysisWarnings>false</SuppressTrimAnalysisWarnings>
+    <TrimmerSingleWarn>false</TrimmerSingleWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <TrimmerRootAssembly Include="Lumoin.Verisync.Core" />
+    <TrimmerRootAssembly Include="Lumoin.Verisync.Json" />
+    <TrimmerRootAssembly Include="Lumoin.Verisync.Cbor" />
+  </ItemGroup>
+
   <ItemGroup>
     <ProjectReference Include="../../src/Lumoin.Verisync.Core/Lumoin.Verisync.Core.csproj" />
     <ProjectReference Include="../../src/Lumoin.Verisync.Json/Lumoin.Verisync.Json.csproj" />

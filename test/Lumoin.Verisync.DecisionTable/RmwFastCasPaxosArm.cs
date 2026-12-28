@@ -199,7 +199,7 @@ internal static class RmwFastCasPaxosArm
 
         HedgedFastWriteOutcome hedged = await writerClient.TryWriteAsync(FastBallot.InitialFast(), blind, CancellationToken.None).ConfigureAwait(false);
 
-        //The continuation resumes inline on the pump's thread at the instant the last reply landed, so this
+        //The continuation resumes inline on the pump's thread at the instant the settling reply landed, so this
         //reads the shipped gather's own instant rather than the instant the pump next happens to look.
         state.Activated = hedged.Activated;
         state.AddedWaitMicroseconds = VirtualTimePump.ToMicroseconds(hedged.Delay);

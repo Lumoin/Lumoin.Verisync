@@ -15,4 +15,4 @@ namespace Lumoin.Verisync.Core;
 /// </para>
 /// </remarks>
 [DebuggerDisplay("{Replica}@{Counter}")]
-public sealed record Dot(ReplicaId Replica, int Counter);
+public sealed record Dot(ReplicaId Replica, long Counter);

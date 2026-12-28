@@ -23,5 +23,8 @@ namespace Lumoin.Verisync.Core;
 /// throws — a rejected item leaks nothing.
 /// </param>
 /// <returns>The decoded item, valid only until the reader disposes <paramref name="lease"/>.</returns>
-/// <exception cref="InvalidOperationException">Thrown when the item is truncated or a field length reaches past the frame bounds.</exception>
+/// <exception cref="PeerProtocolException">
+/// Thrown with <see cref="PeerProtocolViolation.MalformedItemStreamFrame"/> when the item is truncated or a field
+/// length reaches past the frame bounds.
+/// </exception>
 public delegate TItem DecodeItemDelegate<TItem>(ref SequenceReader<byte> reader, MemoryPool<byte> pool, out IDisposable? lease);

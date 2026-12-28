@@ -263,6 +263,46 @@ public sealed class ReconciliationCellBuffer: IDisposable
 
 
     /// <summary>
+    /// Copies consecutive cells out as coded symbols, each one <see cref="SumWidth"/> bytes of sum followed by
+    /// <see cref="ChecksumWidth"/> bytes of checksum. Every argument is checked before anything is written.
+    /// </summary>
+    /// <param name="startIndex">The index of the first cell; from zero through <see cref="Count"/>.</param>
+    /// <param name="count">The number of cells, none past <see cref="Count"/>.</param>
+    /// <param name="destination">The memory the symbols are written to, from its start. What is left over is not written.</param>
+    /// <exception cref="ObjectDisposedException">Thrown when the buffer has been disposed.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">Thrown when <paramref name="startIndex"/> or <paramref name="count"/> reaches outside the appended range.</exception>
+    /// <exception cref="ArgumentException">Thrown when <paramref name="destination"/> is too short for the symbols.</exception>
+    internal void CopySymbolsTo(int startIndex, int count, Span<byte> destination)
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+
+        if(startIndex < 0 || startIndex > Count)
+        {
+            throw new ArgumentOutOfRangeException(nameof(startIndex), startIndex, "The first symbol must be within the produced range.");
+        }
+
+        if(count < 0 || count > Count - startIndex)
+        {
+            throw new ArgumentOutOfRangeException(nameof(count), count, "The symbols must be within the produced range.");
+        }
+
+        //The product is taken in 64 bits, because the sums and the checksums each fit one array but may not do so together.
+        int symbolWidth = SumWidth + ChecksumWidth;
+        if(destination.Length < (long)count * symbolWidth)
+        {
+            throw new ArgumentException($"The destination must hold {count} symbols of {symbolWidth} bytes.", nameof(destination));
+        }
+
+        for(int i = 0; i < count; i++)
+        {
+            Span<byte> symbol = destination.Slice(i * symbolWidth, symbolWidth);
+            SumAt(startIndex + i).CopyTo(symbol);
+            ChecksumAt(startIndex + i).CopyTo(symbol[SumWidth..]);
+        }
+    }
+
+
+    /// <summary>
     /// Clears and disposes both rented backings, returning the rentals to the pool when one was injected. The
     /// call is idempotent; after it, <see cref="Append"/>, <see cref="SumAt(int)"/>, and
     /// <see cref="ChecksumAt(int)"/> throw <see cref="ObjectDisposedException"/>. The injected pool, if any, is

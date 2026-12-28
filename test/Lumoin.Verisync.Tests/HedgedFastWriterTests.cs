@@ -145,6 +145,32 @@ internal sealed class HedgedFastWriterTests
 
 
     /// <summary>
+    /// The zero ballot is refused before the hedging delay starts, so a delayed writer faults at once and no
+    /// acceptor is reached. The same writer accepts the initial fast ballot.
+    /// </summary>
+    [TestMethod]
+    public async Task TheZeroBallotIsRejectedBeforeTheHedgingDelayStarts()
+    {
+        SimulatedCluster<int> cluster = new(3);
+        FakeTimeProvider clock = new();
+        HedgedFastWriter<int> writer = new(cluster.CreateProposer(), Schedule(BaseDelay), R2, clock);
+
+        Task<HedgedFastWriteOutcome> refused = writer.TryWriteAsync(FastBallot.Zero, default, TestContext.CancellationToken);
+
+        Assert.IsTrue(refused.IsCompleted);
+        ArgumentException refusal = await Assert.ThrowsExactlyAsync<ArgumentException>(() => refused).ConfigureAwait(false);
+        Assert.AreEqual("fastBallot", refusal.ParamName);
+        Assert.AreSame(FastAcceptor<int>.Initial, cluster.Node(0).Acceptor);
+
+        Task<HedgedFastWriteOutcome> pending = writer.TryWriteAsync(FastBallot.InitialFast(), default, TestContext.CancellationToken);
+        clock.Advance(BaseDelay);
+        HedgedFastWriteOutcome outcome = await pending.ConfigureAwait(false);
+
+        Assert.IsTrue(outcome.IsCommitted);
+    }
+
+
+    /// <summary>
     /// The constructor's null-guard on the schedule rejects a null <see cref="HedgingSchedule"/> with
     /// <see cref="ArgumentNullException"/> naming the "schedule" parameter, before ever consulting it.
     /// </summary>

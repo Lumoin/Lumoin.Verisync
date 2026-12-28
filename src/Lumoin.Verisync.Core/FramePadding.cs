@@ -106,30 +106,63 @@ public sealed class FramePadding
     /// </summary>
     /// <param name="payloadLength">The real serialized payload length in bytes.</param>
     /// <returns>The padded payload length in bytes, a bucket size.</returns>
-    /// <exception cref="ArgumentOutOfRangeException">Thrown if <paramref name="payloadLength"/> is negative.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// Thrown if <paramref name="payloadLength"/> is negative, or if the bucket that would hold it is larger than
+    /// <see cref="int.MaxValue"/>.
+    /// </exception>
     public int PaddedLength(int payloadLength)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(payloadLength);
+        long padded = BucketLength(payloadLength);
+        if(padded > int.MaxValue)
+        {
+            throw new ArgumentOutOfRangeException(nameof(payloadLength), payloadLength, "The bucket holding this payload is larger than the largest frame length.");
+        }
 
+        return (int)padded;
+    }
+
+
+    /// <summary>The largest real payload whose bucket is within a frame length, or -1 when no bucket is.</summary>
+    /// <param name="maxFrameLength">The largest padded length allowed, in bytes; at least one.</param>
+    /// <returns>The payload length in bytes, or -1.</returns>
+    internal int MaxPayloadLength(int maxFrameLength)
+    {
+        int multiples = maxFrameLength / MinimumBucket;
+        if(multiples == 0)
+        {
+            return -1;
+        }
+
+        if(DoublesEachStep)
+        {
+            multiples = 1 << BitOperations.Log2((uint)multiples);
+        }
+
+        return (MinimumBucket * multiples) - InnerLengthPrefixLength;
+    }
+
+
+    /// <summary>The bucket that holds a payload, which can be longer than any frame.</summary>
+    /// <param name="payloadLength">The real payload length in bytes; not negative.</param>
+    /// <returns>The bucket size in bytes.</returns>
+    internal long BucketLength(long payloadLength)
+    {
         //The inner length prefix shares the bucket with the real payload, so this is the quantity to round up.
-        int required = payloadLength + InnerLengthPrefixLength;
+        //The arithmetic is in 64 bits because the sum and the bucket can both exceed an int.
+        long required = payloadLength + InnerLengthPrefixLength;
         if(required <= MinimumBucket)
         {
             return MinimumBucket;
         }
 
+        //The number of minimum buckets covering the requirement, rounded up to a power of two when the ladder
+        //doubles.
+        long multiples = (required + MinimumBucket - 1) / MinimumBucket;
         if(DoublesEachStep)
         {
-            //Smallest power-of-two multiple of MinimumBucket at or above the requirement: scale the minimum
-            //by the next power of two that covers the ratio. RoundUpToPowerOf2 of the ceiling ratio gives it.
-            uint ratio = (uint)((required + MinimumBucket - 1) / MinimumBucket);
-            uint factor = BitOperations.RoundUpToPowerOf2(ratio);
-
-            return MinimumBucket * (int)factor;
+            multiples = (long)BitOperations.RoundUpToPowerOf2((ulong)multiples);
         }
-
-        //Smallest fixed multiple of MinimumBucket at or above the requirement.
-        int multiples = (required + MinimumBucket - 1) / MinimumBucket;
 
         return MinimumBucket * multiples;
     }

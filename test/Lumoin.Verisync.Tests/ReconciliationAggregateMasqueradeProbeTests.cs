@@ -45,7 +45,7 @@ internal sealed class ReconciliationAggregateMasqueradeProbeTests
         //Absorb a fixed prefix rather than stopping at completion: phantoms injected mid-decode corrupt the
         //peel, so IsComplete is not a reliable stop, and more absorbed cells means more degree-two purity
         //checks, which is exactly the peel-count union the finding describes. Over-absorbing is legal.
-        using ReconciliationDecoder decoder = new(WeakWellKnown, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+        using ReconciliationDecoder decoder = new(WeakWellKnown, ReconciliationTestLimits.MaxAbsorbedSymbols, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
         for(int n = 0; n < symbolCount; n++)
         {
             decoder.Absorb(left.ProduceNext().Combine(emptyPeer.ProduceNext()));

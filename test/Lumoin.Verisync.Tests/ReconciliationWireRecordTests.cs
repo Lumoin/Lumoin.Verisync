@@ -1,5 +1,7 @@
 using Lumoin.Verisync.Core;
 using System.Collections.Immutable;
+using System.Globalization;
+using System.Text;
 
 namespace Lumoin.Verisync.Tests;
 
@@ -41,6 +43,37 @@ internal sealed class ReconciliationWireRecordTests
         Assert.IsFalse(offer.Matches(MismatchKeyContract));
         Assert.IsFalse(offer.Matches(new ReconciliationContract(ReconciliationItemDomain.ContentHash, 16, 8, ReconciliationContract.WellKnownChecksumKeyLow, ReconciliationContract.WellKnownChecksumKeyHigh)));
         Assert.IsFalse(offer.Matches(new ReconciliationContract(ReconciliationItemDomain.Structural, 32, 8, ReconciliationContract.WellKnownChecksumKeyLow, ReconciliationContract.WellKnownChecksumKeyHigh)));
+    }
+
+
+    /// <summary>
+    /// The key check is the checksum, under the contract's key, of the public input that names the symbol format, and
+    /// for the well-known key it is the pinned tag.
+    /// </summary>
+    [TestMethod]
+    public void TheKeyCheckIsTheChecksumOfTheInputThatNamesTheSymbolFormat()
+    {
+        byte[] input = Encoding.ASCII.GetBytes("verisync-keyck-" + ReconciliationContract.SymbolFormat.ToString(CultureInfo.InvariantCulture));
+        byte[] expected = new byte[8];
+        ReconciliationChecksum.Write(ReconciliationChecksum.Compute(WellKnownContract.ChecksumKeyLow, WellKnownContract.ChecksumKeyHigh, input), expected);
+
+        ReconciliationOffer offer = ReconciliationOffer.FromContract(WellKnownContract);
+
+        Assert.AreSequenceEqual(expected, offer.KeyCheck.ToArray());
+        Assert.AreSequenceEqual(WellKnownKeyCheck, offer.KeyCheck.ToArray());
+    }
+
+
+    /// <summary>An offer whose key check names another symbol format does not match, under the same key and widths.</summary>
+    [TestMethod]
+    public void AnOfferOfAnotherSymbolFormatDoesNotMatch()
+    {
+        byte[] otherFormat = Encoding.ASCII.GetBytes("verisync-keyck-" + (ReconciliationContract.SymbolFormat + 1).ToString(CultureInfo.InvariantCulture));
+        byte[] keyCheck = new byte[8];
+        ReconciliationChecksum.Write(ReconciliationChecksum.Compute(WellKnownContract.ChecksumKeyLow, WellKnownContract.ChecksumKeyHigh, otherFormat), keyCheck);
+        ReconciliationOffer offer = new(WellKnownContract.ItemDomain, WellKnownContract.ItemWidth, WellKnownContract.ChecksumWidth, keyCheck);
+
+        Assert.IsFalse(offer.Matches(WellKnownContract));
     }
 
 
@@ -103,19 +136,19 @@ internal sealed class ReconciliationWireRecordTests
         byte[] one = [0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18];
         byte[] two = [0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28];
 
-        Assert.ThrowsExactly<ArgumentException>(() => new ReconciliationFetch(default));
-        Assert.ThrowsExactly<ArgumentException>(() => new ReconciliationFetch([]));
-        Assert.ThrowsExactly<ArgumentException>(() => new ReconciliationFetch([ReadOnlyMemory<byte>.Empty]));
-        Assert.ThrowsExactly<ArgumentException>(() => new ReconciliationFetch([one, new byte[4]]));
-        Assert.ThrowsExactly<ArgumentException>(() => new ReconciliationFetch([one, one.ToArray()]));
+        Assert.ThrowsExactly<ArgumentException>(() => new ReconciliationFetch(default, isLast: true));
+        Assert.ThrowsExactly<ArgumentException>(() => new ReconciliationFetch([], isLast: true));
+        Assert.ThrowsExactly<ArgumentException>(() => new ReconciliationFetch([ReadOnlyMemory<byte>.Empty], isLast: true));
+        Assert.ThrowsExactly<ArgumentException>(() => new ReconciliationFetch([one, new byte[4]], isLast: true));
+        Assert.ThrowsExactly<ArgumentException>(() => new ReconciliationFetch([one, one.ToArray()], isLast: true));
 
         //The constructor copies each item, so mutating the source buffer afterwards does not change the record.
         byte[] mutable = [.. one];
-        ReconciliationFetch fetch = new([mutable, two]);
+        ReconciliationFetch fetch = new([mutable, two], isLast: true);
         mutable[0] = 0xFF;
         Assert.AreSequenceEqual(one, fetch.Items[0].ToArray());
 
-        ReconciliationFetch same = new([one.ToArray(), two.ToArray()]);
+        ReconciliationFetch same = new([one.ToArray(), two.ToArray()], isLast: true);
         Assert.AreEqual(fetch, same);
     }
 
@@ -137,16 +170,58 @@ internal sealed class ReconciliationWireRecordTests
         ReconciliationElementEntry<string> differentElement = new(one.ToArray(), "eta");
         Assert.AreNotEqual(entry, differentElement);
 
-        Assert.ThrowsExactly<ArgumentException>(() => new ReconciliationElements<string>(default));
-        Assert.ThrowsExactly<ArgumentException>(() => new ReconciliationElements<string>([]));
-        Assert.ThrowsExactly<ArgumentException>(() => new ReconciliationElements<string>([entry, null!]));
-        Assert.ThrowsExactly<ArgumentException>(() => new ReconciliationElements<string>([entry, new ReconciliationElementEntry<string>(one.ToArray(), "other")]));
-        Assert.ThrowsExactly<ArgumentException>(() => new ReconciliationElements<string>([entry, new ReconciliationElementEntry<string>(new byte[4], "short")]));
+        Assert.ThrowsExactly<ArgumentException>(() => new ReconciliationElements<string>(default, isLast: true));
+        Assert.ThrowsExactly<ArgumentException>(() => new ReconciliationElements<string>([], isLast: true));
+        Assert.ThrowsExactly<ArgumentException>(() => new ReconciliationElements<string>([entry, null!], isLast: true));
+        Assert.ThrowsExactly<ArgumentException>(() => new ReconciliationElements<string>([entry, new ReconciliationElementEntry<string>(one.ToArray(), "other")], isLast: true));
+        Assert.ThrowsExactly<ArgumentException>(() => new ReconciliationElements<string>([entry, new ReconciliationElementEntry<string>(new byte[4], "short")], isLast: true));
 
-        ReconciliationElements<string> elements = new([entry, new ReconciliationElementEntry<string>(two, "eta")]);
-        ReconciliationElements<string> sameElements = new([new ReconciliationElementEntry<string>(one.ToArray(), "zeta"), new ReconciliationElementEntry<string>(two.ToArray(), "eta")]);
+        ReconciliationElements<string> elements = new([entry, new ReconciliationElementEntry<string>(two, "eta")], isLast: true);
+        ReconciliationElements<string> sameElements = new([new ReconciliationElementEntry<string>(one.ToArray(), "zeta"), new ReconciliationElementEntry<string>(two.ToArray(), "eta")], isLast: true);
         Assert.AreEqual(elements, sameElements);
     }
+
+
+    [TestMethod]
+    public void AFetchRejectsADuplicateThatIsNeitherFirstNorAdjacent()
+    {
+        ImmutableArray<ReadOnlyMemory<byte>> items = [Numbered(0), Numbered(1), Numbered(2), Numbered(1), Numbered(3)];
+
+        Assert.ThrowsExactly<ArgumentException>(() => new ReconciliationFetch(items, isLast: true));
+    }
+
+
+    [TestMethod]
+    public void AFetchAcceptsFiftyThousandDistinctItems()
+    {
+        ReconciliationFetch fetch = new([.. Enumerable.Range(0, 50_000).Select(Numbered)], isLast: true);
+
+        Assert.HasCount(50_000, fetch.Items);
+    }
+
+
+    [TestMethod]
+    public void ElementsRejectADuplicateItemThatIsNeitherFirstNorAdjacent()
+    {
+        ImmutableArray<ReconciliationElementEntry<string>> entries = [Entry(0), Entry(1), Entry(2), Entry(1), Entry(3)];
+
+        Assert.ThrowsExactly<ArgumentException>(() => new ReconciliationElements<string>(entries, isLast: true));
+    }
+
+
+    [TestMethod]
+    public void ElementsAcceptFiftyThousandDistinctItems()
+    {
+        ReconciliationElements<string> elements = new([.. Enumerable.Range(0, 50_000).Select(Entry)], isLast: true);
+
+        Assert.HasCount(50_000, elements.Entries);
+    }
+
+
+    private static ReadOnlyMemory<byte> Numbered(int number) => BitConverter.GetBytes((long)number);
+
+
+    private static ReconciliationElementEntry<string> Entry(int number) => new(Numbered(number), "zeta");
 
 
     [TestMethod]
@@ -155,8 +230,8 @@ internal sealed class ReconciliationWireRecordTests
         ReconciliationOffer offer = ReconciliationOffer.FromContract(WellKnownContract);
         ReconciliationSymbolBatch symbols = new(0, [new ReconciliationSymbol(SumEight, ChecksumEight)]);
         ReconciliationDone done = new(6);
-        ReconciliationFetch fetch = new([new byte[8]]);
-        ReconciliationElements<string> elements = new([new ReconciliationElementEntry<string>(new byte[8], "zeta")]);
+        ReconciliationFetch fetch = new([new byte[8]], isLast: true);
+        ReconciliationElements<string> elements = new([new ReconciliationElementEntry<string>(new byte[8], "zeta")], isLast: true);
 
         Assert.ThrowsExactly<ArgumentNullException>(() => ReconciliationEnvelope<string>.ForOffer(null!));
         Assert.ThrowsExactly<ArgumentNullException>(() => ReconciliationEnvelope<string>.ForSymbols(null!));
@@ -198,6 +273,48 @@ internal sealed class ReconciliationWireRecordTests
         Assert.IsNull(elementsEnvelope.Symbols);
         Assert.IsNull(elementsEnvelope.Done);
         Assert.IsNull(elementsEnvelope.Fetch);
+    }
+
+
+    /// <summary>Pins that two fetches of the same items are unequal, and hash apart, when only <see cref="ReconciliationFetch.IsLast"/> differs.</summary>
+    [TestMethod]
+    public void FetchEqualityAndHashIncludeIsLast()
+    {
+        ReconciliationFetch last = new([Numbered(1)], isLast: true);
+        ReconciliationFetch parted = new([Numbered(1)], isLast: false);
+
+        Assert.IsTrue(last.IsLast);
+        Assert.IsFalse(parted.IsLast);
+        Assert.AreNotEqual(last, parted);
+        Assert.AreNotEqual(last.GetHashCode(), parted.GetHashCode());
+    }
+
+
+    /// <summary>Pins that two resolution sets of the same entries are unequal, and hash apart, when only the last-part flag differs.</summary>
+    [TestMethod]
+    public void ElementsEqualityAndHashIncludeIsLast()
+    {
+        ReconciliationElements<string> last = new([Entry(1)], isLast: true);
+        ReconciliationElements<string> parted = new([Entry(1)], isLast: false);
+
+        Assert.IsTrue(last.IsLast);
+        Assert.IsFalse(parted.IsLast);
+        Assert.AreNotEqual(last, parted);
+        Assert.AreNotEqual(last.GetHashCode(), parted.GetHashCode());
+    }
+
+
+    /// <summary>Pins that the continue factory rejects null and fills only its own slot, also after a <c>with</c> copy.</summary>
+    [TestMethod]
+    public void TheContinueFactoryNullChecksAndSetsItsSlot()
+    {
+        Assert.ThrowsExactly<ArgumentNullException>(() => ReconciliationEnvelope<string>.ForContinue(null!));
+
+        ReconciliationEnvelope<string> envelope = ReconciliationEnvelope<string>.ForContinue(new ReconciliationContinue());
+
+        Assert.AreEqual(new ReconciliationContinue(), envelope.Continue);
+        Assert.AreEqual(new ReconciliationEnvelope<string>(null, null, null, null, null, null, null, null, null, new ReconciliationContinue()), envelope);
+        Assert.IsNull((envelope with { Continue = null }).Continue);
     }
 
 
@@ -282,7 +399,7 @@ internal sealed class ReconciliationWireRecordTests
     [TestMethod]
     public void FetchEqualsReturnsFalseAgainstNullFetch()
     {
-        ReconciliationFetch fetch = new([new byte[] { 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18 }]);
+        ReconciliationFetch fetch = new([new byte[] { 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18 }], isLast: true);
 
         Assert.IsFalse(fetch.Equals(NullOfReconciliationFetch()));
     }
@@ -299,8 +416,8 @@ internal sealed class ReconciliationWireRecordTests
         byte[] one = [0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18];
         byte[] two = [0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28];
 
-        ReconciliationFetch left = new([one]);
-        ReconciliationFetch right = new([two]);
+        ReconciliationFetch left = new([one], isLast: true);
+        ReconciliationFetch right = new([two], isLast: true);
 
         Assert.AreNotEqual(left, right);
     }
@@ -313,8 +430,8 @@ internal sealed class ReconciliationWireRecordTests
         byte[] itemOne = [0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18];
         byte[] itemTwo = [0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28];
 
-        ReconciliationElements<string> first = new([new ReconciliationElementEntry<string>(itemOne, "alpha"), new ReconciliationElementEntry<string>(itemTwo, "beta")]);
-        ReconciliationElements<string> differsAtSecondEntry = new([new ReconciliationElementEntry<string>(itemOne, "alpha"), new ReconciliationElementEntry<string>(itemTwo, "gamma")]);
+        ReconciliationElements<string> first = new([new ReconciliationElementEntry<string>(itemOne, "alpha"), new ReconciliationElementEntry<string>(itemTwo, "beta")], isLast: true);
+        ReconciliationElements<string> differsAtSecondEntry = new([new ReconciliationElementEntry<string>(itemOne, "alpha"), new ReconciliationElementEntry<string>(itemTwo, "gamma")], isLast: true);
 
         Assert.AreNotEqual(first.GetHashCode(), differsAtSecondEntry.GetHashCode());
     }
@@ -350,8 +467,8 @@ internal sealed class ReconciliationWireRecordTests
         byte[] one = [0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18];
         byte[] two = [0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28];
 
-        ReconciliationFetch left = new([one]);
-        ReconciliationFetch right = new([two]);
+        ReconciliationFetch left = new([one], isLast: true);
+        ReconciliationFetch right = new([two], isLast: true);
 
         Assert.AreNotEqual(left.GetHashCode(), right.GetHashCode());
     }
@@ -399,9 +516,9 @@ internal sealed class ReconciliationWireRecordTests
 
         ReconciliationElementEntry<string> entryOne = new(itemOne, "alpha");
 
-        ReconciliationElements<string> baseline = new([entryOne, new ReconciliationElementEntry<string>(itemTwo, "beta")]);
-        ReconciliationElements<string> shorter = new([entryOne]);
-        ReconciliationElements<string> differentContent = new([entryOne, new ReconciliationElementEntry<string>(itemTwo, "gamma")]);
+        ReconciliationElements<string> baseline = new([entryOne, new ReconciliationElementEntry<string>(itemTwo, "beta")], isLast: true);
+        ReconciliationElements<string> shorter = new([entryOne], isLast: true);
+        ReconciliationElements<string> differentContent = new([entryOne, new ReconciliationElementEntry<string>(itemTwo, "gamma")], isLast: true);
 
         //Fewer entries must never compare equal, even before any entry is inspected.
         Assert.AreNotEqual(baseline, shorter);
@@ -415,7 +532,7 @@ internal sealed class ReconciliationWireRecordTests
     [TestMethod]
     public void ElementsRejectsANullFirstEntry()
     {
-        ArgumentException exception = Assert.ThrowsExactly<ArgumentException>(() => new ReconciliationElements<string>([null!]));
+        ArgumentException exception = Assert.ThrowsExactly<ArgumentException>(() => new ReconciliationElements<string>([null!], isLast: true));
 
         Assert.AreEqual("entries", exception.ParamName);
     }
@@ -426,7 +543,7 @@ internal sealed class ReconciliationWireRecordTests
     public void ElementsIsNeverEqualToNull()
     {
         byte[] item = [0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18];
-        ReconciliationElements<string> elements = new([new ReconciliationElementEntry<string>(item, "zeta")]);
+        ReconciliationElements<string> elements = new([new ReconciliationElementEntry<string>(item, "zeta")], isLast: true);
 
         Assert.IsFalse(elements.Equals(NullElements()));
     }
@@ -460,8 +577,8 @@ internal sealed class ReconciliationWireRecordTests
         byte[] one = [0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18];
         byte[] two = [0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28];
 
-        ReconciliationFetch left = new([one]);
-        ReconciliationFetch right = new([one, two]);
+        ReconciliationFetch left = new([one], isLast: true);
+        ReconciliationFetch right = new([one, two], isLast: true);
 
         Assert.AreNotEqual(left, right);
     }

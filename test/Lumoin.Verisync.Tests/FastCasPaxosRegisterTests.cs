@@ -50,6 +50,30 @@ internal sealed class FastCasPaxosRegisterTests
     }
 
 
+    /// <summary>
+    /// Both fast entry points refuse the zero ballot with the default value, which a fresh acceptor holds
+    /// beside it, and a recovery refuses it as every other ballot without a proposer.
+    /// </summary>
+    [TestMethod]
+    public void TheZeroBallotIsRefusedAtEveryEntryPoint()
+    {
+        ImmutableHashSet<int> all = [0, 1, 2];
+        FastCasPaxosRegister<int> register = FastCasPaxosRegister<int>.WithAcceptors(3);
+
+        ArgumentException proposed = Assert.ThrowsExactly<ArgumentException>(() => register.ProposeFast(FastBallot.Zero, default));
+        ArgumentException reaching = Assert.ThrowsExactly<ArgumentException>(() => register.ProposeFastReaching(FastBallot.Zero, default, all));
+        ArgumentException recovered = Assert.ThrowsExactly<ArgumentException>(() => register.Recover(FastBallot.Zero, _ => default));
+
+        Assert.AreEqual("fastBallot", proposed.ParamName);
+        Assert.AreEqual("fastBallot", reaching.ParamName);
+        Assert.AreEqual("classicBallot", recovered.ParamName);
+
+        (_, int accepted) = register.ProposeFastReaching(FastBallot.InitialFast(), default, all);
+
+        Assert.AreEqual(3, accepted);
+    }
+
+
     [TestMethod]
     public void SplitFastRoundMissesFastQuorum()
     {
@@ -241,8 +265,9 @@ internal sealed class FastCasPaxosRegisterTests
 
 
     /// <summary>
-    /// Recovering at a classic ballot that has already carried a different value is refused at the accept step:
-    /// a ballot may carry only one value, so the second recovery must report not-chosen with zero accepts.
+    /// Recovering at a classic ballot the acceptors have already promised is refused at the prepare step: a
+    /// ballot may carry only one value, so the second recovery must report not-chosen with zero accepts and
+    /// never compute its value.
     /// </summary>
     [TestMethod]
     public void RecoverRejectsAReusedBallotCarryingADifferentValue()
@@ -251,10 +276,16 @@ internal sealed class FastCasPaxosRegisterTests
         (FastCasPaxosRegister<string> afterFirst, ChangeOutcome<string> first) = register.Recover(FastBallot.Classic(1, R1), _ => "first");
         Assert.IsTrue(first.IsChosen);
 
-        //Re-using the SAME classic ballot with an update that produces a different value: every acceptor
-        //already holds this exact ballot against "first", so the accept step must reject all of them.
-        (_, ChangeOutcome<string> second) = afterFirst.Recover(FastBallot.Classic(1, R1), _ => "second");
+        //Every acceptor has promised this exact ballot, so none promises it again and the update never runs.
+        int computed = 0;
+        (_, ChangeOutcome<string> second) = afterFirst.Recover(FastBallot.Classic(1, R1), _ =>
+        {
+            computed++;
 
+            return "second";
+        });
+
+        Assert.AreEqual(0, computed);
         Assert.IsFalse(second.IsChosen);
         Assert.AreEqual(0, second.AcceptedCount);
         Assert.IsNull(second.Value);

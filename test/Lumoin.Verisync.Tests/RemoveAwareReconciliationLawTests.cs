@@ -16,19 +16,17 @@ namespace Lumoin.Verisync.Tests;
 /// in-memory sessions reconcile two diverged <see cref="DottedVersionVectorSet{T}"/> snapshots over a
 /// <see cref="DottedReconciliationProjection{T}"/>: the initiator decodes the symmetric difference of the
 /// two present-entry digest sets and classifies each decoded dot against the peer's exchanged causal
-/// context, the responder serves fetches with elements only, and each side folds the peer context only
-/// alongside the applies that carry entries or drops -- the initiator alone folds terminally, when it
-/// completes an exchange in which no apply folded, because only the decoder knows the exchange finished. The
+/// context, the responder serves fetches with elements only, and each side folds the peer context piece by piece
+/// with the entries that account for it, and whole once its incoming transfer is whole. The
 /// master law is that reconcile-then-apply equals
 /// <see cref="DottedVersionVectorSet{T}.Merge(DottedVersionVectorSet{T})"/>, including the resurrection case
 /// the design critique caught -- an entry the initiator observed-and-removed but the responder still holds
 /// must not come back. The companion laws cover one-session bidirectional context convergence -- the responder
-/// now folds the initiator's exchanged context on the completion frame, so a single session converges both
+/// folds the initiator's exchanged context on the completion frame, so a single session converges both
 /// contexts, with a reverse session only confirming quiescence -- the completion frame surviving a wind-down as
-/// a preserved Completed with the folded context intact, an interrupted initiator emitting no completion frame,
-/// no false drop in a follow-up session on the completed path, the interrupted wind-down folding nothing (the
-/// false-drop guard, on both a responder and an initiator whose local drops defer while its fetch is
-/// outstanding), the responder failing closed on a missing peer context, idempotence across a
+/// a preserved Completed with the folded context intact, a wound-down initiator emitting no completion frame,
+/// no false drop in a follow-up session on the completed path, a wind-down before any part folding nothing (the
+/// false-drop guard, on both a responder and an initiator whose fetch is outstanding), the responder failing closed on a missing peer context, idempotence across a
 /// second back-to-back session, frame-level quiescence on equal snapshots, the add-only degeneracy with a
 /// <see langword="null"/> local context, and the pooled rental ledger balancing end to end.
 /// </summary>
@@ -37,21 +35,15 @@ namespace Lumoin.Verisync.Tests;
 /// exactly. A decoded item the initiator holds is a present-here, absent-there dot: if the peer's context
 /// covers it the peer observed-and-removed it, so it is dropped locally; otherwise it is pushed for the peer
 /// to add. A decoded item the initiator lacks is fetched; the fetch answer carries the dot, and if the
-/// initiator's own context covers it the initiator observed-and-removed it, so it is pushed as a drop rather
-/// than re-added (the resurrection guard); otherwise it is added locally. The uniform apply rule, on both
-/// roles, returns as push-drops any received entry the local pre-fold context already covers and adds the
-/// rest, then folds the peer context. The session manipulates <see cref="DottedVersionVectorSetState{TValue}"/>
-/// directly and rebuilds with <see cref="DottedVersionVectorSet{T}.FromState"/>, folding the peer context
-/// together with every insert so the merged context dominates every retained dot, as the reconstruction
-/// invariant requires.
+/// initiator's own context covers it the initiator observed-and-removed it, so the session answers with a drop
+/// rather than handing it over (the resurrection guard); otherwise it is added locally. The host manipulates <see cref="DottedVersionVectorSetState{TValue}"/>
+/// directly and rebuilds with <see cref="DottedVersionVectorSet{T}.FromState"/>, folding the context the session
+/// hands over together with every insert so the merged context dominates every retained dot, as the
+/// reconstruction invariant requires.
 /// </remarks>
 [TestClass]
 internal sealed class RemoveAwareReconciliationLawTests
 {
-    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(30);
-
-    private const int TriggerCap = 100;
-
     private const int DefaultBatchSize = 4;
 
     private static ReconciliationContract ContentHashContract { get; } = ReconciliationContract.ContentHashDefault;
@@ -64,9 +56,7 @@ internal sealed class RemoveAwareReconciliationLawTests
     [TestMethod]
     public async Task MasterLawReconcileThenApplyEqualsMergeAcrossDivergenceShapes()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         //The master law is swept over add-only, remove-only, and mixed divergence in one method, since the
         //test runner takes plain methods; each shape generates a known divergence whose merge is the oracle.
@@ -98,9 +88,7 @@ internal sealed class RemoveAwareReconciliationLawTests
     [TestMethod]
     public async Task TerminalCompletedImpliesConvergedOnBothRolesHappyPath()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         //The reconciled invariant's positive direction: at a terminal state Completed and IsConverged agree.
         //A full remove-aware exchange over a real divergence drives the initiator through its fetch-answered
@@ -111,13 +99,15 @@ internal sealed class RemoveAwareReconciliationLawTests
         RemoveAwareReconciliationHost initiatorHost = new(initiatorStart);
         RemoveAwareReconciliationHost responderHost = new(responderStart);
 
-        using AntiEntropySession<DottedEntry<string>> initiator = new(AntiEntropyRole.Initiator, ContentHashContract, initiatorHost.Items, DefaultBatchSize, BaseMemoryPool.Shared, localContext: initiatorHost.LocalContext);
-        using AntiEntropySession<DottedEntry<string>> responder = new(AntiEntropyRole.Responder, ContentHashContract, responderHost.Items, DefaultBatchSize, BaseMemoryPool.Shared, localContext: responderHost.LocalContext);
+        using AntiEntropySession<DottedEntry<string>> initiator = new(AntiEntropyRole.Initiator, ContentHashContract, initiatorHost.Items, DefaultBatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared, localContext: initiatorHost.LocalContext);
+        using AntiEntropySession<DottedEntry<string>> responder = new(AntiEntropyRole.Responder, ContentHashContract, responderHost.Items, DefaultBatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared, localContext: responderHost.LocalContext);
 
         Task initiatorRun = initiator.RunAsync(
-            Forward(responder),
+            TriggerAfterOffer(Forward(responder), responder, initiatorHost.Items, responderHost.Items),
             initiatorHost.ResolveDifference,
-            null,
+            initiatorHost.ReadEntries,
+            initiatorHost.ReadItemDot,
+            RemoveAwareReconciliationHost.ReadDot,
             initiatorHost.ApplyElements,
             applyDrops: initiatorHost.ApplyDrops,
             mergeContext: initiatorHost.MergeContext,
@@ -126,13 +116,15 @@ internal sealed class RemoveAwareReconciliationLawTests
         Task responderRun = responder.RunAsync(
             Forward(initiator),
             null,
-            responderHost.ServeFetch,
+            responderHost.ReadEntries,
+            responderHost.ReadItemDot,
+            RemoveAwareReconciliationHost.ReadDot,
             responderHost.ApplyElements,
             applyDrops: responderHost.ApplyDrops,
             mergeContext: responderHost.MergeContext,
             cancellationToken: cancellationToken);
 
-        await PaceUntilInitiatorCompletesAsync(initiator, responder, cancellationToken).ConfigureAwait(false);
+        await ReconciliationPacing.EndInitiatorAsync(initiator, initiatorRun, responderRun).ConfigureAwait(false);
 
         responder.Complete();
         await Task.WhenAll(initiatorRun, responderRun).ConfigureAwait(false);
@@ -152,9 +144,7 @@ internal sealed class RemoveAwareReconciliationLawTests
     [TestMethod]
     public async Task ContextLawACompletedExchangeConvergesBothContextsInOneSession()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         //Equal entry sets but divergent contexts: both replicas hold the same dots, yet each has observed (and
         //removed) an element the other never saw, so their causal contexts differ while their values do not. The
@@ -195,9 +185,7 @@ internal sealed class RemoveAwareReconciliationLawTests
     [TestMethod]
     public async Task AWindDownAfterTheCompletionFrameStaysCompletedAndConverged()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         //The drain-preservation pin: the responder reaches Completed on the completion frame with the initiator's
         //context folded, THEN the host winds it down with Complete(). The drain must keep the frame-earned
@@ -214,13 +202,15 @@ internal sealed class RemoveAwareReconciliationLawTests
         RemoveAwareReconciliationHost initiatorHost = new(initiatorStart);
         RemoveAwareReconciliationHost responderHost = new(responderStart);
 
-        using AntiEntropySession<DottedEntry<string>> initiator = new(AntiEntropyRole.Initiator, ContentHashContract, initiatorHost.Items, DefaultBatchSize, BaseMemoryPool.Shared, localContext: initiatorHost.LocalContext);
-        using AntiEntropySession<DottedEntry<string>> responder = new(AntiEntropyRole.Responder, ContentHashContract, responderHost.Items, DefaultBatchSize, BaseMemoryPool.Shared, localContext: responderHost.LocalContext);
+        using AntiEntropySession<DottedEntry<string>> initiator = new(AntiEntropyRole.Initiator, ContentHashContract, initiatorHost.Items, DefaultBatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared, localContext: initiatorHost.LocalContext);
+        using AntiEntropySession<DottedEntry<string>> responder = new(AntiEntropyRole.Responder, ContentHashContract, responderHost.Items, DefaultBatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared, localContext: responderHost.LocalContext);
 
         Task initiatorRun = initiator.RunAsync(
-            Forward(responder),
+            TriggerAfterOffer(Forward(responder), responder, initiatorHost.Items, responderHost.Items),
             initiatorHost.ResolveDifference,
-            null,
+            initiatorHost.ReadEntries,
+            initiatorHost.ReadItemDot,
+            RemoveAwareReconciliationHost.ReadDot,
             initiatorHost.ApplyElements,
             applyDrops: initiatorHost.ApplyDrops,
             mergeContext: initiatorHost.MergeContext,
@@ -229,13 +219,15 @@ internal sealed class RemoveAwareReconciliationLawTests
         Task responderRun = responder.RunAsync(
             Forward(initiator),
             null,
-            responderHost.ServeFetch,
+            responderHost.ReadEntries,
+            responderHost.ReadItemDot,
+            RemoveAwareReconciliationHost.ReadDot,
             responderHost.ApplyElements,
             applyDrops: responderHost.ApplyDrops,
             mergeContext: responderHost.MergeContext,
             cancellationToken: cancellationToken);
 
-        await PaceUntilInitiatorCompletesAsync(initiator, responder, cancellationToken).ConfigureAwait(false);
+        await ReconciliationPacing.EndInitiatorAsync(initiator, initiatorRun, responderRun).ConfigureAwait(false);
 
         responder.Complete();
         await Task.WhenAll(initiatorRun, responderRun).ConfigureAwait(false);
@@ -254,11 +246,9 @@ internal sealed class RemoveAwareReconciliationLawTests
     [TestMethod]
     public async Task AnInterruptedInitiatorNeverEmitsACompletionFrame()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
-        //TC-1 census: the completion frame is emitted only at the initiator's two Completed transitions, both
+        //TC-1 census: the completion frame is emitted only after the initiator's last transfer, which is
         //structurally unreachable from a drain. An initiator wound down before completing must emit none, at every
         //pre-Completed phase.
         DottedVersionVectorSet<string> shared = DvvSet().Add(R1, "alpha");
@@ -267,7 +257,7 @@ internal sealed class RemoveAwareReconciliationLawTests
         //Phase A: interrupted before the decode completes -- only the offer and the context ever went out.
         {
             RemoveAwareReconciliationHost initiatorHost = new(shared);
-            using AntiEntropySession<DottedEntry<string>> initiator = new(AntiEntropyRole.Initiator, ContentHashContract, initiatorHost.Items, DefaultBatchSize, BaseMemoryPool.Shared, localContext: initiatorHost.LocalContext);
+            using AntiEntropySession<DottedEntry<string>> initiator = new(AntiEntropyRole.Initiator, ContentHashContract, initiatorHost.Items, DefaultBatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared, localContext: initiatorHost.LocalContext);
 
             int completions = 0;
             SendReconciliationEnvelopeDelegate<DottedEntry<string>> countingVoid = (envelope, token) =>
@@ -283,7 +273,9 @@ internal sealed class RemoveAwareReconciliationLawTests
             Task initiatorRun = initiator.RunAsync(
                 countingVoid,
                 initiatorHost.ResolveDifference,
-                null,
+                initiatorHost.ReadEntries,
+                initiatorHost.ReadItemDot,
+                RemoveAwareReconciliationHost.ReadDot,
                 initiatorHost.ApplyElements,
                 applyDrops: initiatorHost.ApplyDrops,
                 mergeContext: initiatorHost.MergeContext,
@@ -296,19 +288,25 @@ internal sealed class RemoveAwareReconciliationLawTests
             Assert.AreEqual(0, completions);
         }
 
-        //Phase B: interrupted at Resolving with a fetch outstanding -- driven there by a scratch encoder over the
+        //Phase B: wound down at Resolving with a fetch outstanding -- driven there by a scratch encoder over the
         //peer's items, then wound down before any answer arrives.
         {
             RemoveAwareReconciliationHost initiatorHost = new(shared);
             RemoveAwareReconciliationHost responderHost = new(responderStart);
-            using AntiEntropySession<DottedEntry<string>> initiator = new(AntiEntropyRole.Initiator, ContentHashContract, initiatorHost.Items, DefaultBatchSize, BaseMemoryPool.Shared, localContext: initiatorHost.LocalContext);
+            using AntiEntropySession<DottedEntry<string>> initiator = new(AntiEntropyRole.Initiator, ContentHashContract, initiatorHost.Items, DefaultBatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared, localContext: initiatorHost.LocalContext);
 
             int completions = 0;
+            int fetches = 0;
             SendReconciliationEnvelopeDelegate<DottedEntry<string>> countingVoid = (envelope, token) =>
             {
                 if(envelope.Completion is not null)
                 {
                     completions++;
+                }
+
+                if(envelope.Fetch is not null)
+                {
+                    fetches++;
                 }
 
                 return ValueTask.CompletedTask;
@@ -317,7 +315,9 @@ internal sealed class RemoveAwareReconciliationLawTests
             Task initiatorRun = initiator.RunAsync(
                 countingVoid,
                 initiatorHost.ResolveDifference,
-                null,
+                initiatorHost.ReadEntries,
+                initiatorHost.ReadItemDot,
+                RemoveAwareReconciliationHost.ReadDot,
                 initiatorHost.ApplyElements,
                 applyDrops: initiatorHost.ApplyDrops,
                 mergeContext: initiatorHost.MergeContext,
@@ -326,27 +326,14 @@ internal sealed class RemoveAwareReconciliationLawTests
             await initiator.SubmitAsync(ReconciliationEnvelope<DottedEntry<string>>.ForOffer(ReconciliationOffer.FromContract(ContentHashContract)), cancellationToken).ConfigureAwait(false);
             await initiator.SubmitAsync(ReconciliationEnvelope<DottedEntry<string>>.ForContext(new ReconciliationContext(responderHost.LocalContext)), cancellationToken).ConfigureAwait(false);
 
-            using ReconciliationEncoder remote = new(ContentHashContract, ReconciliationInjectivityEnforcement.None, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
-            foreach(ReadOnlyMemory<byte> item in responderHost.Items)
-            {
-                remote.Add(item.Span);
-            }
-
-            int submissions = 0;
-            while(initiator.State != AntiEntropySessionState.Resolving)
-            {
-                int startIndex = remote.ProducedCount;
-                ReconciliationSymbol symbol = remote.ProduceNext();
-                await initiator.SubmitAsync(ReconciliationEnvelope<DottedEntry<string>>.ForSymbols(new ReconciliationSymbolBatch(startIndex, [symbol])), cancellationToken).ConfigureAwait(false);
-                await Task.Delay(1, cancellationToken).ConfigureAwait(false);
-                submissions++;
-                Assert.IsLessThan(TriggerCap, submissions, "The initiator never reached Resolving within the submission cap.");
-            }
+            await ReconciliationPacing.SubmitSymbolsToDecodeAsync(initiator, ContentHashContract, initiatorHost.Items, responderHost.Items, cancellationToken).ConfigureAwait(false);
 
             initiator.Complete();
             await initiatorRun.ConfigureAwait(false);
 
-            Assert.AreEqual(AntiEntropySessionState.Interrupted, initiator.State);
+            //The fetch is the initiator's last send before Resolving, so its crossing shows the phase was reached.
+            Assert.AreEqual(1, fetches);
+            Assert.AreEqual(AntiEntropySessionState.Incomplete, initiator.State);
             Assert.AreEqual(0, completions);
         }
     }
@@ -356,9 +343,7 @@ internal sealed class RemoveAwareReconciliationLawTests
     [TestMethod]
     public async Task ACompletedPathFollowUpSessionDropsNothingFalsely()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         //The no-false-drop probe on the completed/folded path: after one-session convergence (the responder folded
         //the initiator's context on the completion frame), a follow-up session between the same peers must be
@@ -396,9 +381,7 @@ internal sealed class RemoveAwareReconciliationLawTests
     [TestMethod]
     public async Task AnInterruptedExchangeFoldsNoContextAndCausesNoFalseDropsInAFollowUpSession()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         //The false-drop scenario the drain-path fold used to cause: the initiator crashes mid-exchange after
         //shipping its causal context, and the host winds the responder down with Complete(). A drain that
@@ -413,7 +396,7 @@ internal sealed class RemoveAwareReconciliationLawTests
         Assert.Contains("unicorn", expected.Values);
 
         RemoveAwareReconciliationHost responderHost = new(responderStart);
-        using AntiEntropySession<DottedEntry<string>> responder = new(AntiEntropyRole.Responder, ContentHashContract, responderHost.Items, DefaultBatchSize, BaseMemoryPool.Shared, localContext: responderHost.LocalContext);
+        using AntiEntropySession<DottedEntry<string>> responder = new(AntiEntropyRole.Responder, ContentHashContract, responderHost.Items, DefaultBatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared, localContext: responderHost.LocalContext);
 
         int terminalMerges = 0;
         MergeReconciliationContextDelegate countingMerge = async (peerContext, mergeToken) =>
@@ -425,7 +408,9 @@ internal sealed class RemoveAwareReconciliationLawTests
         Task responderRun = responder.RunAsync(
             DiscardEnvelope,
             null,
-            responderHost.ServeFetch,
+            responderHost.ReadEntries,
+            responderHost.ReadItemDot,
+            RemoveAwareReconciliationHost.ReadDot,
             responderHost.ApplyElements,
             applyDrops: responderHost.ApplyDrops,
             mergeContext: countingMerge,
@@ -455,20 +440,17 @@ internal sealed class RemoveAwareReconciliationLawTests
     }
 
 
-    /// <summary>An initiator interrupted during a fetch applies no deferred drops and folds no context.</summary>
+    /// <summary>An initiator wound down during a fetch has applied its local drops, folded no context, and causes no false drop.</summary>
     [TestMethod]
-    public async Task AnInitiatorInterruptedWithAFetchOutstandingDefersItsLocalDropsAndFoldsNothing()
+    public async Task AnInitiatorWoundDownWithAFetchOutstandingHasDroppedLocallyAndFoldedNothing()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         //The initiator-side twin of the drain-fold hazard: the responder observed-and-removed "ghost" (which
         //the initiator still holds) and holds the live "unicorn" (which the initiator lacks), so the decode
-        //classifies ghost a local drop and unicorn a fetch. Applying the drop before the answer would fold the
-        //responder's full context -- covering the never-fetched unicorn dot -- and an interruption at Resolving
-        //would persist it, making the next session false-drop the live entry. The drops must instead ride to
-        //the answer's apply, so an interrupted initiator has folded and dropped nothing.
+        //classifies ghost a local drop and unicorn a fetch. The drop applies at once and folds nothing. Folding the
+        //responder's context with it would cover the never-fetched unicorn dot, and the next session would
+        //false-drop the live entry.
         DottedVersionVectorSet<string> shared = DvvSet().Add(R1, "alpha");
         DottedVersionVectorSet<string> withGhost = shared.Add(R3, ResurrectionProbe);
         DottedVersionVectorSet<string> initiatorStart = withGhost;
@@ -480,12 +462,14 @@ internal sealed class RemoveAwareReconciliationLawTests
 
         RemoveAwareReconciliationHost initiatorHost = new(initiatorStart);
         RemoveAwareReconciliationHost responderHost = new(responderStart);
-        using AntiEntropySession<DottedEntry<string>> initiator = new(AntiEntropyRole.Initiator, ContentHashContract, initiatorHost.Items, DefaultBatchSize, BaseMemoryPool.Shared, localContext: initiatorHost.LocalContext);
+        using AntiEntropySession<DottedEntry<string>> initiator = new(AntiEntropyRole.Initiator, ContentHashContract, initiatorHost.Items, DefaultBatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared, localContext: initiatorHost.LocalContext);
 
         Task initiatorRun = initiator.RunAsync(
             DiscardEnvelope,
             initiatorHost.ResolveDifference,
-            null,
+            initiatorHost.ReadEntries,
+            initiatorHost.ReadItemDot,
+            RemoveAwareReconciliationHost.ReadDot,
             initiatorHost.ApplyElements,
             applyDrops: initiatorHost.ApplyDrops,
             mergeContext: initiatorHost.MergeContext,
@@ -493,38 +477,25 @@ internal sealed class RemoveAwareReconciliationLawTests
 
         //Feed the initiator the responder's offer, context, and coded symbols from a scratch encoder over the
         //responder's items; it decodes, sends done and the unicorn fetch into the void, and parks in Resolving
-        //with the ghost drop pending -- then the host winds it down before any answer arrives.
+        //with the ghost dropped -- then the host winds it down before any answer arrives.
         await initiator.SubmitAsync(ReconciliationEnvelope<DottedEntry<string>>.ForOffer(ReconciliationOffer.FromContract(ContentHashContract)), cancellationToken).ConfigureAwait(false);
         await initiator.SubmitAsync(ReconciliationEnvelope<DottedEntry<string>>.ForContext(new ReconciliationContext(responderHost.LocalContext)), cancellationToken).ConfigureAwait(false);
 
-        using ReconciliationEncoder remote = new(ContentHashContract, ReconciliationInjectivityEnforcement.None, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
-        foreach(ReadOnlyMemory<byte> item in responderHost.Items)
-        {
-            remote.Add(item.Span);
-        }
-
-        int submissions = 0;
-        while(initiator.State != AntiEntropySessionState.Resolving)
-        {
-            int startIndex = remote.ProducedCount;
-            ReconciliationSymbol symbol = remote.ProduceNext();
-            await initiator.SubmitAsync(ReconciliationEnvelope<DottedEntry<string>>.ForSymbols(new ReconciliationSymbolBatch(startIndex, [symbol])), cancellationToken).ConfigureAwait(false);
-            await Task.Delay(1, cancellationToken).ConfigureAwait(false);
-            submissions++;
-            Assert.IsLessThan(TriggerCap, submissions, "The initiator never reached Resolving within the submission cap.");
-        }
+        await ReconciliationPacing.SubmitSymbolsToDecodeAsync(initiator, ContentHashContract, initiatorHost.Items, responderHost.Items, cancellationToken).ConfigureAwait(false);
 
         initiator.Complete();
         await initiatorRun.ConfigureAwait(false);
 
-        //Nothing folded and nothing dropped: the local state is untouched and the wind-down is observable.
-        Assert.AreEqual(AntiEntropySessionState.Interrupted, initiator.State);
+        //The ghost and the unicorn both decoded. The ghost is gone and the context is as it was, so nothing covers the
+        //unicorn's dot.
+        Assert.HasCount(2, initiator.DecodedItems);
+        Assert.AreEqual(AntiEntropySessionState.Incomplete, initiator.State);
         Assert.IsFalse(initiator.IsConverged, "An initiator wound down with a fetch outstanding never reached the reconciliation path, so it is not converged.");
-        Assert.AreEqual(initiatorStart, initiatorHost.Current);
-        Assert.Contains(ResurrectionProbe, initiatorHost.Current.Values);
+        Assert.AreEqual(initiatorStart.RemoveValue(ResurrectionProbe), initiatorHost.Current);
+
 
         //The follow-up session converges both sides to the oracle: the unicorn lives (no false drop) and the
-        //ghost's deferred drop applies with the completed exchange.
+        //ghost stays removed.
         (RemoveAwareReconciliationHost followUpInitiator, RemoveAwareReconciliationHost followUpResponder) = await ReconcileOnceAsync(initiatorHost.Current, responderStart, cancellationToken).ConfigureAwait(false);
 
         Assert.AreEqual(expected, followUpInitiator.Current);
@@ -536,18 +507,14 @@ internal sealed class RemoveAwareReconciliationLawTests
     }
 
 
-    /// <summary>A failed fetch-answer apply leaves deferred drops unapplied and folds no context.</summary>
+    /// <summary>A failed fetch-answer apply folds no context, whatever was dropped locally before it.</summary>
     [TestMethod]
-    public async Task AFaultingFetchAnswerApplyLeavesTheDeferredDropsUnappliedAndFoldsNothing()
+    public async Task AFaultingFetchAnswerApplyFoldsNothing()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
-        //The crash-window law behind the deferral: every drop applier folds the FULL peer context, so on the
-        //answer path the entries must apply first -- the fold then rides the same hook call as the entries it
-        //covers. A faulting elements apply must therefore leave the deferred drops unapplied and nothing
-        //folded; a context folded over the never-applied unicorn classifies it observed-and-removed in the
+        //A fold rides the same hook call as the entries it covers, so a faulting elements apply leaves nothing
+        //folded. A context folded over the never-applied unicorn would classify it observed-and-removed in the
         //next session, a permanent false drop.
         DottedVersionVectorSet<string> shared = DvvSet().Add(R1, "alpha");
         DottedVersionVectorSet<string> withGhost = shared.Add(R3, ResurrectionProbe);
@@ -560,77 +527,57 @@ internal sealed class RemoveAwareReconciliationLawTests
 
         RemoveAwareReconciliationHost initiatorHost = new(initiatorStart);
         RemoveAwareReconciliationHost responderHost = new(responderStart);
-        using AntiEntropySession<DottedEntry<string>> initiator = new(AntiEntropyRole.Initiator, ContentHashContract, initiatorHost.Items, DefaultBatchSize, BaseMemoryPool.Shared, localContext: initiatorHost.LocalContext);
+        using AntiEntropySession<DottedEntry<string>> initiator = new(AntiEntropyRole.Initiator, ContentHashContract, initiatorHost.Items, DefaultBatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared, localContext: initiatorHost.LocalContext);
 
         //The send capture keeps the outbound fetch so the answer can be served back; the elements apply
-        //faults before touching the host, and the drop applier counts its invocations.
-        List<ReconciliationEnvelope<DottedEntry<string>>> outbound = [];
-        int dropApplierCalls = 0;
+        //faults before touching the host, and the merge hook counts its invocations.
+        TaskCompletionSource<ReconciliationFetch> fetchSent = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        int merges = 0;
 
         Task initiatorRun = initiator.RunAsync(
             (envelope, sendToken) =>
             {
-                outbound.Add(envelope);
+                if(envelope.Fetch is not null)
+                {
+                    fetchSent.TrySetResult(envelope.Fetch);
+                }
 
                 return ValueTask.CompletedTask;
             },
             initiatorHost.ResolveDifference,
-            null,
-            (entries, peerContext, applyToken) => throw new NotSupportedException("The elements apply faulted mid-handler."),
-            applyDrops: (dots, peerContext, applyToken) =>
+            initiatorHost.ReadEntries,
+            initiatorHost.ReadItemDot,
+            RemoveAwareReconciliationHost.ReadDot,
+            (entries, foldContext, applyToken) => throw new NotSupportedException("The elements apply faulted mid-handler."),
+            applyDrops: initiatorHost.ApplyDrops,
+            mergeContext: (peerContext, mergeToken) =>
             {
-                dropApplierCalls++;
+                merges++;
 
-                return initiatorHost.ApplyDrops(dots, peerContext, applyToken);
+                return initiatorHost.MergeContext(peerContext, mergeToken);
             },
-            mergeContext: initiatorHost.MergeContext,
             cancellationToken: cancellationToken);
 
         await initiator.SubmitAsync(ReconciliationEnvelope<DottedEntry<string>>.ForOffer(ReconciliationOffer.FromContract(ContentHashContract)), cancellationToken).ConfigureAwait(false);
         await initiator.SubmitAsync(ReconciliationEnvelope<DottedEntry<string>>.ForContext(new ReconciliationContext(responderHost.LocalContext)), cancellationToken).ConfigureAwait(false);
 
-        using ReconciliationEncoder remote = new(ContentHashContract, ReconciliationInjectivityEnforcement.None, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
-        foreach(ReadOnlyMemory<byte> item in responderHost.Items)
-        {
-            remote.Add(item.Span);
-        }
+        await ReconciliationPacing.SubmitSymbolsToDecodeAsync(initiator, ContentHashContract, initiatorHost.Items, responderHost.Items, cancellationToken).ConfigureAwait(false);
 
-        int submissions = 0;
-        while(initiator.State != AntiEntropySessionState.Resolving)
-        {
-            int startIndex = remote.ProducedCount;
-            ReconciliationSymbol symbol = remote.ProduceNext();
-            await initiator.SubmitAsync(ReconciliationEnvelope<DottedEntry<string>>.ForSymbols(new ReconciliationSymbolBatch(startIndex, [symbol])), cancellationToken).ConfigureAwait(false);
-            await Task.Delay(1, cancellationToken).ConfigureAwait(false);
-            submissions++;
-            Assert.IsLessThan(TriggerCap, submissions, "The initiator never reached Resolving within the submission cap.");
-        }
-
-        //The initiator parked in Resolving with the ghost drop deferred and the unicorn fetch captured; the
-        //answer arrives and its apply faults.
-        ReconciliationFetch? fetch = null;
-        foreach(ReconciliationEnvelope<DottedEntry<string>> envelope in outbound)
-        {
-            if(envelope.Fetch is not null)
-            {
-                fetch = envelope.Fetch;
-            }
-        }
-
-        Assert.IsNotNull(fetch, "The initiator never sent the unicorn fetch.");
-        ImmutableArray<ReconciliationElementEntry<DottedEntry<string>>> answer = [.. responderHost.ServeFetch(fetch.Items)];
-        await initiator.SubmitAsync(ReconciliationEnvelope<DottedEntry<string>>.ForElements(new ReconciliationElements<DottedEntry<string>>(answer)), cancellationToken).ConfigureAwait(false);
+        //The initiator drops the ghost and sends the unicorn fetch; the answer queues behind the decode, and
+        //its apply faults.
+        ReconciliationFetch fetch = await RunEnds.SignalledAsync(fetchSent.Task, initiatorRun, cancellationToken).ConfigureAwait(false);
+        ImmutableArray<ReconciliationElementEntry<DottedEntry<string>>> answer = [.. responderHost.ReadEntries(fetch.Items)];
+        await initiator.SubmitAsync(ReconciliationEnvelope<DottedEntry<string>>.ForElements(new ReconciliationElements<DottedEntry<string>>(answer, isLast: true)), cancellationToken).ConfigureAwait(false);
+        initiator.Complete();
 
         await Assert.ThrowsExactlyAsync<NotSupportedException>(() => initiatorRun).ConfigureAwait(false);
 
-        //The regression: the fault landed before the drop applier ran, so nothing dropped and nothing folded --
-        //the local state is byte-identical and the ghost is still held.
-        Assert.AreEqual(0, dropApplierCalls, "A faulting fetch-answer apply must leave the deferred local drops unapplied.");
-        Assert.AreEqual(initiatorStart, initiatorHost.Current);
-        Assert.Contains(ResurrectionProbe, initiatorHost.Current.Values);
+        //The local drop is applied and the context is as it was, so nothing covers the unicorn's dot.
+        Assert.AreEqual(0, merges, "A faulting fetch-answer apply must leave the peer's context unfolded.");
+        Assert.AreEqual(initiatorStart.RemoveValue(ResurrectionProbe), initiatorHost.Current);
 
         //The follow-up session converges to the oracle: the unicorn lives (no false drop from the faulted
-        //exchange) and the ghost's drop applies with the completed exchange.
+        //exchange) and the ghost stays removed.
         (RemoveAwareReconciliationHost followUpInitiator, RemoveAwareReconciliationHost followUpResponder) = await ReconcileOnceAsync(initiatorHost.Current, responderStart, cancellationToken).ConfigureAwait(false);
 
         Assert.AreEqual(expected, followUpInitiator.Current);
@@ -641,18 +588,14 @@ internal sealed class RemoveAwareReconciliationLawTests
     }
 
 
-    /// <summary>A failed deferred-drop apply after the answer causes no false drop.</summary>
+    /// <summary>A failed local-drop apply ends the exchange before anything is fetched or folded, and causes no false drop.</summary>
     [TestMethod]
-    public async Task AFaultingDeferredDropApplyAfterTheAnswerCausesNoFalseDrop()
+    public async Task AFaultingLocalDropApplyEndsTheExchangeBeforeTheFetchAndCausesNoFalseDrop()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
-        //The elements-first order's own crash window, pinned safe: the answer applies and folds -- the fold
-        //riding the hook call that carries the entries it covers -- and THEN the deferred drop applier faults.
-        //The ghost is still held with the peer context folded over it, which is exactly the shape the next
-        //session re-classifies as a genuine local drop; nothing here can false-drop live data.
+        //The local drops apply before the fetch is sent, so a faulting drop applier leaves the state as it was. The
+        //ghost is still held, which is the shape the next session classifies as a local drop again.
         DottedVersionVectorSet<string> shared = DvvSet().Add(R1, "alpha");
         DottedVersionVectorSet<string> withGhost = shared.Add(R3, ResurrectionProbe);
         DottedVersionVectorSet<string> initiatorStart = withGhost;
@@ -664,71 +607,41 @@ internal sealed class RemoveAwareReconciliationLawTests
 
         RemoveAwareReconciliationHost initiatorHost = new(initiatorStart);
         RemoveAwareReconciliationHost responderHost = new(responderStart);
-        using AntiEntropySession<DottedEntry<string>> initiator = new(AntiEntropyRole.Initiator, ContentHashContract, initiatorHost.Items, DefaultBatchSize, BaseMemoryPool.Shared, localContext: initiatorHost.LocalContext);
+        using AntiEntropySession<DottedEntry<string>> initiator = new(AntiEntropyRole.Initiator, ContentHashContract, initiatorHost.Items, DefaultBatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared, localContext: initiatorHost.LocalContext);
 
-        List<ReconciliationEnvelope<DottedEntry<string>>> outbound = [];
-        bool elementsApplied = false;
+        int fetches = 0;
+
 
         Task initiatorRun = initiator.RunAsync(
             (envelope, sendToken) =>
             {
-                outbound.Add(envelope);
+                if(envelope.Fetch is not null)
+                {
+                    fetches++;
+                }
 
                 return ValueTask.CompletedTask;
             },
             initiatorHost.ResolveDifference,
-            null,
-            async (entries, peerContext, applyToken) =>
-            {
-                ImmutableArray<DotState> surfaced = await initiatorHost.ApplyElements(entries, peerContext, applyToken).ConfigureAwait(false);
-                elementsApplied = true;
-
-                return surfaced;
-            },
-            applyDrops: (dots, peerContext, applyToken) => throw new NotSupportedException("The deferred drop apply faulted mid-handler."),
+            initiatorHost.ReadEntries,
+            initiatorHost.ReadItemDot,
+            RemoveAwareReconciliationHost.ReadDot,
+            initiatorHost.ApplyElements,
+            applyDrops: (dots, applyToken) => throw new NotSupportedException("The local drop apply faulted mid-handler."),
             mergeContext: initiatorHost.MergeContext,
             cancellationToken: cancellationToken);
 
         await initiator.SubmitAsync(ReconciliationEnvelope<DottedEntry<string>>.ForOffer(ReconciliationOffer.FromContract(ContentHashContract)), cancellationToken).ConfigureAwait(false);
         await initiator.SubmitAsync(ReconciliationEnvelope<DottedEntry<string>>.ForContext(new ReconciliationContext(responderHost.LocalContext)), cancellationToken).ConfigureAwait(false);
 
-        using ReconciliationEncoder remote = new(ContentHashContract, ReconciliationInjectivityEnforcement.None, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
-        foreach(ReadOnlyMemory<byte> item in responderHost.Items)
-        {
-            remote.Add(item.Span);
-        }
+        await ReconciliationPacing.SubmitSymbolsToDecodeAsync(initiator, ContentHashContract, initiatorHost.Items, responderHost.Items, cancellationToken).ConfigureAwait(false);
+        initiator.Complete();
 
-        int submissions = 0;
-        while(initiator.State != AntiEntropySessionState.Resolving)
-        {
-            int startIndex = remote.ProducedCount;
-            ReconciliationSymbol symbol = remote.ProduceNext();
-            await initiator.SubmitAsync(ReconciliationEnvelope<DottedEntry<string>>.ForSymbols(new ReconciliationSymbolBatch(startIndex, [symbol])), cancellationToken).ConfigureAwait(false);
-            await Task.Delay(1, cancellationToken).ConfigureAwait(false);
-            submissions++;
-            Assert.IsLessThan(TriggerCap, submissions, "The initiator never reached Resolving within the submission cap.");
-        }
-
-        ReconciliationFetch? fetch = null;
-        foreach(ReconciliationEnvelope<DottedEntry<string>> envelope in outbound)
-        {
-            if(envelope.Fetch is not null)
-            {
-                fetch = envelope.Fetch;
-            }
-        }
-
-        Assert.IsNotNull(fetch, "The initiator never sent the unicorn fetch.");
-        ImmutableArray<ReconciliationElementEntry<DottedEntry<string>>> answer = [.. responderHost.ServeFetch(fetch.Items)];
-        await initiator.SubmitAsync(ReconciliationEnvelope<DottedEntry<string>>.ForElements(new ReconciliationElements<DottedEntry<string>>(answer)), cancellationToken).ConfigureAwait(false);
 
         await Assert.ThrowsExactlyAsync<NotSupportedException>(() => initiatorRun).ConfigureAwait(false);
 
-        //The answer landed before the fault: the unicorn is present and the ghost is still held, so the
-        //unapplied local drop remains re-classifiable rather than lost.
-        Assert.IsTrue(elementsApplied, "The answer's elements must apply before the deferred drops.");
-        Assert.Contains("unicorn", initiatorHost.Current.Values);
-        Assert.Contains(ResurrectionProbe, initiatorHost.Current.Values);
+        Assert.AreEqual(0, fetches, "A fetch must not follow a local drop that did not apply.");
+        Assert.AreEqual(initiatorStart, initiatorHost.Current);
 
         //The follow-up session converges to the oracle: the ghost re-classifies as a local drop against the
         //responder's context and the unicorn stays alive -- the fault cost one session, never data.
@@ -745,21 +658,20 @@ internal sealed class RemoveAwareReconciliationLawTests
     [TestMethod]
     public async Task ADropDispatchedOnAnInitiatorFailsClosed()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
-        //Drops flow only initiator-to-responder: on the ordered channel the responder's fetch answer precedes
-        //any drop it could send, so a drop reaching a running initiator is an order-violating peer. Applying
-        //it would fold the peer context before the fetch answer, so the dispatch fails closed instead.
+        //Drops flow only initiator-to-responder, because an initiator classifies its own removals from the decode, so
+        //a drop reaching a running initiator is an order-violating peer and the dispatch fails closed.
         DottedVersionVectorSet<string> snapshot = DvvSet().Add(R1, "alpha").Add(R3, "beta");
         RemoveAwareReconciliationHost initiatorHost = new(snapshot);
-        using AntiEntropySession<DottedEntry<string>> initiator = new(AntiEntropyRole.Initiator, ContentHashContract, initiatorHost.Items, DefaultBatchSize, BaseMemoryPool.Shared, localContext: initiatorHost.LocalContext);
+        using AntiEntropySession<DottedEntry<string>> initiator = new(AntiEntropyRole.Initiator, ContentHashContract, initiatorHost.Items, DefaultBatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared, localContext: initiatorHost.LocalContext);
 
         Task initiatorRun = initiator.RunAsync(
             DiscardEnvelope,
             initiatorHost.ResolveDifference,
-            null,
+            initiatorHost.ReadEntries,
+            initiatorHost.ReadItemDot,
+            RemoveAwareReconciliationHost.ReadDot,
             initiatorHost.ApplyElements,
             applyDrops: initiatorHost.ApplyDrops,
             mergeContext: initiatorHost.MergeContext,
@@ -768,29 +680,31 @@ internal sealed class RemoveAwareReconciliationLawTests
         DottedEntry<string> entry = snapshot.ToState().Entries[0];
         ReconciliationDrop drop = new([new DotState(entry.Replica, entry.Counter)]);
         await initiator.SubmitAsync(ReconciliationEnvelope<DottedEntry<string>>.ForDrop(drop), cancellationToken).ConfigureAwait(false);
+        initiator.Complete();
 
-        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => initiatorRun).ConfigureAwait(false);
+        PeerProtocolException exception = await Assert.ThrowsExactlyAsync<PeerProtocolException>(() => initiatorRun).ConfigureAwait(false);
+        Assert.AreEqual(PeerProtocolViolation.OutOfTurn, exception.Violation);
     }
 
 
     [TestMethod]
     public async Task ARemoveAwareResponderFailsClosedWhenTheDoneSignalArrivesWithoutAPeerContext()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         //A nonconforming peer ships offer and done but never its causal context. The responder must fault its
         //run instead of substituting the empty clock and completing as if the remove-aware exchange had
         //happened; the initiator has failed closed on this path since slice 3, and the responder levels with it.
         DottedVersionVectorSet<string> snapshot = DvvSet().Add(R1, "alpha");
         RemoveAwareReconciliationHost responderHost = new(snapshot);
-        using AntiEntropySession<DottedEntry<string>> responder = new(AntiEntropyRole.Responder, ContentHashContract, responderHost.Items, DefaultBatchSize, BaseMemoryPool.Shared, localContext: responderHost.LocalContext);
+        using AntiEntropySession<DottedEntry<string>> responder = new(AntiEntropyRole.Responder, ContentHashContract, responderHost.Items, DefaultBatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared, localContext: responderHost.LocalContext);
 
         Task responderRun = responder.RunAsync(
             DiscardEnvelope,
             null,
-            responderHost.ServeFetch,
+            responderHost.ReadEntries,
+            responderHost.ReadItemDot,
+            RemoveAwareReconciliationHost.ReadDot,
             responderHost.ApplyElements,
             applyDrops: responderHost.ApplyDrops,
             mergeContext: responderHost.MergeContext,
@@ -798,17 +712,17 @@ internal sealed class RemoveAwareReconciliationLawTests
 
         await responder.SubmitAsync(ReconciliationEnvelope<DottedEntry<string>>.ForOffer(ReconciliationOffer.FromContract(ContentHashContract)), cancellationToken).ConfigureAwait(false);
         await responder.SubmitAsync(ReconciliationEnvelope<DottedEntry<string>>.ForDone(new ReconciliationDone(1)), cancellationToken).ConfigureAwait(false);
+        responder.Complete();
 
-        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => responderRun).ConfigureAwait(false);
+        PeerProtocolException exception = await Assert.ThrowsExactlyAsync<PeerProtocolException>(() => responderRun).ConfigureAwait(false);
+        Assert.AreEqual(PeerProtocolViolation.MissingContext, exception.Violation);
     }
 
 
     [TestMethod]
     public async Task NoResurrectionARemovedEntryStaysAbsentAcrossASecondSession()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         //The initiator observed and removed an entry the responder still holds. The first session must drop it
         //on both sides; a second back-to-back session over the converged states must leave it absent, proving
@@ -841,9 +755,7 @@ internal sealed class RemoveAwareReconciliationLawTests
     [TestMethod]
     public async Task QuiescenceEqualSnapshotsExchangeNoFetchElementsOrDropFrames()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         //Identical snapshots on both sides: the symmetric difference is empty, so no entry frame crosses; only
         //the offer, the causal-context exchange, and the done marker do.
@@ -852,16 +764,18 @@ internal sealed class RemoveAwareReconciliationLawTests
         RemoveAwareReconciliationHost initiatorHost = new(snapshot);
         RemoveAwareReconciliationHost responderHost = new(snapshot);
 
-        using AntiEntropySession<DottedEntry<string>> initiator = new(AntiEntropyRole.Initiator, ContentHashContract, initiatorHost.Items, DefaultBatchSize, BaseMemoryPool.Shared, localContext: initiatorHost.LocalContext);
-        using AntiEntropySession<DottedEntry<string>> responder = new(AntiEntropyRole.Responder, ContentHashContract, responderHost.Items, DefaultBatchSize, BaseMemoryPool.Shared, localContext: responderHost.LocalContext);
+        using AntiEntropySession<DottedEntry<string>> initiator = new(AntiEntropyRole.Initiator, ContentHashContract, initiatorHost.Items, DefaultBatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared, localContext: initiatorHost.LocalContext);
+        using AntiEntropySession<DottedEntry<string>> responder = new(AntiEntropyRole.Responder, ContentHashContract, responderHost.Items, DefaultBatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared, localContext: responderHost.LocalContext);
 
         FrameCensus toResponder = new();
         FrameCensus toInitiator = new();
 
         Task initiatorRun = initiator.RunAsync(
-            toResponder.Wrap(responder),
+            TriggerAfterOffer(toResponder.Wrap(responder), responder, initiatorHost.Items, responderHost.Items),
             initiatorHost.ResolveDifference,
-            null,
+            initiatorHost.ReadEntries,
+            initiatorHost.ReadItemDot,
+            RemoveAwareReconciliationHost.ReadDot,
             initiatorHost.ApplyElements,
             applyDrops: initiatorHost.ApplyDrops,
             mergeContext: initiatorHost.MergeContext,
@@ -870,13 +784,15 @@ internal sealed class RemoveAwareReconciliationLawTests
         Task responderRun = responder.RunAsync(
             toInitiator.Wrap(initiator),
             null,
-            responderHost.ServeFetch,
+            responderHost.ReadEntries,
+            responderHost.ReadItemDot,
+            RemoveAwareReconciliationHost.ReadDot,
             responderHost.ApplyElements,
             applyDrops: responderHost.ApplyDrops,
             mergeContext: responderHost.MergeContext,
             cancellationToken: cancellationToken);
 
-        await PaceUntilInitiatorCompletesAsync(initiator, responder, cancellationToken).ConfigureAwait(false);
+        await ReconciliationPacing.EndInitiatorAsync(initiator, initiatorRun, responderRun).ConfigureAwait(false);
 
         responder.Complete();
         await Task.WhenAll(initiatorRun, responderRun).ConfigureAwait(false);
@@ -909,9 +825,7 @@ internal sealed class RemoveAwareReconciliationLawTests
     [TestMethod]
     public async Task AddOnlyDegeneracyWithNullLocalContextConvergesElementSetsAndSendsNoContextOrDropFrames()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         //The add-only socket-proof shape: a shared ancestor plus a per-side surplus, with a null local context
         //so the sessions are byte-for-byte the add-only path -- no context exchange, no drop frame.
@@ -922,8 +836,8 @@ internal sealed class RemoveAwareReconciliationLawTests
         ReadOnlyMemory<byte>[] initiatorItems = ProjectHashes(initiatorSet);
         ReadOnlyMemory<byte>[] responderItems = ProjectHashes(responderSet);
 
-        using AntiEntropySession<DottedEntry<string>> initiator = new(AntiEntropyRole.Initiator, ContentHashContract, initiatorItems, BaseMemoryPool.Shared);
-        using AntiEntropySession<DottedEntry<string>> responder = new(AntiEntropyRole.Responder, ContentHashContract, responderItems, BaseMemoryPool.Shared);
+        using AntiEntropySession<DottedEntry<string>> initiator = new(AntiEntropyRole.Initiator, ContentHashContract, initiatorItems, DefaultBatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
+        using AntiEntropySession<DottedEntry<string>> responder = new(AntiEntropyRole.Responder, ContentHashContract, responderItems, DefaultBatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
 
         Dictionary<string, DottedEntry<string>> initiatorDirectory = BuildEntryDirectory(initiatorSet);
         Dictionary<string, DottedEntry<string>> responderDirectory = BuildEntryDirectory(responderSet);
@@ -931,16 +845,16 @@ internal sealed class RemoveAwareReconciliationLawTests
 
         //The add-only resolver partitions the decoded difference into a fetch for digests it lacks and a push
         //for digests it holds; the empty peer context is ignored and no local drops arise.
-        ResolveReconciliationDifferenceDelegate<DottedEntry<string>> resolve = (decoded, _) =>
+        ResolveReconciliationDifferenceDelegate resolve = (decoded, _) =>
         {
             ImmutableArray<ReadOnlyMemory<byte>>.Builder fetch = ImmutableArray.CreateBuilder<ReadOnlyMemory<byte>>();
-            ImmutableArray<ReconciliationElementEntry<DottedEntry<string>>>.Builder push = ImmutableArray.CreateBuilder<ReconciliationElementEntry<DottedEntry<string>>>();
+            ImmutableArray<ReadOnlyMemory<byte>>.Builder push = ImmutableArray.CreateBuilder<ReadOnlyMemory<byte>>();
             foreach(ReadOnlyMemory<byte> item in decoded)
             {
                 string hex = Convert.ToHexString(item.Span);
                 if(initiatorHexes.Contains(hex))
                 {
-                    push.Add(new ReconciliationElementEntry<DottedEntry<string>>(item, initiatorDirectory[hex]));
+                    push.Add(item);
                 }
                 else
                 {
@@ -948,10 +862,13 @@ internal sealed class RemoveAwareReconciliationLawTests
                 }
             }
 
-            return new ReconciliationDifferenceResolution<DottedEntry<string>>(fetch.ToImmutable(), push.ToImmutable());
+            return new ReconciliationDifferenceResolution(fetch.ToImmutable(), push.ToImmutable());
         };
 
-        ServeReconciliationFetchDelegate<DottedEntry<string>> serve = items =>
+        ReadReconciliationEntriesDelegate<DottedEntry<string>> readPush = items =>
+            [.. items.Select(item => new ReconciliationElementEntry<DottedEntry<string>>(item, initiatorDirectory[Convert.ToHexString(item.Span)]))];
+
+        ReadReconciliationEntriesDelegate<DottedEntry<string>> serve = items =>
             [.. items.Select(item => new ReconciliationElementEntry<DottedEntry<string>>(item, responderDirectory[Convert.ToHexString(item.Span)]))];
 
         HashSet<string> initiatorElements = [.. initiatorSet.Elements];
@@ -962,7 +879,7 @@ internal sealed class RemoveAwareReconciliationLawTests
                 initiatorElements.Add(entry.Element.Value);
             }
 
-            return new ValueTask<ImmutableArray<DotState>>(ImmutableArray<DotState>.Empty);
+            return ValueTask.CompletedTask;
         };
 
         HashSet<string> responderElements = [.. responderSet.Elements];
@@ -973,16 +890,16 @@ internal sealed class RemoveAwareReconciliationLawTests
                 responderElements.Add(entry.Element.Value);
             }
 
-            return new ValueTask<ImmutableArray<DotState>>(ImmutableArray<DotState>.Empty);
+            return ValueTask.CompletedTask;
         };
 
         FrameCensus toResponder = new();
         FrameCensus toInitiator = new();
 
-        Task initiatorRun = initiator.RunAsync(toResponder.Wrap(responder), resolve, null, applyToInitiator, cancellationToken: cancellationToken);
-        Task responderRun = responder.RunAsync(toInitiator.Wrap(initiator), null, serve, applyToResponder, cancellationToken: cancellationToken);
+        Task initiatorRun = initiator.RunAsync(TriggerAfterOffer(toResponder.Wrap(responder), responder, initiatorItems, responderItems), resolve, readPush, null, null, applyToInitiator, cancellationToken: cancellationToken);
+        Task responderRun = responder.RunAsync(toInitiator.Wrap(initiator), null, serve, null, null, applyToResponder, cancellationToken: cancellationToken);
 
-        await PaceUntilInitiatorCompletesAsync(initiator, responder, cancellationToken).ConfigureAwait(false);
+        await ReconciliationPacing.EndInitiatorAsync(initiator, initiatorRun, responderRun).ConfigureAwait(false);
 
         responder.Complete();
         await Task.WhenAll(initiatorRun, responderRun).ConfigureAwait(false);
@@ -1002,9 +919,7 @@ internal sealed class RemoveAwareReconciliationLawTests
     [DoNotParallelize]
     public async Task MemoryAFullRemoveAwareSessionLeavesNoActiveRentals()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         RentalAccountant accountant = new();
         using(accountant)
@@ -1020,13 +935,15 @@ internal sealed class RemoveAwareReconciliationLawTests
 
             //Inject the pool into both sessions through the pool-bearing constructor; each builds its encoder and
             //(for the initiator) decoder over the pool and disposes them when the session is disposed.
-            using AntiEntropySession<DottedEntry<string>> initiator = new(AntiEntropyRole.Initiator, ContentHashContract, initiatorHost.Items, DefaultBatchSize, pool, localContext: initiatorHost.LocalContext);
-            using AntiEntropySession<DottedEntry<string>> responder = new(AntiEntropyRole.Responder, ContentHashContract, responderHost.Items, DefaultBatchSize, pool, localContext: responderHost.LocalContext);
+            using AntiEntropySession<DottedEntry<string>> initiator = new(AntiEntropyRole.Initiator, ContentHashContract, initiatorHost.Items, DefaultBatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, pool, localContext: initiatorHost.LocalContext);
+            using AntiEntropySession<DottedEntry<string>> responder = new(AntiEntropyRole.Responder, ContentHashContract, responderHost.Items, DefaultBatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, pool, localContext: responderHost.LocalContext);
 
             Task initiatorRun = initiator.RunAsync(
-                Forward(responder),
+                TriggerAfterOffer(Forward(responder), responder, initiatorHost.Items, responderHost.Items),
                 initiatorHost.ResolveDifference,
-                null,
+                initiatorHost.ReadEntries,
+                initiatorHost.ReadItemDot,
+                RemoveAwareReconciliationHost.ReadDot,
                 initiatorHost.ApplyElements,
                 applyDrops: initiatorHost.ApplyDrops,
                 mergeContext: initiatorHost.MergeContext,
@@ -1035,13 +952,15 @@ internal sealed class RemoveAwareReconciliationLawTests
             Task responderRun = responder.RunAsync(
                 Forward(initiator),
                 null,
-                responderHost.ServeFetch,
+                responderHost.ReadEntries,
+                responderHost.ReadItemDot,
+                RemoveAwareReconciliationHost.ReadDot,
                 responderHost.ApplyElements,
                 applyDrops: responderHost.ApplyDrops,
                 mergeContext: responderHost.MergeContext,
                 cancellationToken: cancellationToken);
 
-            await PaceUntilInitiatorCompletesAsync(initiator, responder, cancellationToken).ConfigureAwait(false);
+            await ReconciliationPacing.EndInitiatorAsync(initiator, initiatorRun, responderRun).ConfigureAwait(false);
 
             responder.Complete();
             await Task.WhenAll(initiatorRun, responderRun).ConfigureAwait(false);
@@ -1075,13 +994,15 @@ internal sealed class RemoveAwareReconciliationLawTests
         RemoveAwareReconciliationHost initiatorHost = new(initiatorStart);
         RemoveAwareReconciliationHost responderHost = new(responderStart);
 
-        using AntiEntropySession<DottedEntry<string>> initiator = new(AntiEntropyRole.Initiator, ContentHashContract, initiatorHost.Items, DefaultBatchSize, BaseMemoryPool.Shared, localContext: initiatorHost.LocalContext);
-        using AntiEntropySession<DottedEntry<string>> responder = new(AntiEntropyRole.Responder, ContentHashContract, responderHost.Items, DefaultBatchSize, BaseMemoryPool.Shared, localContext: responderHost.LocalContext);
+        using AntiEntropySession<DottedEntry<string>> initiator = new(AntiEntropyRole.Initiator, ContentHashContract, initiatorHost.Items, DefaultBatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared, localContext: initiatorHost.LocalContext);
+        using AntiEntropySession<DottedEntry<string>> responder = new(AntiEntropyRole.Responder, ContentHashContract, responderHost.Items, DefaultBatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared, localContext: responderHost.LocalContext);
 
         Task initiatorRun = initiator.RunAsync(
-            Forward(responder),
+            TriggerAfterOffer(Forward(responder), responder, initiatorHost.Items, responderHost.Items),
             initiatorHost.ResolveDifference,
-            null,
+            initiatorHost.ReadEntries,
+            initiatorHost.ReadItemDot,
+            RemoveAwareReconciliationHost.ReadDot,
             initiatorHost.ApplyElements,
             applyDrops: initiatorHost.ApplyDrops,
             mergeContext: initiatorHost.MergeContext,
@@ -1090,13 +1011,15 @@ internal sealed class RemoveAwareReconciliationLawTests
         Task responderRun = responder.RunAsync(
             Forward(initiator),
             null,
-            responderHost.ServeFetch,
+            responderHost.ReadEntries,
+            responderHost.ReadItemDot,
+            RemoveAwareReconciliationHost.ReadDot,
             responderHost.ApplyElements,
             applyDrops: responderHost.ApplyDrops,
             mergeContext: responderHost.MergeContext,
             cancellationToken: cancellationToken);
 
-        await PaceUntilInitiatorCompletesAsync(initiator, responder, cancellationToken).ConfigureAwait(false);
+        await ReconciliationPacing.EndInitiatorAsync(initiator, initiatorRun, responderRun).ConfigureAwait(false);
 
         responder.Complete();
         await Task.WhenAll(initiatorRun, responderRun).ConfigureAwait(false);
@@ -1118,16 +1041,18 @@ internal sealed class RemoveAwareReconciliationLawTests
         RemoveAwareReconciliationHost initiatorHost = new(initiatorStart);
         RemoveAwareReconciliationHost responderHost = new(responderStart);
 
-        using AntiEntropySession<DottedEntry<string>> initiator = new(AntiEntropyRole.Initiator, ContentHashContract, initiatorHost.Items, DefaultBatchSize, BaseMemoryPool.Shared, localContext: initiatorHost.LocalContext);
-        using AntiEntropySession<DottedEntry<string>> responder = new(AntiEntropyRole.Responder, ContentHashContract, responderHost.Items, DefaultBatchSize, BaseMemoryPool.Shared, localContext: responderHost.LocalContext);
+        using AntiEntropySession<DottedEntry<string>> initiator = new(AntiEntropyRole.Initiator, ContentHashContract, initiatorHost.Items, DefaultBatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared, localContext: initiatorHost.LocalContext);
+        using AntiEntropySession<DottedEntry<string>> responder = new(AntiEntropyRole.Responder, ContentHashContract, responderHost.Items, DefaultBatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared, localContext: responderHost.LocalContext);
 
         FrameCensus toResponder = new();
         FrameCensus toInitiator = new();
 
         Task initiatorRun = initiator.RunAsync(
-            toResponder.Wrap(responder),
+            TriggerAfterOffer(toResponder.Wrap(responder), responder, initiatorHost.Items, responderHost.Items),
             initiatorHost.ResolveDifference,
-            null,
+            initiatorHost.ReadEntries,
+            initiatorHost.ReadItemDot,
+            RemoveAwareReconciliationHost.ReadDot,
             initiatorHost.ApplyElements,
             applyDrops: initiatorHost.ApplyDrops,
             mergeContext: initiatorHost.MergeContext,
@@ -1136,13 +1061,15 @@ internal sealed class RemoveAwareReconciliationLawTests
         Task responderRun = responder.RunAsync(
             toInitiator.Wrap(initiator),
             null,
-            responderHost.ServeFetch,
+            responderHost.ReadEntries,
+            responderHost.ReadItemDot,
+            RemoveAwareReconciliationHost.ReadDot,
             responderHost.ApplyElements,
             applyDrops: responderHost.ApplyDrops,
             mergeContext: responderHost.MergeContext,
             cancellationToken: cancellationToken);
 
-        await PaceUntilInitiatorCompletesAsync(initiator, responder, cancellationToken).ConfigureAwait(false);
+        await ReconciliationPacing.EndInitiatorAsync(initiator, initiatorRun, responderRun).ConfigureAwait(false);
 
         responder.Complete();
         await Task.WhenAll(initiatorRun, responderRun).ConfigureAwait(false);
@@ -1202,16 +1129,14 @@ internal sealed class RemoveAwareReconciliationLawTests
     }
 
 
-    private static async Task PaceUntilInitiatorCompletesAsync(AntiEntropySession<DottedEntry<string>> initiator, AntiEntropySession<DottedEntry<string>> responder, CancellationToken cancellationToken)
+    /// <summary>Wraps an initiator's sender so the responder's batches that its decode takes are queued behind its offer.</summary>
+    private static SendReconciliationEnvelopeDelegate<DottedEntry<string>> TriggerAfterOffer(
+        SendReconciliationEnvelopeDelegate<DottedEntry<string>> send,
+        AntiEntropySession<DottedEntry<string>> responder,
+        IReadOnlyList<ReadOnlyMemory<byte>> initiatorItems,
+        IReadOnlyList<ReadOnlyMemory<byte>> responderItems)
     {
-        int triggers = 0;
-        while(initiator.State != AntiEntropySessionState.Completed)
-        {
-            await responder.TriggerBatchAsync(cancellationToken).ConfigureAwait(false);
-            await Task.Delay(1, cancellationToken).ConfigureAwait(false);
-            triggers++;
-            Assert.IsLessThan(TriggerCap, triggers, "The initiator never completed within the trigger cap.");
-        }
+        return ReconciliationPacing.TriggerAfterOffer(send, responder, ReconciliationPacing.BatchesToDecode(ContentHashContract, initiatorItems, responderItems, DefaultBatchSize), DefaultBatchSize);
     }
 
 

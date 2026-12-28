@@ -18,4 +18,4 @@ namespace Lumoin.Verisync.Core;
 /// replica removing a run of another replica's consecutive elements — packs into a single span even though it
 /// carries two dot ranges: the run-length win survives the move to dotted removes.
 /// </remarks>
-public sealed record RgaTombstoneSpan(ImmutableArray<byte> TargetReplica, int TargetFrom, int TargetTo, ImmutableArray<byte> RemoveReplica, int RemoveFrom);
+public sealed record RgaTombstoneSpan(ImmutableArray<byte> TargetReplica, long TargetFrom, long TargetTo, ImmutableArray<byte> RemoveReplica, long RemoveFrom);

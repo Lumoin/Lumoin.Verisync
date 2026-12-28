@@ -1,5 +1,6 @@
 using Lumoin.Verisync.Core;
 using System;
+using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Runtime.InteropServices;
 using System.Text.Json;
@@ -22,9 +23,22 @@ namespace Lumoin.Verisync.Json;
 /// <see cref="System.IO.Pipelines.PipeWriter"/> to stream into a channel, or an
 /// <see cref="System.Buffers.ArrayBufferWriter{T}"/> to produce bytes for a host store.
 /// </para>
+/// <para>
+/// Every logical counter (a clock entry's <c>count</c>, a dot's <c>counter</c>, and the bounds of a span) is a
+/// bare JSON number over the whole non-negative range of <see cref="long"/>, read with
+/// <see cref="JsonElement.GetInt64"/>. A consumer that parses numbers as IEEE doubles rounds a counter above
+/// 2^53, which names a different event.
+/// </para>
 /// </remarks>
 public static class CrdtStateJson
 {
+    /// <summary>The wire token of <see cref="AnchorTranslationKind.Exact"/>.</summary>
+    private const string ExactTranslation = "exact";
+
+    /// <summary>The wire token of <see cref="AnchorTranslationKind.Nearest"/>.</summary>
+    private const string NearestTranslation = "nearest";
+
+
     /// <summary>Creates a serializer for <see cref="GCounterState"/>.</summary>
     /// <returns>A serialize delegate.</returns>
     public static SerializeMessageDelegate<GCounterState> CreateGCounterStateSerializer()
@@ -43,7 +57,7 @@ public static class CrdtStateJson
     {
         return JsonMessageGuard.FailClosed<GCounterState>(payload =>
         {
-            using JsonDocument document = JsonDocument.Parse(payload);
+            using JsonDocument document = JsonDocument.Parse(payload, JsonMessageGuard.DocumentOptions);
 
             return ReadGCounterState(document.RootElement);
         });
@@ -68,7 +82,7 @@ public static class CrdtStateJson
     {
         return JsonMessageGuard.FailClosed<VectorClockState>(payload =>
         {
-            using JsonDocument document = JsonDocument.Parse(payload);
+            using JsonDocument document = JsonDocument.Parse(payload, JsonMessageGuard.DocumentOptions);
 
             return ReadVectorClockState(document.RootElement);
         });
@@ -98,7 +112,7 @@ public static class CrdtStateJson
     {
         return JsonMessageGuard.FailClosed<PNCounterState>(payload =>
         {
-            using JsonDocument document = JsonDocument.Parse(payload);
+            using JsonDocument document = JsonDocument.Parse(payload, JsonMessageGuard.DocumentOptions);
             JsonElement root = document.RootElement;
 
             return new PNCounterState(
@@ -158,7 +172,7 @@ public static class CrdtStateJson
 
         return JsonMessageGuard.FailClosed<LwwRegisterState<TValue>>(payload =>
         {
-            using JsonDocument document = JsonDocument.Parse(payload);
+            using JsonDocument document = JsonDocument.Parse(payload, JsonMessageGuard.DocumentOptions);
             JsonElement root = document.RootElement;
             JsonElement value = RequireProperty(root, "value", "An LWW register");
             JsonElement writerElement = RequireProperty(root, "writer", "An LWW register");
@@ -202,7 +216,7 @@ public static class CrdtStateJson
 
         return JsonMessageGuard.FailClosed<DottedVersionVectorSetState<TValue>>(payload =>
         {
-            using JsonDocument document = JsonDocument.Parse(payload);
+            using JsonDocument document = JsonDocument.Parse(payload, JsonMessageGuard.DocumentOptions);
 
             return ReadDottedVersionVectorSetState(document.RootElement, readValue);
         });
@@ -240,7 +254,7 @@ public static class CrdtStateJson
 
         return JsonMessageGuard.FailClosed<OrSetState<TValue>>(payload =>
         {
-            using JsonDocument document = JsonDocument.Parse(payload);
+            using JsonDocument document = JsonDocument.Parse(payload, JsonMessageGuard.DocumentOptions);
 
             return new OrSetState<TValue>(ReadDottedVersionVectorSetState(RequireProperty(document.RootElement, "set", "An OR-set"), readValue));
         });
@@ -278,7 +292,7 @@ public static class CrdtStateJson
 
         return JsonMessageGuard.FailClosed<MvRegisterState<TValue>>(payload =>
         {
-            using JsonDocument document = JsonDocument.Parse(payload);
+            using JsonDocument document = JsonDocument.Parse(payload, JsonMessageGuard.DocumentOptions);
 
             return new MvRegisterState<TValue>(ReadDottedVersionVectorSetState(RequireProperty(document.RootElement, "entries", "An MV-register"), readValue));
         });
@@ -357,7 +371,7 @@ public static class CrdtStateJson
 
         return JsonMessageGuard.FailClosed<RgaState<TValue>>(payload =>
         {
-            using JsonDocument document = JsonDocument.Parse(payload);
+            using JsonDocument document = JsonDocument.Parse(payload, JsonMessageGuard.DocumentOptions);
             JsonElement root = document.RootElement;
 
             JsonElement verticesElement = RequireProperty(root, "vertices", "An RGA");
@@ -479,10 +493,11 @@ public static class CrdtStateJson
             foreach(OffsetTranslationEntry entry in state.CompactedDotAnchors)
             {
                 writer.WriteStartObject();
-                writer.WritePropertyName("dropped");
-                WriteDotState(writer, entry.Dropped);
+                writer.WritePropertyName("consumed");
+                WriteDotState(writer, entry.Consumed);
                 writer.WritePropertyName("target");
                 WriteOffsetAnchorState(writer, entry.Target);
+                writer.WriteString("kind", TranslationKindToString(entry.Kind));
                 writer.WriteEndObject();
             }
 
@@ -495,6 +510,7 @@ public static class CrdtStateJson
                 writer.WriteNumber("previous", entry.PreviousOffset);
                 writer.WritePropertyName("target");
                 WriteOffsetAnchorState(writer, entry.Target);
+                writer.WriteString("kind", TranslationKindToString(entry.Kind));
                 writer.WriteEndObject();
             }
 
@@ -515,7 +531,7 @@ public static class CrdtStateJson
 
         return JsonMessageGuard.FailClosed<OffsetAnchoredSequenceState<TValue>>(payload =>
         {
-            using JsonDocument document = JsonDocument.Parse(payload);
+            using JsonDocument document = JsonDocument.Parse(payload, JsonMessageGuard.DocumentOptions);
             JsonElement root = document.RootElement;
 
             JsonElement baseElement = RequireProperty(root, "base", "An offset-anchored sequence");
@@ -572,8 +588,9 @@ public static class CrdtStateJson
             foreach(JsonElement entry in dotAnchorsElement.EnumerateArray())
             {
                 dotAnchors.Add(new OffsetTranslationEntry(
-                    ReadDotState(RequireProperty(entry, "dropped", "A compacted dot anchor")),
-                    ReadOffsetAnchorState(RequireProperty(entry, "target", "A compacted dot anchor"))));
+                    ReadDotState(RequireProperty(entry, "consumed", "A compacted dot anchor")),
+                    ReadOffsetAnchorState(RequireProperty(entry, "target", "A compacted dot anchor")),
+                    ReadTranslationKind(RequireProperty(entry, "kind", "A compacted dot anchor"))));
             }
 
             JsonElement baseOffsetsElement = RequireProperty(root, "compactedBaseOffsets", "An offset-anchored sequence");
@@ -582,7 +599,8 @@ public static class CrdtStateJson
             {
                 baseOffsets.Add(new OffsetBaseAnchorEntry(
                     ReadNonNegative(RequireProperty(entry, "previous", "A compacted base offset"), "A compacted base offset's previous offset"),
-                    ReadOffsetAnchorState(RequireProperty(entry, "target", "A compacted base offset"))));
+                    ReadOffsetAnchorState(RequireProperty(entry, "target", "A compacted base offset")),
+                    ReadTranslationKind(RequireProperty(entry, "kind", "A compacted base offset"))));
             }
 
             return new OffsetAnchoredSequenceState<TValue>(
@@ -717,7 +735,7 @@ public static class CrdtStateJson
 
         return JsonMessageGuard.FailClosed<RgaRunState<TValue>>(payload =>
         {
-            using JsonDocument document = JsonDocument.Parse(payload);
+            using JsonDocument document = JsonDocument.Parse(payload, JsonMessageGuard.DocumentOptions);
             JsonElement root = document.RootElement;
 
             JsonElement runsElement = RequireProperty(root, "runs", "An RGA run state");
@@ -747,9 +765,9 @@ public static class CrdtStateJson
             ImmutableArray<RgaTombstoneSpan>.Builder spans = ImmutableArray.CreateBuilder<RgaTombstoneSpan>(spansElement.GetArrayLength());
             foreach(JsonElement span in spansElement.EnumerateArray())
             {
-                int targetFrom = RequireProperty(span, "targetFrom", "A tombstone span").GetInt32();
-                int targetTo = RequireProperty(span, "targetTo", "A tombstone span").GetInt32();
-                int removeFrom = RequireProperty(span, "removeFrom", "A tombstone span").GetInt32();
+                long targetFrom = RequireProperty(span, "targetFrom", "A tombstone span").GetInt64();
+                long targetTo = RequireProperty(span, "targetTo", "A tombstone span").GetInt64();
+                long removeFrom = RequireProperty(span, "removeFrom", "A tombstone span").GetInt64();
                 if(targetFrom < 1 || targetTo < targetFrom || removeFrom < 1)
                 {
                     throw new JsonException($"A tombstone span must satisfy 1 <= targetFrom <= targetTo and removeFrom >= 1, got targetFrom {targetFrom}, targetTo {targetTo}, removeFrom {removeFrom}.");
@@ -792,8 +810,8 @@ public static class CrdtStateJson
             ImmutableArray<RgaTranslationSpan>.Builder translationSpans = ImmutableArray.CreateBuilder<RgaTranslationSpan>(translationSpansElement.GetArrayLength());
             foreach(JsonElement span in translationSpansElement.EnumerateArray())
             {
-                int from = RequireProperty(span, "from", "A translation span").GetInt32();
-                int to = RequireProperty(span, "to", "A translation span").GetInt32();
+                long from = RequireProperty(span, "from", "A translation span").GetInt64();
+                long to = RequireProperty(span, "to", "A translation span").GetInt64();
                 if(from < 1 || to < from)
                 {
                     throw new JsonException($"A translation span must satisfy 1 <= from <= to, got from {from}, to {to}.");
@@ -858,6 +876,38 @@ public static class CrdtStateJson
     }
 
 
+    /// <summary>The wire token of a translation entry's kind.</summary>
+    /// <param name="kind">The kind to write.</param>
+    /// <returns>The token.</returns>
+    /// <exception cref="JsonException">Thrown for a kind no translation carries.</exception>
+    private static string TranslationKindToString(AnchorTranslationKind kind)
+    {
+        return kind switch
+        {
+            AnchorTranslationKind.Exact => ExactTranslation,
+            AnchorTranslationKind.Nearest => NearestTranslation,
+            _ => throw new JsonException($"Unknown anchor translation kind '{kind}'.")
+        };
+    }
+
+
+    /// <summary>Reads a translation entry's kind from its wire token.</summary>
+    /// <param name="element">The element carrying the token.</param>
+    /// <returns>The kind.</returns>
+    /// <exception cref="JsonException">Thrown for a token that names no kind.</exception>
+    private static AnchorTranslationKind ReadTranslationKind(JsonElement element)
+    {
+        string? token = element.GetString();
+
+        return token switch
+        {
+            ExactTranslation => AnchorTranslationKind.Exact,
+            NearestTranslation => AnchorTranslationKind.Nearest,
+            _ => throw new JsonException($"Unknown anchor translation kind '{token}'.")
+        };
+    }
+
+
     private static int ReadNonNegative(JsonElement element, string label)
     {
         int value = element.GetInt32();
@@ -917,15 +967,22 @@ public static class CrdtStateJson
     {
         JsonElement entriesElement = RequireProperty(element, "entries", "A replica-counter set");
         ImmutableArray<ReplicaCounterEntry>.Builder entries = ImmutableArray.CreateBuilder<ReplicaCounterEntry>(entriesElement.GetArrayLength());
+        var named = new HashSet<ReplicaId>(entriesElement.GetArrayLength());
         foreach(JsonElement entry in entriesElement.EnumerateArray())
         {
-            int count = RequireProperty(entry, "count", "A replica-counter entry").GetInt32();
+            long count = RequireProperty(entry, "count", "A replica-counter entry").GetInt64();
             if(count < 0)
             {
                 throw new JsonException($"A replica counter cannot be negative, got {count}.");
             }
 
-            entries.Add(new ReplicaCounterEntry(ReadReplicaBytes(RequireProperty(entry, "replica", "A replica-counter entry").GetString()!), count));
+            ImmutableArray<byte> replica = ReadReplicaBytes(RequireProperty(entry, "replica", "A replica-counter entry").GetString()!);
+            if(!named.Add(ReplicaId.FromSpan(replica.AsSpan())))
+            {
+                throw new JsonException("A replica-counter set names a replica more than once.");
+            }
+
+            entries.Add(new ReplicaCounterEntry(replica, count));
         }
 
         return entries.ToImmutable();
@@ -989,9 +1046,9 @@ public static class CrdtStateJson
     }
 
 
-    private static int ReadDotCounter(JsonElement element)
+    private static long ReadDotCounter(JsonElement element)
     {
-        int counter = RequireProperty(element, "counter", "A dot").GetInt32();
+        long counter = RequireProperty(element, "counter", "A dot").GetInt64();
         if(counter < 1)
         {
             throw new JsonException($"A dot counter is at least one, got {counter}.");

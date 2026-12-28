@@ -23,6 +23,10 @@ internal sealed class ThrowingOwnerMemoryPool: MemoryPool<byte>
     }
 
 
+    /// <summary>The inner owner whose release was refused, held until the pool is disposed.</summary>
+    private IMemoryOwner<byte>? Refused { get; set; }
+
+
     /// <summary>The number of rentals handed out.</summary>
     public int Rented { get; private set; }
 
@@ -51,10 +55,15 @@ internal sealed class ThrowingOwnerMemoryPool: MemoryPool<byte>
     }
 
 
-    /// <summary>Leaves the inner pool under the caller's ownership.</summary>
+    /// <summary>Returns the owner whose release was refused and leaves the inner pool under the caller's ownership.</summary>
     /// <param name="disposing">Whether disposal was requested explicitly.</param>
     protected override void Dispose(bool disposing)
     {
+        if(disposing)
+        {
+            Refused?.Dispose();
+            Refused = null;
+        }
     }
 
 
@@ -85,6 +94,7 @@ internal sealed class ThrowingOwnerMemoryPool: MemoryPool<byte>
             if(throws)
             {
                 pool.FaultedReleases++;
+                pool.Refused = inner;
 
                 throw new InvalidOperationException("The rental cannot be released.");
             }

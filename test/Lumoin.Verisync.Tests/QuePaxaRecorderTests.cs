@@ -28,7 +28,7 @@ internal sealed class QuePaxaRecorderTests
     private static ProposerLane OtherReplicaLane { get; } = ProposerLane.For(ReplicaB);
 
     /// <summary>A second lane on the leader's own replica, which the binding declines because it binds a lane.</summary>
-    private static ProposerLane SecondLaneOfLeaderReplica { get; } = new(ReplicaA, 1);
+    private static ProposerLane SecondLaneOfLeaderReplica { get; } = new(ReplicaA, ProposerEpoch.First, 1);
 
     /// <summary>The round's first step, which is the only step the downgrade applies at.</summary>
     private static RecorderStep Four { get; } = RecorderStep.RoundOnePhaseZero;
@@ -100,6 +100,25 @@ internal sealed class QuePaxaRecorderTests
 
         Assert.AreEqual(carried, afterLed.Register.First);
         Assert.AreEqual(afterLed.Register.First, afterLeaderless.Register.First);
+    }
+
+
+    /// <summary>
+    /// The binding covers the epoch: lane zero of the leader's own replica under another epoch is declined at the
+    /// round's first step, in either direction.
+    /// </summary>
+    [TestMethod]
+    public void AReservedClaimFromAnotherEpochOfTheLeadersReplicaIsDeclined()
+    {
+        ProposerLane restarted = ProposerLane.For(ReplicaA, new ProposerEpoch(1UL));
+
+        (_, RecordSummary<string> successorsClaim) = QuePaxaRecorder<string>.LedBy(LeaderLane).Record(Four, Reserved(restarted, "b"));
+        (_, RecordSummary<string> predecessorsClaim) = QuePaxaRecorder<string>.LedBy(restarted).Record(Four, Reserved(LeaderLane, "a"));
+        (_, RecordSummary<string> leadersOwn) = QuePaxaRecorder<string>.LedBy(restarted).Record(Four, Reserved(restarted, "b"));
+
+        Assert.AreEqual(ProposalPriority.Lowest, successorsClaim.First!.Key.Priority);
+        Assert.AreEqual(ProposalPriority.Lowest, predecessorsClaim.First!.Key.Priority);
+        Assert.AreEqual(ProposalPriority.Reserved, leadersOwn.First!.Key.Priority);
     }
 
 

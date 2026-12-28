@@ -32,9 +32,9 @@ namespace Lumoin.Verisync.Core;
 /// symbols a peer must absorb tracks the size of the symmetric difference, which neither side knows before
 /// the exchange; an encoder that could state a budget would not be rateless. A layer that shapes or paces
 /// this traffic therefore sizes a batch rather than an operation, and it can size that exactly: a symbol is
-/// <see cref="ReconciliationContract.ItemWidth"/> plus <see cref="ReconciliationContract.ChecksumWidth"/>
-/// bytes of payload, and the batch's own symbol count is whatever the caller put in it. A hint claiming a
-/// whole operation's size would be a fiction whichever number it carried.
+/// <see cref="ReconciliationContract.SymbolWidth"/> bytes of payload, and the batch's own symbol count is
+/// whatever the caller put in it. A hint claiming a whole operation's size would be a fiction whichever number
+/// it carried.
 /// </para>
 /// <para>
 /// Delay, loss and reordering of symbols cost the exchange nothing but time. The encoding is linear over
@@ -163,24 +163,29 @@ public sealed class ReconciliationEncoder: IDisposable
     {
         ObjectDisposedException.ThrowIf(disposed, this);
 
-        //Append the cell first (it starts all zero), then fold pending cursors straight into its spans. No
-        //Append happens between obtaining the spans and snapshotting, so the spans stay valid throughout.
-        int i = Cells.Append();
-        long index = i;
-
-        //Fold in every pending cursor that visits this index, then advance and re-queue it past the index.
-        while(PendingCursors.TryPeek(out _, out long nextIndex) && nextIndex == index)
-        {
-            PendingCursors.TryDequeue(out WalkCursor cursor, out long cursorIndex);
-            var position = new ReconciliationWalkPosition(cursorIndex, cursor.State);
-            FoldInto(Cells.SumAt(i), Cells.ChecksumAt(i), Items.ItemAt(cursor.ItemIndex).Span, cursor.Checksum);
-
-            position = ReconciliationIndexWalk.Next(position);
-            cursor.State = position.State;
-            PendingCursors.Enqueue(cursor, position.Index);
-        }
+        int i = ProduceCell();
 
         return new ReconciliationSymbol(Cells.SumAt(i), Cells.ChecksumAt(i));
+    }
+
+
+    /// <summary>
+    /// Produces the next <paramref name="count"/> symbols, as that many calls of <see cref="ProduceNext"/> do, and hands
+    /// none out; <see cref="CopySymbolsTo"/> and <see cref="SymbolAt(int)"/> read them.
+    /// </summary>
+    /// <remarks>No managed object is made for a symbol. The cells are stored in memory from the pool.</remarks>
+    /// <param name="count">The number of symbols to produce; at least one.</param>
+    /// <exception cref="ArgumentOutOfRangeException">Thrown when <paramref name="count"/> is below one.</exception>
+    /// <exception cref="ObjectDisposedException">Thrown when the encoder has been disposed.</exception>
+    public void Produce(int count)
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        ArgumentOutOfRangeException.ThrowIfLessThan(count, 1);
+
+        for(int i = 0; i < count; i++)
+        {
+            _ = ProduceCell();
+        }
     }
 
 
@@ -202,6 +207,25 @@ public sealed class ReconciliationEncoder: IDisposable
         }
 
         return new ReconciliationSymbol(Cells.SumAt(index), Cells.ChecksumAt(index));
+    }
+
+
+    /// <summary>
+    /// Copies the current value of consecutive produced symbols into memory the caller lends, in the layout
+    /// <see cref="ReconciliationContract.SymbolWidth"/> states. Every argument is checked before anything is written.
+    /// </summary>
+    /// <remarks>No managed object is made for a symbol.</remarks>
+    /// <param name="startIndex">The index of the first symbol; from zero through <see cref="ProducedCount"/>.</param>
+    /// <param name="count">The number of symbols, none of them past <see cref="ProducedCount"/>. Zero copies nothing.</param>
+    /// <param name="destination">The memory to write to, from its start, of at least <paramref name="count"/> symbols. What is left over is not written.</param>
+    /// <exception cref="ArgumentOutOfRangeException">Thrown when <paramref name="startIndex"/> or <paramref name="count"/> reaches outside the produced range.</exception>
+    /// <exception cref="ArgumentException">Thrown when <paramref name="destination"/> is too short for the symbols.</exception>
+    /// <exception cref="ObjectDisposedException">Thrown when the encoder has been disposed.</exception>
+    public void CopySymbolsTo(int startIndex, int count, Span<byte> destination)
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+
+        Cells.CopySymbolsTo(startIndex, count, destination);
     }
 
 
@@ -279,6 +303,30 @@ public sealed class ReconciliationEncoder: IDisposable
         {
             ExceptionDispatchInfo.Throw(failure);
         }
+    }
+
+
+    /// <summary>Appends the next cell and folds into it every item whose walk visits it.</summary>
+    /// <returns>The cell's index.</returns>
+    private int ProduceCell()
+    {
+        //Append the cell first (it starts all zero), then fold pending cursors straight into its spans.
+        int i = Cells.Append();
+        long index = i;
+
+        //Fold in every pending cursor that visits this index, then advance and re-queue it past the index.
+        while(PendingCursors.TryPeek(out _, out long nextIndex) && nextIndex == index)
+        {
+            PendingCursors.TryDequeue(out WalkCursor cursor, out long cursorIndex);
+            var position = new ReconciliationWalkPosition(cursorIndex, cursor.State);
+            FoldInto(Cells.SumAt(i), Cells.ChecksumAt(i), Items.ItemAt(cursor.ItemIndex).Span, cursor.Checksum);
+
+            position = ReconciliationIndexWalk.Next(position);
+            cursor.State = position.State;
+            PendingCursors.Enqueue(cursor, position.Index);
+        }
+
+        return i;
     }
 
 

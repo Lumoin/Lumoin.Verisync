@@ -30,7 +30,7 @@ internal sealed class OrSetPropertyTests
     {
         Gen.Select(GenSet, GenSet, (a, b) => (a, b)).Sample(pair =>
         {
-            Assert.AreEqual(pair.a.Merge(pair.b), pair.b.Merge(pair.a));
+            Assert.AreEqual(RestorableMerge.Check(pair.a.Merge(pair.b)), pair.b.Merge(pair.a));
         });
     }
 

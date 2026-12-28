@@ -41,7 +41,7 @@ public static class VerisyncMetrics
     /// </remarks>
     public static Counter<long> ConsensusWrites { get; } = Meter.CreateCounter<long>(VerisyncTelemetry.ConsensusWrites, "{write}");
 
-    /// <summary>Histogram for how many consensus attempts one write spent.</summary>
+    /// <summary>Histogram for how many attempts of its budget one write spent, the ones that proposed nothing included.</summary>
     public static Histogram<int> ConsensusWriteAttempts { get; } = Meter.CreateHistogram<int>(VerisyncTelemetry.ConsensusWriteAttempts, "{attempt}");
 
     /// <summary>Gauge for the size of the membership a register's next write runs under.</summary>

@@ -28,7 +28,7 @@ internal sealed class QuePaxaLeaderScheduleTests
     {
         QuePaxaLeaderSchedule schedule = Schedule();
 
-        Assert.AreEqual(ProposerLane.For(First), schedule.LeaderFor(null));
+        Assert.AreEqual(ProposerLane.For(First), schedule.LeaderFor(null, null));
         Assert.AreSequenceEqual(new[] { First, Second, Third }, schedule.ScheduleFor(null).Order);
     }
 
@@ -41,7 +41,7 @@ internal sealed class QuePaxaLeaderScheduleTests
     {
         QuePaxaLeaderSchedule schedule = Schedule();
 
-        Assert.AreEqual(ProposerLane.For(Second), schedule.LeaderFor(Second));
+        Assert.AreEqual(ProposerLane.For(Second), schedule.LeaderFor(Second, ProposerEpoch.First));
 
         //Asserting only the head would miss a right leader beside an unrotated order.
         Assert.AreSequenceEqual(new[] { Second, Third, First }, schedule.ScheduleFor(Second).Order);
@@ -58,7 +58,7 @@ internal sealed class QuePaxaLeaderScheduleTests
     {
         QuePaxaLeaderSchedule schedule = Schedule();
 
-        Assert.IsNull(schedule.LeaderFor(Stranger));
+        Assert.IsNull(schedule.LeaderFor(Stranger, ProposerEpoch.First));
         Assert.AreSequenceEqual(new[] { First, Second, Third }, schedule.ScheduleFor(Stranger).Order);
 
         Assert.ThrowsExactly<ArgumentException>(() => _ = schedule.Schedule.RotateTo(Stranger));
@@ -74,10 +74,62 @@ internal sealed class QuePaxaLeaderScheduleTests
     {
         QuePaxaLeaderSchedule schedule = Schedule();
 
-        Assert.AreEqual(0, schedule.LeaderFor(null)!.Value.Lane);
-        Assert.AreEqual(0, schedule.LeaderFor(Second)!.Value.Lane);
+        Assert.AreEqual(0, schedule.LeaderFor(null, null)!.Value.Lane);
+        Assert.AreEqual(0, schedule.LeaderFor(Second, ProposerEpoch.First)!.Value.Lane);
 
-        Assert.AreNotEqual(new ProposerLane(Second, 1), schedule.LeaderFor(Second));
+        Assert.AreNotEqual(new ProposerLane(Second, ProposerEpoch.First, 1), schedule.LeaderFor(Second, ProposerEpoch.First));
+    }
+
+
+    /// <summary>
+    /// The leader is the register instance that wrote the previous version, so its epoch is part of the answer
+    /// and the replica alone does not lead, while the hedging order stays by replica.
+    /// </summary>
+    [TestMethod]
+    public void TheDerivedLeaderCarriesTheEpochThePreviousVersionWasWrittenUnder()
+    {
+        QuePaxaLeaderSchedule schedule = Schedule();
+        ProposerEpoch epoch = new(5UL);
+
+        Assert.AreEqual(ProposerLane.For(Second, epoch), schedule.LeaderFor(Second, epoch));
+        Assert.AreNotEqual(schedule.LeaderFor(Second, ProposerEpoch.First), schedule.LeaderFor(Second, epoch));
+        Assert.AreEqual(ProposerLane.For(Second, epoch), schedule.RecorderFor<string>(Second, epoch).ConfiguredLeader);
+        Assert.IsNull(schedule.LeaderFor(Stranger, epoch));
+
+        //The claims differ in the epoch alone, so the epoch is what the recorder declines one on.
+        (_, RecordSummary<string> own) = schedule.RecorderFor<string>(Second, epoch).Record(
+            RecorderStep.RoundOnePhaseZero,
+            new PrioritizedProposal<string>(new ProposalKey(ProposalPriority.Reserved, ProposerLane.For(Second, epoch)), "v"));
+        (_, RecordSummary<string> other) = schedule.RecorderFor<string>(Second, epoch).Record(
+            RecorderStep.RoundOnePhaseZero,
+            new PrioritizedProposal<string>(new ProposalKey(ProposalPriority.Reserved, ProposerLane.For(Second)), "v"));
+
+        Assert.AreEqual(ProposalPriority.Reserved, own.First!.Key.Priority);
+        Assert.AreEqual(ProposalPriority.Lowest, other.First!.Key.Priority);
+    }
+
+
+    /// <summary>
+    /// The writer and its epoch come from one record, so half of the pair is refused by every derivation instead
+    /// of being read as the first epoch or as the bootstrap.
+    /// </summary>
+    [TestMethod]
+    public void AWriterWithoutItsEpochAndAnEpochWithoutItsWriterAreRefused()
+    {
+        QuePaxaLeaderSchedule schedule = Schedule();
+        (QuePaxaRecorder<string> live, _) = schedule.RecorderFor<string>(null, null).Record(
+            RecorderStep.RoundOnePhaseZero,
+            new PrioritizedProposal<string>(new ProposalKey(new ProposalPriority(10), ProposerLane.For(Second)), "a"));
+        QuePaxaRecorderState<string> snapshot = live.ToState();
+
+        (ReplicaId? Writer, ProposerEpoch? Epoch)[] halves = [(Second, null), (null, new ProposerEpoch(5UL))];
+
+        foreach((ReplicaId? writer, ProposerEpoch? epoch) in halves)
+        {
+            Assert.AreEqual("previousWriterEpoch", Assert.ThrowsExactly<ArgumentException>(() => _ = schedule.LeaderFor(writer, epoch)).ParamName);
+            Assert.AreEqual("previousWriterEpoch", Assert.ThrowsExactly<ArgumentException>(() => _ = schedule.RecorderFor<string>(writer, epoch)).ParamName);
+            Assert.AreEqual("previousWriterEpoch", Assert.ThrowsExactly<ArgumentException>(() => _ = schedule.RecorderFor<string>(writer, epoch, snapshot)).ParamName);
+        }
     }
 
 
@@ -90,13 +142,13 @@ internal sealed class QuePaxaLeaderScheduleTests
     {
         QuePaxaLeaderSchedule schedule = Schedule();
 
-        QuePaxaRecorder<string> led = schedule.RecorderFor<string>(Second);
-        QuePaxaRecorder<string> leaderless = schedule.RecorderFor<string>(Stranger);
+        QuePaxaRecorder<string> led = schedule.RecorderFor<string>(Second, ProposerEpoch.First);
+        QuePaxaRecorder<string> leaderless = schedule.RecorderFor<string>(Stranger, ProposerEpoch.First);
 
-        Assert.AreEqual(schedule.LeaderFor(Second), led.ConfiguredLeader);
+        Assert.AreEqual(schedule.LeaderFor(Second, ProposerEpoch.First), led.ConfiguredLeader);
         Assert.IsNull(leaderless.ConfiguredLeader);
 
-        PrioritizedProposal<string> claim = new(new ProposalKey(ProposalPriority.Reserved, schedule.LeaderFor(Second)!.Value), "v");
+        PrioritizedProposal<string> claim = new(new ProposalKey(ProposalPriority.Reserved, schedule.LeaderFor(Second, ProposerEpoch.First)!.Value), "v");
         (_, RecordSummary<string> summary) = led.Record(RecorderStep.RoundOnePhaseZero, claim);
 
         Assert.AreEqual(ProposalPriority.Reserved, summary.First!.Key.Priority);
@@ -112,7 +164,7 @@ internal sealed class QuePaxaLeaderScheduleTests
     public void TheRestoreOverloadDerivesTheSameLeaderAsADirectFromState()
     {
         QuePaxaLeaderSchedule schedule = Schedule();
-        ProposerLane derived = schedule.LeaderFor(Second)!.Value;
+        ProposerLane derived = schedule.LeaderFor(Second, ProposerEpoch.First)!.Value;
 
         //A leader hand-wired from the configured order's head is a different lane here, which is what lets the
         //assertions below tell the derivation from a plausible substitute for it.
@@ -120,16 +172,16 @@ internal sealed class QuePaxaLeaderScheduleTests
 
         //The snapshot stands at the round's first step with an ordinary first proposal, which is the shape the
         //restore accepts under every leader and therefore the shape a wrong lane passes through in silence.
-        (QuePaxaRecorder<string> live, _) = schedule.RecorderFor<string>(Second).Record(
+        (QuePaxaRecorder<string> live, _) = schedule.RecorderFor<string>(Second, ProposerEpoch.First).Record(
             RecorderStep.RoundOnePhaseZero,
             new PrioritizedProposal<string>(new ProposalKey(new ProposalPriority(10), derived), "a"));
 
         QuePaxaRecorderState<string> snapshot = live.ToState();
 
-        QuePaxaRecorder<string> viaSchedule = schedule.RecorderFor<string>(Second, snapshot);
-        QuePaxaRecorder<string> viaRecorder = QuePaxaRecorder<string>.FromState(schedule.LeaderFor(Second), snapshot);
+        QuePaxaRecorder<string> viaSchedule = schedule.RecorderFor<string>(Second, ProposerEpoch.First, snapshot);
+        QuePaxaRecorder<string> viaRecorder = QuePaxaRecorder<string>.FromState(schedule.LeaderFor(Second, ProposerEpoch.First), snapshot);
 
-        Assert.AreEqual(schedule.LeaderFor(Second), viaSchedule.ConfiguredLeader);
+        Assert.AreEqual(schedule.LeaderFor(Second, ProposerEpoch.First), viaSchedule.ConfiguredLeader);
         Assert.AreEqual(RecorderStep.RoundOnePhaseZero, viaSchedule.Step);
         Assert.AreEqual(snapshot, viaSchedule.ToState());
 
@@ -158,16 +210,16 @@ internal sealed class QuePaxaLeaderScheduleTests
     {
         QuePaxaLeaderSchedule schedule = Schedule();
 
-        Assert.IsNull(schedule.LeaderFor(Stranger));
+        Assert.IsNull(schedule.LeaderFor(Stranger, ProposerEpoch.First));
 
-        (QuePaxaRecorder<string> live, _) = schedule.RecorderFor<string>(Stranger).Record(
+        (QuePaxaRecorder<string> live, _) = schedule.RecorderFor<string>(Stranger, ProposerEpoch.First).Record(
             RecorderStep.RoundOnePhaseZero,
             new PrioritizedProposal<string>(new ProposalKey(new ProposalPriority(10), ProposerLane.For(Second)), "a"));
 
         QuePaxaRecorderState<string> snapshot = live.ToState();
 
-        QuePaxaRecorder<string> viaSchedule = schedule.RecorderFor<string>(Stranger, snapshot);
-        QuePaxaRecorder<string> viaRecorder = QuePaxaRecorder<string>.FromState(schedule.LeaderFor(Stranger), snapshot);
+        QuePaxaRecorder<string> viaSchedule = schedule.RecorderFor<string>(Stranger, ProposerEpoch.First, snapshot);
+        QuePaxaRecorder<string> viaRecorder = QuePaxaRecorder<string>.FromState(schedule.LeaderFor(Stranger, ProposerEpoch.First), snapshot);
 
         Assert.IsNull(viaSchedule.ConfiguredLeader);
         Assert.AreEqual(RecorderStep.RoundOnePhaseZero, viaSchedule.Step);

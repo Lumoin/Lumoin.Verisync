@@ -61,7 +61,7 @@ public sealed class QuePaxaProposer<TValue>
     /// Initializes a proposer on <paramref name="lane"/> over <paramref name="recorders"/>.
     /// </summary>
     /// <param name="recorders">The recorder endpoints, in index order.</param>
-    /// <param name="lane">The lane this proposer proposes on.</param>
+    /// <param name="lane">The lane this proposer proposes on, whose replica, epoch and lane the caller has never used together at this instance.</param>
     /// <param name="drawPriority">The source of the phase-zero priority draw.</param>
     /// <param name="attemptsPerRecorder">
     /// How many times one step may send to one recorder before abandoning it for that step. Must be at least
@@ -71,10 +71,17 @@ public sealed class QuePaxaProposer<TValue>
     /// <exception cref="ArgumentException">Thrown if <paramref name="recorders"/> is empty.</exception>
     /// <exception cref="ArgumentOutOfRangeException">Thrown if <paramref name="attemptsPerRecorder"/> is less than one.</exception>
     /// <remarks>
+    /// <para>
     /// <paramref name="attemptsPerRecorder"/> has no default, because the right value is a property of the
     /// transport. The budget is spent per step rather than per round: a recorder abandoned at one step is
     /// asked again at the next one with a full budget, because a transport fault at one step says nothing
     /// about the next.
+    /// </para>
+    /// <para>
+    /// The uniqueness of <paramref name="lane"/> is the caller's obligation and nothing here checks it. A caller
+    /// allocates lanes within one <see cref="ProposerEpoch"/> and takes a new epoch whenever it can no longer say
+    /// which lanes it has used, which is what a restart of the process that counted them does.
+    /// </para>
     /// </remarks>
     public QuePaxaProposer(
         IReadOnlyList<RecorderEndpointDelegate<TValue>> recorders,

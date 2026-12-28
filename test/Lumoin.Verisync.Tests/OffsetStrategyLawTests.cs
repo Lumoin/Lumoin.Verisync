@@ -6,10 +6,10 @@ using System.Collections.Immutable;
 namespace Lumoin.Verisync.Tests;
 
 /// <summary>
-/// Registers the <see cref="WellKnownSequenceStrategies.OffsetV2"/> strategy with the shared law
+/// Registers the <see cref="WellKnownSequenceStrategies.OffsetV3"/> strategy with the shared law
 /// harness under its public addressing type <see cref="OffsetAddress"/>. All generated operands share
 /// one base generation — cross-generation merging fails closed by design and is exercised in the
-/// focused tests instead. Compaction requires an insert-quiescent frontier (offset.v2 §17), so every
+/// focused tests instead. Compaction requires an insert-quiescent frontier (§17), so every
 /// generated case takes the shared prefix's OWN full context as the frontier — every insert is
 /// certified — and confines divergence to REMOVES-ONLY suffixes: an above-frontier remove keeps every
 /// vertex stable, so both operands stay quiescent and, by the determinism inclusion, derive the SAME
@@ -45,6 +45,9 @@ internal sealed class OffsetStrategyLawTests: SequenceStrategyLawTests<OffsetAnc
 
 
     protected override ReplicaId Replica(int replicaIndex) => Replicas[replicaIndex];
+
+
+    protected override OffsetAnchoredSequence<int> CheckRestorable(OffsetAnchoredSequence<int> merged) => RestorableMerge.Check(merged);
 
 
     protected override OffsetAddress AnchorOfVisibleElement(OffsetAnchoredSequence<int> sequence, int index)
@@ -127,7 +130,7 @@ internal sealed class OffsetStrategyLawTests: SequenceStrategyLawTests<OffsetAnc
     {
         int[] uncertifiedBase = [FreshValue, FreshValue];
         Assert.AreSequenceEqual(uncertifiedBase, uncertifiedCompacted.ToState().Base.ToArray());
-        Assert.AreEqual(new OffsetAddress(OffsetAnchor.AtBase(1), 1), uncertifiedCompacted.TranslateAnchor(removedAnchor));
+        Assert.AreEqual(Translated.Exact(new OffsetAddress(OffsetAnchor.AtBase(1), 1)), uncertifiedCompacted.TranslateAnchor(removedAnchor));
         Assert.AreEqual(uncertifiedFrontier, VectorClock.FromState(uncertifiedCompacted.ToState().BaseFrontier));
         OffsetBaseRemovalEntry marking = uncertifiedCompacted.ToState().RemovedBaseOffsets[0];
         Assert.AreEqual(1, marking.Offset);
@@ -135,7 +138,7 @@ internal sealed class OffsetStrategyLawTests: SequenceStrategyLawTests<OffsetAnc
 
         int[] certifiedBase = [FreshValue];
         Assert.AreSequenceEqual(certifiedBase, certifiedCompacted.ToState().Base.ToArray());
-        Assert.AreEqual(new OffsetAddress(OffsetAnchor.AtBase(0), 1), certifiedCompacted.TranslateAnchor(removedAnchor));
+        Assert.AreEqual(Translated.Nearest(new OffsetAddress(OffsetAnchor.AtBase(0), 1)), certifiedCompacted.TranslateAnchor(removedAnchor));
         Assert.AreEqual(certifiedFrontier, VectorClock.FromState(certifiedCompacted.ToState().BaseFrontier));
     }
 

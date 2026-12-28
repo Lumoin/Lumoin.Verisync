@@ -376,7 +376,7 @@ internal sealed class QuePaxaVersionedRegisterLinearizabilityTests
         //A host whose committed record leaves no version to follow is a defect and not a decline, so it must
         //not be folded into the transport's fault path. A bench that caught every exception from a host would
         //report this as a missed quorum, and the run would come back merely undecided.
-        VersionedValue<string> exhausted = new(RegisterVersion.MaxValue, First, Configuration, "x");
+        VersionedValue<string> exhausted = new(RegisterVersion.MaxValue, First, ProposerEpoch.First, 0, Configuration, "x");
         InterleavedVersionedQuePaxaCluster<string> cluster = new(Schedule(), HostCount, seed: 5, exhausted);
 
         QuePaxaVersionedRegister<string> register = cluster.CreateRegister(First, AttemptsPerRecorder);

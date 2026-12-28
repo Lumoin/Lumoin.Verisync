@@ -13,8 +13,8 @@ internal sealed class InterleavedClusterTests
     [TestMethod]
     public async Task SameSeedReplaysTheIdenticalExecution()
     {
-        (IReadOnlyList<string> firstTrace, string firstValue) = await RunContendedScenarioAsync(seed: 42).ConfigureAwait(false);
-        (IReadOnlyList<string> secondTrace, string secondValue) = await RunContendedScenarioAsync(seed: 42).ConfigureAwait(false);
+        (IReadOnlyList<string> firstTrace, string firstValue) = await RunContendedScenarioAsync(seed: 42, TestContext.CancellationToken).ConfigureAwait(false);
+        (IReadOnlyList<string> secondTrace, string secondValue) = await RunContendedScenarioAsync(seed: 42, TestContext.CancellationToken).ConfigureAwait(false);
 
         Assert.AreSequenceEqual(firstTrace.ToList(), secondTrace.ToList());
         Assert.AreEqual(firstValue, secondValue);
@@ -27,7 +27,7 @@ internal sealed class InterleavedClusterTests
         var traces = new HashSet<string>();
         for(int seed = 1; seed <= 20; seed++)
         {
-            (IReadOnlyList<string> trace, _) = await RunContendedScenarioAsync(seed).ConfigureAwait(false);
+            (IReadOnlyList<string> trace, _) = await RunContendedScenarioAsync(seed, TestContext.CancellationToken).ConfigureAwait(false);
             traces.Add(string.Join("|", trace));
         }
 
@@ -265,19 +265,19 @@ internal sealed class InterleavedClusterTests
     }
 
 
-    private static async Task<(IReadOnlyList<string> Trace, string FinalValue)> RunContendedScenarioAsync(int seed)
+    private static async Task<(IReadOnlyList<string> Trace, string FinalValue)> RunContendedScenarioAsync(int seed, CancellationToken cancellationToken)
     {
         InterleavedCluster<string> cluster = new(5, seed);
 
         Task<RegisterOperation[]>[] writers =
         [
-            RunWriterAsync(cluster, Replica(1), 'A', 'B', CancellationToken.None),
-            RunWriterAsync(cluster, Replica(2), 'C', 'D', CancellationToken.None)
+            RunWriterAsync(cluster, Replica(1), 'A', 'B', cancellationToken),
+            RunWriterAsync(cluster, Replica(2), 'C', 'D', cancellationToken)
         ];
 
         cluster.RunToQuiescence();
         await Task.WhenAll(writers).ConfigureAwait(false);
-        string finalValue = await ReadFinalAsync(cluster, CancellationToken.None).ConfigureAwait(false);
+        string finalValue = await ReadFinalAsync(cluster, cancellationToken).ConfigureAwait(false);
 
         return (cluster.DeliveryTrace, finalValue);
     }

@@ -64,14 +64,23 @@ public sealed class CasPaxosRegister<TValue>
     /// Attempts to change the register value under <paramref name="ballot"/> by applying
     /// <paramref name="update"/> to the value recovered during prepare.
     /// </summary>
-    /// <param name="ballot">The proposing ballot. Must be higher than any ballot a quorum has already promised.</param>
+    /// <param name="ballot">
+    /// The proposing ballot. Must be higher than any ballot a quorum has already promised, and used by no other
+    /// change, one made before the proposing process restarted included, as <see cref="Ballot"/> describes.
+    /// </param>
     /// <param name="update">
     /// The change function, applied to the current value (the default when the register holds no value yet).
     /// </param>
     /// <returns>The register after the attempt and the outcome.</returns>
+    /// <exception cref="ArgumentException">Thrown if <paramref name="ballot"/> is the zero ballot.</exception>
     /// <exception cref="ArgumentNullException">Thrown if <paramref name="update"/> is <see langword="null"/>.</exception>
     public (CasPaxosRegister<TValue> Register, ChangeOutcome<TValue> Outcome) Change(Ballot ballot, ChangeRegisterValueDelegate<TValue> update)
     {
+        if(ballot.IsZero)
+        {
+            throw new ArgumentException("A change requires a ballot of a real round, and the zero ballot names none.", nameof(ballot));
+        }
+
         ArgumentNullException.ThrowIfNull(update);
 
         ImmutableArray<Acceptor<TValue>>.Builder working = Acceptors.ToBuilder();

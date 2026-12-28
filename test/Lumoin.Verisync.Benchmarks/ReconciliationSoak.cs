@@ -191,13 +191,14 @@ internal static class ReconciliationSoak
         long before = measureAllocation ? GC.GetTotalAllocatedBytes(precise: true) : 0;
         long startTicks = Stopwatch.GetTimestamp();
 
-        //The corpus count sizes the item storage; the unknown symbol count lets cells grow from their minimum.
+        //The corpus count sizes the item storage; the unknown symbol count lets cells grow from their minimum. Both
+        //streams are generated here, so the decode is known to complete and the decoder needs no limit.
         int hint = corpus + Math.Max(leftOnly, rightOnly);
 
         int index;
         using(var leftEncoder = new ReconciliationEncoder(contract, ReconciliationInjectivityEnforcement.None, pool, new ReconciliationCapacityHint(items: hint, cells: 0)))
         using(var rightEncoder = new ReconciliationEncoder(contract, ReconciliationInjectivityEnforcement.None, pool, new ReconciliationCapacityHint(items: hint, cells: 0)))
-        using(var decoder = new ReconciliationDecoder(contract, pool, new ReconciliationCapacityHint(items: hint, cells: 0)))
+        using(var decoder = new ReconciliationDecoder(contract, maxAbsorbedSymbols: int.MaxValue, pool,new ReconciliationCapacityHint(items: hint, cells: 0)))
         {
             for(int i = 0; i < corpus; i++)
             {

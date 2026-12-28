@@ -16,9 +16,18 @@ namespace Lumoin.Verisync.Core;
 /// QuePaxa and CasPaxos are not drop-in equivalents. <see cref="CasPaxosRegister{TValue}"/> applies a change
 /// function to the value recovered inside the round, so a caller's intent survives contention. QuePaxa
 /// decides among proposed values, so a proposer that loses has its whole proposal discarded and must re-read
-/// and re-propose. <see cref="WriteAsync"/> therefore applies its update outside the round, once per attempt,
+/// and re-propose. <see cref="WriteAsync"/> therefore computes its update outside the round, once per attempt,
 /// which makes read-modify-write optimistic concurrency rather than function composition. The two are
 /// interchangeable only for updates that are idempotent, monotone, or explicitly abort-on-lose.
+/// </para>
+/// <para>
+/// One call to a write method applies its update to the chain at most once. A proposal whose attempt reached no
+/// decision can still be decided through another proposer, so a call remembers every record it has proposed and
+/// computes again at a later version only when the earlier version is known to have been decided as another
+/// record. Where the register moves past that version without learning its record, the call ends with
+/// <see cref="QuePaxaWriteStatus.Indeterminate"/>. The guarantee is per call. A later call remembers nothing of
+/// an earlier one, so calling again after <see cref="QuePaxaWriteStatus.Undecided"/>,
+/// <see cref="QuePaxaWriteStatus.Indeterminate"/> or an exception can apply an update a second time.
 /// </para>
 /// <para>
 /// The register is single-flight and a concurrent write is refused. Two writes in flight on one register at
@@ -33,16 +42,22 @@ namespace Lumoin.Verisync.Core;
 /// has not proposed at starts again at lane zero. Re-entering cannot put two values under one key.
 /// </para>
 /// <para>
-/// One replica holds one proposer identity per version, and the counter belongs to the register instance
-/// rather than to the replica. A second register for the same replica allocates the same lanes, so concurrent
-/// proposals for one version are outside what this type supports. A host that needs them drives
-/// <see cref="QuePaxaProposer{TValue}"/> directly, which takes the <see cref="ProposerLane"/> explicitly and
-/// so leaves the uniqueness obligation with the caller.
+/// The lane counter belongs to the register instance and is held in memory, so <see cref="Epoch"/> is what keeps
+/// one register's lanes apart from another's. The host supplies an epoch no register of this replica has carried
+/// on this chain, which makes two registers of one replica distinct proposers whether one replaced the other
+/// after a restart or both run at once. The register cannot detect a reused epoch, and two registers sharing one
+/// can decide two records at one version. A caller that drives <see cref="QuePaxaProposer{TValue}"/> directly
+/// supplies the whole <see cref="ProposerLane"/> and so carries the uniqueness obligation itself.
+/// </para>
+/// <para>
+/// A register rebuilt under a new epoch does not lead the instance it restarts into, even when its replica wrote
+/// the previous version. Its first write runs with a drawn priority through the ordinary phases, and it leads the
+/// version after the first one its own record is decided at.
 /// </para>
 /// <para>
 /// The leader is derived and never chosen. <see cref="QuePaxaLeaderSchedule"/> answers who leads the next
-/// instance from the previous version's writer, which is a field of the decided value and therefore an agreed
-/// fact. The register believes that answer, and the recorders enforce it; a register that believed something
+/// instance from the previous version's writer and its epoch, which are fields of the decided value and therefore
+/// agreed facts. The register believes that answer, and the recorders enforce it; a register that believed something
 /// else would have its reserved claim declined, which costs a round trip and never costs safety.
 /// </para>
 /// <para>
@@ -57,10 +72,19 @@ namespace Lumoin.Verisync.Core;
 /// EVERY ATTEMPT ADDRESSES ONE CAPTURED INSTANCE. An attempt reads the committed record once, builds a
 /// <see cref="RegisterInstance"/> from that one reference before it waits its hedging delay, and resolves the
 /// version, the membership, the leader and the endpoints from the capture alone. A record learned while the
-/// attempt was parked therefore does not move the instance under it: an attempt that resolved its endpoints
-/// after the delay would send the version it computed before it to the recorder set of a membership it
+/// attempt runs therefore does not move the instance under it: an attempt that resolved its endpoints
+/// from a later record would send the version it computed before it to the recorder set of a membership it
 /// learned after, and a quorum counted over the wrong set is a decision taken by a minority of the instance
-/// it names.
+/// it names. When the delay ends, the attempt reads the committed record once more, only to learn whether the
+/// captured version is still open. When it is closed the attempt proposes nothing, and the call settles what it
+/// proposed earlier and captures again.
+/// </para>
+/// <para>
+/// What the register knows is one immutable snapshot replaced whole. The committed record, the membership and
+/// the leader derivation move together, and they only ever move to a higher version, whichever threads learn.
+/// A host may therefore call <see cref="Learn"/> at any time, a write in flight included. Reading
+/// <see cref="Committed"/>, <see cref="ActiveConfiguration"/> and <see cref="LeaderSchedule"/> one after another
+/// takes three snapshots, and <see cref="Instance"/> is the read that takes one.
 /// </para>
 /// <para>
 /// Membership is answered per version and never at construction. A register for a replica that is not yet a
@@ -78,7 +102,10 @@ namespace Lumoin.Verisync.Core;
 /// </remarks>
 public sealed class QuePaxaVersionedRegister<TValue>
 {
+    //An Interlocked target cannot be a property, which is why these two are fields.
     private int writing;
+
+    private QuePaxaRegisterSnapshot<TValue> snapshot;
 
 
     /// <summary>
@@ -86,6 +113,10 @@ public sealed class QuePaxaVersionedRegister<TValue>
     /// </summary>
     /// <param name="genesis">The chain's genesis membership, which is deployment configuration and the membership the first instance runs under.</param>
     /// <param name="self">This replica, which need not be a member of <paramref name="genesis"/>.</param>
+    /// <param name="epoch">
+    /// This register instance's epoch, which no other register of <paramref name="self"/> has carried or will
+    /// carry on this chain. <see cref="ProposerEpoch"/> states what the host owes.
+    /// </param>
     /// <param name="baseDelay">The hedging delay increment per position in the membership order. Zero activates every replica at once.</param>
     /// <param name="resolveRecorder">Resolves the transport that reaches one member, called per member per attempt; the attempt's requests then go through the endpoint it returns.</param>
     /// <param name="drawPriority">The source of the phase-zero priority draw.</param>
@@ -127,6 +158,7 @@ public sealed class QuePaxaVersionedRegister<TValue>
     public QuePaxaVersionedRegister(
         QuePaxaConfiguration genesis,
         ReplicaId self,
+        ProposerEpoch epoch,
         TimeSpan baseDelay,
         ResolveRecorderEndpointDelegate<TValue> resolveRecorder,
         ProposalPrioritySourceDelegate drawPriority,
@@ -145,6 +177,7 @@ public sealed class QuePaxaVersionedRegister<TValue>
 
         Genesis = genesis;
         Self = self;
+        Epoch = epoch;
         BaseDelay = baseDelay;
         ResolveRecorder = resolveRecorder;
         DrawPriority = drawPriority;
@@ -154,8 +187,7 @@ public sealed class QuePaxaVersionedRegister<TValue>
         ResolveCommittedRecordReader = resolveCommittedRecordReader;
         PublishCommittedRecord = publishCommittedRecord;
         ObserveMemberVersion = observeMemberVersion;
-        ActiveConfiguration = genesis;
-        LeaderSchedule = ScheduleFor(genesis, baseDelay);
+        snapshot = QuePaxaRegisterSnapshot<TValue>.AtGenesis(genesis, baseDelay);
 
         //The chain a register belongs to never moves, because the active membership's chain is the genesis
         //membership's by an enforced invariant, so the dimension is rendered once instead of per emission.
@@ -167,6 +199,9 @@ public sealed class QuePaxaVersionedRegister<TValue>
 
     /// <summary>This replica.</summary>
     public ReplicaId Self { get; }
+
+    /// <summary>The epoch every proposal of this register instance is made under.</summary>
+    public ProposerEpoch Epoch { get; }
 
     /// <summary>The chain's genesis membership, which is what the active membership stands at until a record moves it.</summary>
     public QuePaxaConfiguration Genesis { get; }
@@ -187,44 +222,52 @@ public sealed class QuePaxaVersionedRegister<TValue>
     /// else. It is the same derivation <see cref="QuePaxaVersionedNode{TValue}"/> runs, so a register and the
     /// hosts holding the same record agree on the recorder set without exchanging a message about it.
     /// </remarks>
-    public QuePaxaConfiguration ActiveConfiguration { get; private set; }
+    public QuePaxaConfiguration ActiveConfiguration => Snapshot.ActiveConfiguration;
 
     /// <summary>The leader derivation this register and its recorders share, taken over <see cref="ActiveConfiguration"/>.</summary>
     /// <remarks>
     /// A memo on the same rule as <see cref="ActiveConfiguration"/>, carrying <see cref="BaseDelay"/> because
     /// this side of the seam is the one that hedges.
     /// </remarks>
-    public QuePaxaLeaderSchedule LeaderSchedule { get; private set; }
+    public QuePaxaLeaderSchedule LeaderSchedule => Snapshot.LeaderSchedule;
 
     /// <summary>How many times one step may send to one recorder before abandoning it for that step.</summary>
     public int AttemptsPerRecorder { get; }
 
     /// <summary>The highest committed record this register knows of, or <see langword="null"/> when it knows of none.</summary>
-    public VersionedValue<TValue>? Committed { get; private set; }
+    public VersionedValue<TValue>? Committed => Snapshot.Committed;
 
     /// <summary>The version this register's next write runs at.</summary>
-    public RegisterVersion NextVersion => Committed is { } committed ? committed.Version.Next() : RegisterVersion.First;
+    public RegisterVersion NextVersion => Instance.Version;
 
     /// <summary>
-    /// The instance this register's next attempt would address, read as one triple.
+    /// The instance this register's next attempt would address, read as one value.
     /// </summary>
     /// <remarks>
-    /// The version, the membership and the previous writer are three consequences of one record, and reading
+    /// The version, the membership and the previous writer with its epoch are consequences of one record, and reading
     /// them one at a time off this register can pair a version from before a learn with a membership from
     /// after it. This is the read that cannot, and it is the same capture an attempt makes.
     /// </remarks>
-    public RegisterInstance Instance => InstanceFor(Committed);
+    public RegisterInstance Instance => Snapshot.Instance;
 
     /// <summary>
-    /// The delay this replica waits before writing, which is zero for the version's leader and
-    /// <see langword="null"/> when this replica is outside <see cref="ActiveConfiguration"/>.
+    /// The delay this replica waits before writing, which is zero for the replica that wrote the previous version
+    /// and <see langword="null"/> when this replica is outside <see cref="ActiveConfiguration"/>.
     /// </summary>
     /// <remarks>
     /// A non-member has no position in the hedging order, so it has no delay rather than a zero one: zero is
-    /// what the leader waits, and reporting it for a replica that will not write at all would say the
-    /// opposite of what is true.
+    /// what the first position waits, and reporting it for a replica that will not write at all would say the
+    /// opposite of what is true. The order is by replica and disregards <see cref="Epoch"/>, so a register
+    /// rebuilt for the previous writer's replica still waits nothing although it does not lead.
     /// </remarks>
-    public TimeSpan? Delay => DelayFor(Instance);
+    public TimeSpan? Delay => DelayFor(Snapshot);
+
+    /// <summary>What this register knows, captured as one value.</summary>
+    /// <remarks>
+    /// A method takes this once and works from what it took. Every property above that reads committed state
+    /// reads it through here.
+    /// </remarks>
+    internal QuePaxaRegisterSnapshot<TValue> Snapshot => Volatile.Read(ref snapshot);
 
 
     private ResolveRecorderEndpointDelegate<TValue> ResolveRecorder { get; }
@@ -254,29 +297,129 @@ public sealed class QuePaxaVersionedRegister<TValue>
     /// <param name="committed">A decided record.</param>
     /// <returns><see langword="true"/> when the record advanced this register, and <see langword="false"/> when it was not newer than what it already held.</returns>
     /// <exception cref="ArgumentNullException">Thrown if <paramref name="committed"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException">Thrown if the record names a chain other than <see cref="Genesis"/>'s.</exception>
     /// <remarks>
+    /// <para>
     /// A record that does not advance is ignored rather than refused, so knowledge of committed state only
     /// ever runs forward. It is also where the membership moves, on the same rule and for the same reason a
     /// host's does: the record names the membership the version after it runs under, and a record is the only
     /// agreed thing a membership can be derived from.
+    /// </para>
+    /// <para>
+    /// A record of another chain is refused instead. The refusal precedes every mutation, so the held record,
+    /// the membership and the leader derivation stay as they were. <see cref="DeclinesLearn"/> is the
+    /// classifier and this is the act, and both read one predicate, as
+    /// <see cref="QuePaxaVersionedNode{TValue}.Learn"/> and its classifier do.
+    /// </para>
+    /// <para>
+    /// The chain is read before the version, because version order is a fact inside one chain and says nothing
+    /// across two: a foreign record standing below the held one is a wiring defect rather than a stale
+    /// dissemination, and reporting it as a record that did not advance would hide the defect behind an
+    /// ordinary answer.
+    /// </para>
+    /// <para>
+    /// The rule is the chain and never the membership. A record that removes this replica is adopted like any
+    /// other.
+    /// </para>
+    /// <para>
+    /// It is safe to call concurrently with itself, with every read of this register and with a write in flight.
+    /// The record, the membership and the leader derivation are replaced as one value and only by a record of a
+    /// higher version, so whichever order concurrent calls land in, the highest record offered is the one held.
+    /// A write in flight keeps the instance it captured. When a record it proposed is the one learned at that
+    /// instance's version, the write reports that record committed and does not compute its update again.
+    /// </para>
     /// </remarks>
     public bool Learn(VersionedValue<TValue> committed)
     {
         ArgumentNullException.ThrowIfNull(committed);
 
-        if(Committed is { } held && committed.Version <= held.Version)
+        if(NamesAnotherChain(committed.NextConfiguration))
         {
-            return false;
+            throw new ArgumentException($"This register belongs to chain {Genesis.Cluster} and the record names chain {committed.NextConfiguration.Cluster}. A register that adopted it would write under a membership no quorum of its own chain agreed on.", nameof(committed));
         }
 
-        Committed = committed;
-        ActiveConfiguration = committed.NextConfiguration;
-        LeaderSchedule = ScheduleFor(ActiveConfiguration, BaseDelay);
-
-        RecordMembership();
-
-        return true;
+        return LearnFrom(Snapshot, committed);
     }
+
+
+    /// <summary>
+    /// Replaces the snapshot with one that knows <paramref name="committed"/>, starting from
+    /// <paramref name="observed"/>.
+    /// </summary>
+    /// <param name="observed">The snapshot the caller read, which another learn may have replaced since.</param>
+    /// <param name="committed">A decided record of this register's own chain.</param>
+    /// <returns><see langword="true"/> when the record advanced this register.</returns>
+    /// <remarks>
+    /// The snapshot is swapped only for the one the version test was made against. A caller whose snapshot was
+    /// replaced meanwhile makes the test again against the replacement, so an older record cannot overwrite a
+    /// newer one however long ago its own test passed. The observed snapshot is a parameter so that a caller can
+    /// hold one across another learn.
+    /// </remarks>
+    internal bool LearnFrom(QuePaxaRegisterSnapshot<TValue> observed, VersionedValue<TValue> committed)
+    {
+        while(true)
+        {
+            QuePaxaRegisterSnapshot<TValue> learned = observed.Learning(committed);
+            if(ReferenceEquals(learned, observed))
+            {
+                return false;
+            }
+
+            QuePaxaRegisterSnapshot<TValue> current = Interlocked.CompareExchange(ref snapshot, learned, observed);
+            if(!ReferenceEquals(current, observed))
+            {
+                observed = current;
+
+                continue;
+            }
+
+            //A record kept only to answer a write in flight moves nothing a caller can read.
+            if(ReferenceEquals(learned.Committed, observed.Committed))
+            {
+                return false;
+            }
+
+            RecordMembership();
+
+            return true;
+        }
+    }
+
+
+    /// <summary>
+    /// Reports whether <see cref="Learn"/> would refuse <paramref name="committed"/> rather than considering
+    /// it.
+    /// </summary>
+    /// <param name="committed">The record to classify.</param>
+    /// <returns><see langword="true"/> when the record names a chain other than <see cref="Genesis"/>'s.</returns>
+    /// <exception cref="ArgumentNullException">Thrown if <paramref name="committed"/> is <see langword="null"/>.</exception>
+    /// <remarks>
+    /// <para>
+    /// A classifier and not a guard: no rule here throws, and adopting remains <see cref="Learn"/>'s act.
+    /// </para>
+    /// <para>
+    /// A record that does not advance this register reports <see langword="false"/> here, because it is
+    /// ignored rather than refused: an ordinary repeated dissemination is not a decline.
+    /// </para>
+    /// </remarks>
+    public bool DeclinesLearn(VersionedValue<TValue> committed)
+    {
+        ArgumentNullException.ThrowIfNull(committed);
+
+        return NamesAnotherChain(committed.NextConfiguration);
+    }
+
+
+    /// <summary>Whether <paramref name="membership"/> names a chain other than the one this register belongs to.</summary>
+    /// <param name="membership">The membership naming the chain.</param>
+    /// <returns><see langword="true"/> when the membership's chain identity differs from <see cref="Genesis"/>'s.</returns>
+    /// <remarks>
+    /// The one comparison the learn, the catch-up, the write paths, the readiness report and the classifier
+    /// read. It compares the chain identity by value and nothing else about the membership, so two
+    /// configurations of one chain that list different members agree here and a configuration minted at another
+    /// genesis does not.
+    /// </remarks>
+    private bool NamesAnotherChain(QuePaxaConfiguration membership) => !membership.Cluster.Equals(Genesis.Cluster);
 
 
     /// <summary>
@@ -291,6 +434,7 @@ public sealed class QuePaxaVersionedRegister<TValue>
     /// <returns>The highest committed record known after the round, or <see langword="null"/> when none is known.</returns>
     /// <exception cref="ArgumentOutOfRangeException">Thrown if <paramref name="queryDeadline"/> is neither positive nor <see cref="Timeout.InfiniteTimeSpan"/>.</exception>
     /// <exception cref="OperationCanceledException">Thrown if <paramref name="cancellationToken"/> is signalled, and if a host answers with a cancellation of its own.</exception>
+    /// <exception cref="ConsensusRefusedException">Thrown if a member's answer is a record of another chain, carrying <see cref="ConsensusRefusal.CatchUpAnsweredByAnotherChain"/>.</exception>
     /// <remarks>
     /// <para>
     /// This needs no quorum and takes no consensus step. A committed record is a decided fact and the protocol
@@ -308,6 +452,12 @@ public sealed class QuePaxaVersionedRegister<TValue>
     /// admitted it yet, and a catch-up that parks is worse than one that learns from fewer hosts. The deadline
     /// is spent per member rather than over the round, so one silent member costs one deadline and not the
     /// catch-up.
+    /// </para>
+    /// <para>
+    /// A member that answers with a record of another chain fails the read rather than being skipped, because
+    /// the reader that reached it is wired to the wrong host and that does not pass on its own. Nothing is
+    /// adopted from that answer, the members after it are not asked, and records adopted from members before
+    /// it stay adopted.
     /// </para>
     /// <para>
     /// The member list is read once, before the first query. A record adopted mid-round moves the membership,
@@ -357,6 +507,11 @@ public sealed class QuePaxaVersionedRegister<TValue>
 
             if(reported is not null)
             {
+                if(DeclinesLearn(reported))
+                {
+                    throw new ConsensusRefusedException(ConsensusRefusal.CatchUpAnsweredByAnotherChain, $"The catch-up query for member {member} was answered with a record of chain {reported.NextConfiguration.Cluster} where this register belongs to chain {Genesis.Cluster}, so this deployment's catch-up wiring reaches a host of another chain. Adopting that record would move this register to a membership no quorum of its own chain agreed on.");
+                }
+
                 _ = Learn(reported);
             }
         }
@@ -460,7 +615,7 @@ public sealed class QuePaxaVersionedRegister<TValue>
         ArgumentNullException.ThrowIfNull(membership);
         ValidateDeadline(probeDeadline, nameof(probeDeadline));
 
-        if(!membership.Cluster.Equals(ActiveConfiguration.Cluster))
+        if(NamesAnotherChain(membership))
         {
             throw new ArgumentException("The membership names another chain, so a report over it would answer a question about a different register.", nameof(membership));
         }
@@ -536,32 +691,38 @@ public sealed class QuePaxaVersionedRegister<TValue>
     /// <param name="value">The value to propose.</param>
     /// <param name="cancellationToken">The cancellation token.</param>
     /// <returns>What the attempt established.</returns>
-    /// <exception cref="ConsensusRefusedException">Thrown if a write is already in flight on this register, carrying <see cref="ConsensusRefusal.ConcurrentWrite"/>; if the version range is spent, carrying <see cref="ConsensusRefusal.VersionRangeSpent"/>; or if the round decided a record carrying a version other than the instance's own, which is a misrouted decision refused rather than adopted, carrying <see cref="ConsensusRefusal.MisroutedDecision"/>. A recorder whose reply mis-answers its envelope — another instance's version, or another member's name — is absorbed as an unreachable recorder instead and surfaces as an undecided outcome, never as this throw.</exception>
+    /// <exception cref="ConsensusRefusedException">Thrown if a write is already in flight on this register, carrying <see cref="ConsensusRefusal.ConcurrentWrite"/>; if the version range is spent, carrying <see cref="ConsensusRefusal.VersionRangeSpent"/>; or if the round decided a record carrying a version other than the instance's own or naming another chain, which is a misrouted decision refused rather than adopted, carrying <see cref="ConsensusRefusal.MisroutedDecision"/>. A recorder whose reply mis-answers its envelope — another instance's version, or another member's name — is absorbed as an unreachable recorder instead and surfaces as an undecided outcome, never as this throw.</exception>
     /// <exception cref="OperationCanceledException">Thrown if <paramref name="cancellationToken"/> is signalled.</exception>
     /// <remarks>
+    /// <para>
     /// One attempt and no retry, so an undecided outcome is reported rather than retried. A caller that wants
     /// the retry loop calls <see cref="WriteAsync"/>, which is the only one of the two that can recompute a
-    /// value against a version someone else closed. Calling this one again at a version it left undecided is
-    /// safe: the register allocates the next lane, so the second attempt proposes under its own key.
+    /// value against a version someone else closed. Calling this one again at a version it left undecided cannot
+    /// break agreement, because the register allocates the next lane and the second attempt proposes under its
+    /// own key.
+    /// </para>
+    /// <para>
+    /// One call writes the value at most once, and it reports <see cref="QuePaxaWriteStatus.Committed"/> exactly
+    /// when the record it proposed is known to be the one decided at its version, whether its own round decided
+    /// it or the register learned it while the attempt ran.
+    /// </para>
+    /// <para>
+    /// When the register learns the captured version, or a later one, while the attempt waits its hedging delay,
+    /// the attempt sends nothing and the call reports <see cref="QuePaxaWriteStatus.Undecided"/> with no
+    /// proposed record, exactly as it does when the progress signal makes it stand down.
+    /// </para>
+    /// <para>
+    /// The guarantee ends with the call. An <see cref="QuePaxaWriteStatus.Undecided"/> proposal may still be
+    /// decided later, and a later call is a new call that remembers nothing of it. A caller that computed the
+    /// value from the committed one and calls again therefore accepts that a non-idempotent update is applied
+    /// twice. The outcome's <see cref="QuePaxaWriteOutcome{TValue}.Proposed"/> carries the record to look for
+    /// before doing so, and that record names this attempt alone. A call that ends in an exception after proposing
+    /// leaves the same doubt and reports no record.
+    /// </para>
     /// </remarks>
     public async Task<QuePaxaWriteOutcome<TValue>> TryWriteAsync(TValue value, CancellationToken cancellationToken)
     {
-        EnterWrite();
-        using Activity? activity = VerisyncActivitySource.Instance.StartActivity(VerisyncTelemetry.ActivityNameConsensusWrite);
-        try
-        {
-            return Measured(activity, await AttemptAsync(_ => value, null, 0, cancellationToken).ConfigureAwait(false));
-        }
-        catch(Exception failure)
-        {
-            _ = activity?.SetStatus(ActivityStatusCode.Error, failure.Message);
-
-            throw;
-        }
-        finally
-        {
-            LeaveWrite();
-        }
+        return await RunExclusiveAsync(_ => value, null, 1, cancellationToken).ConfigureAwait(false);
     }
 
 
@@ -578,24 +739,49 @@ public sealed class QuePaxaVersionedRegister<TValue>
     /// <returns>What the write established.</returns>
     /// <exception cref="ArgumentNullException">Thrown if <paramref name="update"/> is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentOutOfRangeException">Thrown if <paramref name="maxAttempts"/> is less than one.</exception>
-    /// <exception cref="ConsensusRefusedException">Thrown if a write is already in flight on this register, carrying <see cref="ConsensusRefusal.ConcurrentWrite"/>; if the version range is spent, carrying <see cref="ConsensusRefusal.VersionRangeSpent"/>; or if the round decided a record carrying a version other than the instance's own, which is a misrouted decision refused rather than adopted, carrying <see cref="ConsensusRefusal.MisroutedDecision"/>. A recorder whose reply mis-answers its envelope — another instance's version, or another member's name — is absorbed as an unreachable recorder instead and surfaces as an undecided outcome, never as this throw.</exception>
+    /// <exception cref="ConsensusRefusedException">Thrown if a write is already in flight on this register, carrying <see cref="ConsensusRefusal.ConcurrentWrite"/>; if the version range is spent, carrying <see cref="ConsensusRefusal.VersionRangeSpent"/>; or if the round decided a record carrying a version other than the instance's own or naming another chain, which is a misrouted decision refused rather than adopted, carrying <see cref="ConsensusRefusal.MisroutedDecision"/>. A recorder whose reply mis-answers its envelope — another instance's version, or another member's name — is absorbed as an unreachable recorder instead and surfaces as an undecided outcome, never as this throw.</exception>
     /// <exception cref="OperationCanceledException">Thrown if <paramref name="cancellationToken"/> is signalled.</exception>
     /// <remarks>
     /// <para>
     /// <paramref name="update"/> runs outside the round. It sees the value this replica believes committed,
     /// not a value recovered inside the round, so a losing attempt discards its proposal entirely and the next
-    /// attempt recomputes from the winner. An update that is not idempotent is safe here only because a
-    /// superseded attempt is never composed with the winner; an update that assumed composition would silently
-    /// lose a write.
+    /// attempt recomputes from the winner. An update that assumed its result were composed with the winner would
+    /// silently lose a write.
     /// </para>
     /// <para>
-    /// The four outcomes are retried differently. A committed attempt returns. A superseded attempt adopts
-    /// the winner, advances to the version after it, and recomputes. An undecided attempt retries at the same
-    /// version on a fresh lane and recomputes from the same value, because it learned nothing: its own
-    /// proposal may still be carried by another proposer and decided later, so treating it as a loss would
-    /// abandon a write that is still live. An attempt this replica is outside the membership of returns at
-    /// once and spends no attempt at all, because retrying is what a caller does when the next attempt might
-    /// establish something different, and only a configuration change can change this one.
+    /// One call applies the update to the chain at most once, so an update need not be idempotent. The call
+    /// remembers every record it has proposed and reports <see cref="QuePaxaWriteStatus.Committed"/> exactly when
+    /// one of them is known to be the record decided at its version, whether a round of the call decided it or
+    /// the register learned it through <see cref="Learn"/> or <see cref="ReadAsync"/> while the call ran.
+    /// </para>
+    /// <para>
+    /// The guarantee ends with the call. A call that returns <see cref="QuePaxaWriteStatus.Undecided"/> or
+    /// throws after proposing may have left a proposal that is decided later, and a later call remembers nothing
+    /// of it, so a caller that calls again accepts a second application of a non-idempotent update.
+    /// </para>
+    /// <para>
+    /// The states an attempt ends in are retried differently. A committed attempt returns. A superseded attempt
+    /// adopts the winner, advances to the version after it, and recomputes. An undecided attempt retries at the
+    /// same version on a fresh lane and recomputes from the same value while that version is not known to be
+    /// decided, because its own proposal may still be carried by another proposer and decided later. One version
+    /// decides one record, so proposals at the same version cannot apply the update twice. When the register
+    /// learns the version's record meanwhile, the call returns if it proposed that record and recomputes on top
+    /// of it otherwise.
+    /// </para>
+    /// <para>
+    /// An attempt whose version the register learns to be closed while <paramref name="update"/> runs or during
+    /// its hedging delay sends nothing. It spends one of <paramref name="maxAttempts"/>, and the next attempt
+    /// recomputes from the later record.
+    /// </para>
+    /// <para>
+    /// When the register moves past a version the call proposed at without learning its record, the call cannot
+    /// tell whether its update is in the chain. It computes and proposes nothing further and returns
+    /// <see cref="QuePaxaWriteStatus.Indeterminate"/>, naming that version and the records it proposed there.
+    /// </para>
+    /// <para>
+    /// An attempt this replica is outside the membership of returns at once and spends no attempt at all, because
+    /// retrying is what a caller does when the next attempt might establish something different, and only a
+    /// configuration change can change this one.
     /// </para>
     /// <para>
     /// The membership is carried forward and never changed here. Every record this writes names the
@@ -609,22 +795,7 @@ public sealed class QuePaxaVersionedRegister<TValue>
         ArgumentNullException.ThrowIfNull(update);
         ArgumentOutOfRangeException.ThrowIfLessThan(maxAttempts, 1);
 
-        EnterWrite();
-        using Activity? activity = VerisyncActivitySource.Instance.StartActivity(VerisyncTelemetry.ActivityNameConsensusWrite);
-        try
-        {
-            return Measured(activity, await RunAttemptsAsync(update, null, maxAttempts, cancellationToken).ConfigureAwait(false));
-        }
-        catch(Exception failure)
-        {
-            _ = activity?.SetStatus(ActivityStatusCode.Error, failure.Message);
-
-            throw;
-        }
-        finally
-        {
-            LeaveWrite();
-        }
+        return await RunExclusiveAsync(update, null, maxAttempts, cancellationToken).ConfigureAwait(false);
     }
 
 
@@ -637,8 +808,9 @@ public sealed class QuePaxaVersionedRegister<TValue>
     /// <param name="cancellationToken">The cancellation token.</param>
     /// <returns>What the reconfiguration established, which names the record that installed the membership.</returns>
     /// <exception cref="ArgumentNullException">Thrown if <paramref name="change"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException">Thrown if <paramref name="change"/> computes no membership, or one that names a chain other than <see cref="Genesis"/>'s. The attempt that computed it proposes nothing.</exception>
     /// <exception cref="ArgumentOutOfRangeException">Thrown if <paramref name="maxAttempts"/> is less than one.</exception>
-    /// <exception cref="ConsensusRefusedException">Thrown if a write is already in flight on this register, carrying <see cref="ConsensusRefusal.ConcurrentWrite"/>; if nothing is committed yet, carrying <see cref="ConsensusRefusal.NothingCommittedToReconfigure"/>; if the version range is spent, carrying <see cref="ConsensusRefusal.VersionRangeSpent"/>; or if the round decided a record carrying a version other than the instance's own, carrying <see cref="ConsensusRefusal.MisroutedDecision"/>. A recorder whose reply mis-answers its envelope — another instance's version, or another member's name — is absorbed as an unreachable recorder instead and surfaces as an undecided outcome, never as this throw.</exception>
+    /// <exception cref="ConsensusRefusedException">Thrown if a write is already in flight on this register, carrying <see cref="ConsensusRefusal.ConcurrentWrite"/>; if nothing is committed yet, carrying <see cref="ConsensusRefusal.NothingCommittedToReconfigure"/>; if the version range is spent, carrying <see cref="ConsensusRefusal.VersionRangeSpent"/>; or if the round decided a record carrying a version other than the instance's own or naming another chain, carrying <see cref="ConsensusRefusal.MisroutedDecision"/>. A recorder whose reply mis-answers its envelope — another instance's version, or another member's name — is absorbed as an unreachable recorder instead and surfaces as an undecided outcome, never as this throw.</exception>
     /// <exception cref="OperationCanceledException">Thrown if <paramref name="cancellationToken"/> is signalled.</exception>
     /// <remarks>
     /// <para>
@@ -654,9 +826,14 @@ public sealed class QuePaxaVersionedRegister<TValue>
     /// </para>
     /// <para>
     /// A change that computes the membership it was given returns without writing, and the outcome names the
-    /// record already committed with no attempt spent. The operator asked for a state the cluster is already
+    /// record already committed with no attempt spent on it. The operator asked for a state the cluster is already
     /// in — adding a member that is already listed, removing one that is already gone — and a consensus
-    /// instance run to decide that would cost a round and change nothing.
+    /// instance run to decide that would cost a round and change nothing. Where an earlier attempt of the same call
+    /// left a proposal in doubt at that version, the call does not report the installed membership, because that
+    /// proposal can still be decided and replace it. It ends with the status that proposal has, which is
+    /// <see cref="QuePaxaWriteStatus.Undecided"/> with the record in
+    /// <see cref="QuePaxaWriteOutcome{TValue}.Proposed"/> unless the register has learned the version's fate. A
+    /// change that depends on nothing but the membership it is given never reaches this.
     /// </para>
     /// <para>
     /// <paramref name="change"/> is re-applied against the membership that won rather than against the one
@@ -664,22 +841,65 @@ public sealed class QuePaxaVersionedRegister<TValue>
     /// therefore compose, and neither undoes the other; an absolute set would reinstate whatever the rival
     /// removed.
     /// </para>
+    /// <para>
+    /// One call installs its change at most once, on the rules <see cref="WriteAsync"/> states: a proposed record
+    /// learned while the call runs is reported committed, and a version the register moved past without learning
+    /// its record ends the call with <see cref="QuePaxaWriteStatus.Indeterminate"/>. The guarantee ends with the
+    /// call, so a change retried by calling again after an undecided or indeterminate outcome can be applied
+    /// twice. The two steps of <see cref="QuePaxaConfiguration.With(HostId)"/> and
+    /// <see cref="QuePaxaConfiguration.Without(ReplicaId)"/> are idempotent against a membership that carries
+    /// them already, and a retry of them is a no-op there. It is not one where a rival has reversed the change
+    /// meanwhile.
+    /// </para>
     /// </remarks>
     public async Task<QuePaxaWriteOutcome<TValue>> ReconfigureAsync(ChangeConfigurationDelegate change, int maxAttempts, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(change);
         ArgumentOutOfRangeException.ThrowIfLessThan(maxAttempts, 1);
 
-        EnterWrite();
+        return await RunExclusiveAsync(current => current!, change, maxAttempts, cancellationToken).ConfigureAwait(false);
+    }
+
+
+    /// <summary>Runs one call as the only write in flight on this register, inside its span.</summary>
+    /// <param name="update">Computes the value to propose.</param>
+    /// <param name="change">
+    /// Computes the membership to propose, or <see langword="null"/> for a write that carries it forward.
+    /// </param>
+    /// <param name="maxAttempts">How many attempts the call may run, which is at least one.</param>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    /// <returns>What the call established.</returns>
+    /// <exception cref="ConsensusRefusedException">
+    /// Thrown if a write is in flight, and if <paramref name="change"/> is given and nothing is committed.
+    /// </exception>
+    /// <remarks>
+    /// The claim is taken inside the span and directly before the region that releases it. A telemetry listener is
+    /// host code that can throw, and one that throws while the span starts, stops or is measured leaves the
+    /// register free for the next write.
+    /// </remarks>
+    private async Task<QuePaxaWriteOutcome<TValue>> RunExclusiveAsync(
+        ComputeRegisterValueDelegate<TValue> update,
+        ChangeConfigurationDelegate? change,
+        int maxAttempts,
+        CancellationToken cancellationToken)
+    {
         using Activity? activity = VerisyncActivitySource.Instance.StartActivity(VerisyncTelemetry.ActivityNameConsensusWrite);
         try
         {
-            if(Committed is null)
+            EnterWrite();
+            try
             {
-                throw new ConsensusRefusedException(ConsensusRefusal.NothingCommittedToReconfigure, "A reconfiguration carries the committed value forward and this register holds no committed record. A chain is bootstrapped by writing once under its genesis membership, and reconfigured after that.");
-            }
+                if(change is not null && Committed is null)
+                {
+                    throw new ConsensusRefusedException(ConsensusRefusal.NothingCommittedToReconfigure, "A reconfiguration carries the committed value forward and this register holds no committed record. A chain is bootstrapped by writing once under its genesis membership, and reconfigured after that.");
+                }
 
-            return Measured(activity, await RunAttemptsAsync(current => current!, change, maxAttempts, cancellationToken).ConfigureAwait(false));
+                return Measured(activity, await RunAttemptsAsync(update, change, maxAttempts, cancellationToken).ConfigureAwait(false));
+            }
+            finally
+            {
+                LeaveWrite();
+            }
         }
         catch(Exception failure)
         {
@@ -687,82 +907,173 @@ public sealed class QuePaxaVersionedRegister<TValue>
 
             throw;
         }
-        finally
-        {
-            LeaveWrite();
-        }
     }
 
 
+    /// <summary>
+    /// Runs one call's attempts, proposing at a later version only once the earlier one is known to have been
+    /// decided as a record the call did not propose.
+    /// </summary>
+    /// <param name="update">Computes the value to propose.</param>
+    /// <param name="change">
+    /// Computes the membership to propose, or <see langword="null"/> for a write that carries it forward.
+    /// </param>
+    /// <param name="maxAttempts">How many attempts the call may run, which is at least one.</param>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    /// <returns>What the call established.</returns>
+    /// <remarks>
+    /// Every public write method runs through here, so the at-most-once rule and what the call remembers are
+    /// stated once. The proposals are created here and dropped on return.
+    /// </remarks>
     private async Task<QuePaxaWriteOutcome<TValue>> RunAttemptsAsync(
         ComputeRegisterValueDelegate<TValue> update,
         ChangeConfigurationDelegate? change,
         int maxAttempts,
         CancellationToken cancellationToken)
     {
-        QuePaxaWriteOutcome<TValue> outcome = new(QuePaxaWriteStatus.Undecided, NextVersion, null, RecorderStep.Zero, 0, false);
+        QuePaxaWriteProposals<TValue> proposals = new();
 
-        for(int attempt = 1; attempt <= maxAttempts; attempt++)
+        for(int attempt = 1; ; attempt++)
         {
-            outcome = await AttemptAsync(update, change, outcome.Attempts, cancellationToken).ConfigureAwait(false);
+            if(CaptureOrSettle(proposals, out QuePaxaRegisterSnapshot<TValue> captured, cancellationToken) is { } settled)
+            {
+                return settled;
+            }
 
-            //A membership refusal is settled rather than unlucky, so retrying it would spend the budget on an
-            //answer that cannot change.
-            if(outcome.Status is QuePaxaWriteStatus.Committed or QuePaxaWriteStatus.OutsideConfiguration)
+            (QuePaxaWriteOutcome<TValue> outcome, bool isFinal) = await AttemptAsync(captured, proposals, update, change, cancellationToken).ConfigureAwait(false);
+            if(isFinal)
             {
                 return outcome;
             }
-        }
 
-        return outcome;
+            //The register may have learned the version's record while the last attempt ran, and a call that
+            //spent its budget reports what is known rather than what its own round reached.
+            if(attempt == maxAttempts)
+            {
+                return proposals.Settle(Snapshot) ?? outcome;
+            }
+        }
     }
 
 
-    private async Task<QuePaxaWriteOutcome<TValue>> AttemptAsync(
+    /// <summary>
+    /// Takes the one snapshot the next attempt works from, or ends the call when the register's knowledge
+    /// already answers it.
+    /// </summary>
+    /// <param name="proposals">What the call has proposed.</param>
+    /// <param name="captured">The snapshot the next attempt addresses, watching the version it proposes at.</param>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    /// <returns>The call's outcome when nothing further may be proposed; otherwise <see langword="null"/>.</returns>
+    /// <remarks>
+    /// The proposals are settled against the same snapshot the attempt then starts from, because the watch is
+    /// installed by a swap against it. A record learned between the two fails the swap and is settled first. An
+    /// answer the register holds is returned even under a signalled token, since the write it reports has been
+    /// decided.
+    /// </remarks>
+    private QuePaxaWriteOutcome<TValue>? CaptureOrSettle(QuePaxaWriteProposals<TValue> proposals, out QuePaxaRegisterSnapshot<TValue> captured, CancellationToken cancellationToken)
+    {
+        while(true)
+        {
+            QuePaxaRegisterSnapshot<TValue> observed = Snapshot;
+            captured = observed;
+            if(proposals.Settle(observed) is { Status: not QuePaxaWriteStatus.Superseded } settled)
+            {
+                return settled;
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            captured = observed.WatchingInstance();
+            if(ReferenceEquals(Interlocked.CompareExchange(ref snapshot, captured, observed), observed))
+            {
+                return null;
+            }
+        }
+    }
+
+
+    /// <summary>Makes one attempt at the instance <paramref name="captured"/> names.</summary>
+    /// <param name="captured">The snapshot the whole attempt works from.</param>
+    /// <param name="proposals">What the call has proposed, which this attempt's record is added to before it is sent.</param>
+    /// <param name="update">Computes the value to propose.</param>
+    /// <param name="change">
+    /// Computes the membership to propose, or <see langword="null"/> for a write that carries it forward.
+    /// </param>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    /// <returns>
+    /// What the attempt established, and whether that ends the call. A commit ends it, and so do a membership
+    /// refusal and a change that asks for nothing, because another attempt would meet the same answer.
+    /// </returns>
+    /// <exception cref="ArgumentException">Thrown if <paramref name="change"/> computes no membership or one of another chain.</exception>
+    /// <exception cref="ConsensusRefusedException">Thrown if the round decided a record of another version or another chain, carrying <see cref="ConsensusRefusal.MisroutedDecision"/>.</exception>
+    /// <remarks>
+    /// An attempt sends nothing when the version it captured was committed before its first send. This register's
+    /// own snapshot is read after <paramref name="update"/> has returned and any hedging delay has elapsed, and
+    /// the progress signal is asked only after a delay. Both exits spend the attempt, add no proposal, draw no lane
+    /// and leave the caller's loop to capture again.
+    /// </remarks>
+    private async Task<(QuePaxaWriteOutcome<TValue> Outcome, bool IsFinal)> AttemptAsync(
+        QuePaxaRegisterSnapshot<TValue> captured,
+        QuePaxaWriteProposals<TValue> proposals,
         ComputeRegisterValueDelegate<TValue> update,
         ChangeConfigurationDelegate? change,
-        int spent,
         CancellationToken cancellationToken)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-
         //The whole attempt addresses this one capture and nothing below reads the committed record again.
-        VersionedValue<TValue>? captured = Committed;
-        RegisterInstance instance = InstanceFor(captured);
+        RegisterInstance instance = captured.Instance;
 
         //The membership is classified before the delay, so a replica that will not write does not first wait
         //to find out.
         if(!instance.Configuration.Contains(Self))
         {
-            return new QuePaxaWriteOutcome<TValue>(QuePaxaWriteStatus.OutsideConfiguration, instance.Version, null, RecorderStep.Zero, spent, false);
+            return (new QuePaxaWriteOutcome<TValue>(QuePaxaWriteStatus.OutsideConfiguration, instance.Version, null, RecorderStep.Zero, proposals.Attempts, proposals.HasProposed, []), true);
         }
 
-        QuePaxaConfiguration next = change is null ? instance.Configuration : change(instance.Configuration);
-        if(change is not null && captured is { } installed && next.Equals(instance.Configuration))
+        QuePaxaConfiguration next = change is null ? instance.Configuration : Changed(change, instance.Configuration);
+        bool asksForNothing = change is not null && next.Equals(instance.Configuration);
+        if(asksForNothing && !proposals.HasOpen && captured.Committed is { } installed)
         {
-            return Unchanged(installed);
+            return (Unchanged(installed, proposals), true);
         }
 
-        TValue value = update(captured is { } held ? held.Value : default);
+        proposals.Spend();
+        if(asksForNothing)
+        {
+            //A record an earlier attempt proposed at this version can still be decided and install its membership,
+            //so the call ends on what is known of that record and not on the membership as it stands.
+            QuePaxaWriteOutcome<TValue> open = proposals.Settle(Snapshot) ?? proposals.Undecided(instance.Version);
 
-        if(DelayFor(instance) is { } delay && delay > TimeSpan.Zero)
+            return (open, open.Status != QuePaxaWriteStatus.Superseded);
+        }
+
+        TValue value = update(captured.Committed is { } held ? held.Value : default);
+
+        if(DelayFor(captured) is { } delay && delay > TimeSpan.Zero)
         {
             await Task.Delay(delay, TimeProvider, cancellationToken).ConfigureAwait(false);
 
-            //The version's leader waits no delay and so never stands down, which leaves the schedule an activator.
+            //The order's first replica waits no delay and so never stands down, which leaves the schedule an activator.
             if(ObserveCommittedVersion is not null)
             {
                 RegisterVersion observed = await ObserveCommittedVersion(cancellationToken).ConfigureAwait(false);
                 if(observed >= instance.Version)
                 {
-                    return new QuePaxaWriteOutcome<TValue>(QuePaxaWriteStatus.Undecided, instance.Version, null, RecorderStep.Zero, spent, false);
+                    return (proposals.Undecided(instance.Version), false);
                 }
             }
         }
 
-        VersionedValue<TValue> record = new(instance.Version, Self, next, value);
+        //A record learned while the caller's delegate ran or the attempt was parked may have closed the captured
+        //version, and a proposal there could only lose or be left in doubt. The call's next capture settles and
+        //recomputes instead.
+        if(Snapshot.Committed is { } learned && learned.Version >= instance.Version)
+        {
+            return (proposals.Undecided(instance.Version), false);
+        }
+
         ProposerLane proposerLane = AllocateLane(instance.Version);
-        ProposerLane? believedLeader = ScheduleFor(instance.Configuration, BaseDelay).LeaderFor(instance.PreviousWriter);
+        VersionedValue<TValue> record = new(instance.Version, Self, Epoch, proposerLane.Lane, next, value);
+        ProposerLane? believedLeader = captured.LeaderSchedule.LeaderFor(instance.PreviousWriter, instance.PreviousWriterEpoch);
 
         var proposer = new QuePaxaProposer<VersionedValue<TValue>>(
             EndpointsFor(instance),
@@ -770,11 +1081,14 @@ public sealed class QuePaxaVersionedRegister<TValue>
             DrawPriority,
             AttemptsPerRecorder);
 
+        //The record is remembered before the first send, because a recorder that holds it can have it decided
+        //whatever becomes of this round.
+        proposals.Add(record);
         QuePaxaOutcome<VersionedValue<TValue>> outcome = await proposer.ProposeAsync(believedLeader, record, cancellationToken).ConfigureAwait(false);
 
         if(!outcome.IsDecided || outcome.Value is not { } decided)
         {
-            return new QuePaxaWriteOutcome<TValue>(QuePaxaWriteStatus.Undecided, instance.Version, null, RecorderStep.Zero, spent + 1, true);
+            return (proposals.Undecided(instance.Version), false);
         }
 
         //A misrouted decision kept out of the committed state cannot set the next instance's leader.
@@ -783,14 +1097,44 @@ public sealed class QuePaxaVersionedRegister<TValue>
             throw new ConsensusRefusedException(ConsensusRefusal.MisroutedDecision, $"The instance for version {instance.Version.Value} decided a record carrying version {decided.Version.Value}, so a request reached an instance it was not addressed to.");
         }
 
+        if(DeclinesLearn(decided))
+        {
+            throw new ConsensusRefusedException(ConsensusRefusal.MisroutedDecision, $"The instance for version {instance.Version.Value} decided a record of chain {decided.NextConfiguration.Cluster} where this register belongs to chain {Genesis.Cluster}, so a recorder answered with a record its own chain never decided.");
+        }
+
         _ = Learn(decided);
 
         await PublishAsync(instance.Configuration, decided, cancellationToken).ConfigureAwait(false);
 
-        //A value can be chosen by a quorum and still not be this writer's, so the test is over the whole record.
-        QuePaxaWriteStatus status = decided.Equals(record) ? QuePaxaWriteStatus.Committed : QuePaxaWriteStatus.Superseded;
+        QuePaxaWriteOutcome<TValue> settled = proposals.Decided(decided, outcome.DecidedAt);
 
-        return new QuePaxaWriteOutcome<TValue>(status, instance.Version, decided, outcome.DecidedAt, spent + 1, true);
+        return (settled, settled.IsCommitted);
+    }
+
+
+    /// <summary>The membership <paramref name="change"/> computes from <paramref name="current"/>.</summary>
+    /// <param name="change">The delta a reconfiguration was called with.</param>
+    /// <param name="current">The membership the attempt captured.</param>
+    /// <returns>The computed membership, which names this register's chain.</returns>
+    /// <exception cref="ArgumentException">Thrown if the delta computes no membership or one of another chain.</exception>
+    /// <remarks>
+    /// This is the only route by which a membership a caller computed enters a proposal. A write that is not a
+    /// reconfiguration carries the captured membership, which is the genesis one or came from a record
+    /// <see cref="Learn"/> admitted.
+    /// </remarks>
+    private QuePaxaConfiguration Changed(ChangeConfigurationDelegate change, QuePaxaConfiguration current)
+    {
+        if(change(current) is not { } next)
+        {
+            throw new ArgumentException("The change computed no membership, so there is nothing to install.", nameof(change));
+        }
+
+        if(NamesAnotherChain(next))
+        {
+            throw new ArgumentException($"This register belongs to chain {Genesis.Cluster} and the change computed a membership of chain {next.Cluster}. A change adds or removes members of the membership it is given, and no recorder of this chain serves a record naming another one.", nameof(change));
+        }
+
+        return next;
     }
 
 
@@ -928,14 +1272,22 @@ public sealed class QuePaxaVersionedRegister<TValue>
     /// Recorded where the membership is set and where a record moves it, which are the only two places it
     /// changes. The quorum is the membership's own arithmetic rather than the proposer's count of resolved
     /// endpoints; the two cannot disagree, because an unresolvable member keeps its slot precisely so that
-    /// they cannot, and the membership's is the number the protocol and the operator both reason with.
+    /// they cannot, and the membership's is the number the protocol and the operator both reason with. It is
+    /// recorded again when another learn moved the membership meanwhile, so the last value concurrent learns
+    /// leave on the gauges is the membership the register holds.
     /// </remarks>
     private void RecordMembership()
     {
         TagList tags = new() { { VerisyncTelemetry.TagCluster, Chain } };
 
-        VerisyncMetrics.ConsensusMembershipSize.Record(ActiveConfiguration.Members.Length, tags);
-        VerisyncMetrics.ConsensusMembershipQuorum.Record(ActiveConfiguration.Quorum, tags);
+        QuePaxaConfiguration recorded;
+        do
+        {
+            recorded = ActiveConfiguration;
+            VerisyncMetrics.ConsensusMembershipSize.Record(recorded.Members.Length, tags);
+            VerisyncMetrics.ConsensusMembershipQuorum.Record(recorded.Quorum, tags);
+        }
+        while(!ReferenceEquals(recorded, ActiveConfiguration));
     }
 
 
@@ -947,6 +1299,7 @@ public sealed class QuePaxaVersionedRegister<TValue>
         QuePaxaWriteStatus.Committed => nameof(QuePaxaWriteStatus.Committed),
         QuePaxaWriteStatus.Superseded => nameof(QuePaxaWriteStatus.Superseded),
         QuePaxaWriteStatus.OutsideConfiguration => nameof(QuePaxaWriteStatus.OutsideConfiguration),
+        QuePaxaWriteStatus.Indeterminate => nameof(QuePaxaWriteStatus.Indeterminate),
         _ => nameof(QuePaxaWriteStatus.Undecided)
     };
 
@@ -1106,54 +1459,33 @@ public sealed class QuePaxaVersionedRegister<TValue>
     }
 
 
-    /// <summary>The instance an attempt holding <paramref name="committed"/> addresses.</summary>
-    /// <param name="committed">The committed record the attempt captured, or <see langword="null"/> when it holds none.</param>
-    /// <returns>The version, membership and previous writer that one record implies.</returns>
-    /// <remarks>
-    /// The one derivation both the public read and every attempt run, so the triple a caller sees and the
-    /// triple an attempt addresses cannot come from two expressions that drift apart. It reads the record it
-    /// is handed rather than the field, which is what makes the capture a capture.
-    /// </remarks>
-    private RegisterInstance InstanceFor(VersionedValue<TValue>? committed)
-    {
-        return committed is { } record
-            ? new RegisterInstance(record.Version.Next(), record.NextConfiguration, record.Writer)
-            : new RegisterInstance(RegisterVersion.First, Genesis, null);
-    }
-
-
-    /// <summary>The delay this replica waits before writing at <paramref name="instance"/>.</summary>
-    /// <param name="instance">The captured instance.</param>
+    /// <summary>The delay this replica waits before writing at the instance <paramref name="captured"/> names.</summary>
+    /// <param name="captured">The captured snapshot.</param>
     /// <returns>The delay, or <see langword="null"/> when this replica is not a member of the instance's membership.</returns>
-    private TimeSpan? DelayFor(RegisterInstance instance)
+    private TimeSpan? DelayFor(QuePaxaRegisterSnapshot<TValue> captured)
     {
+        RegisterInstance instance = captured.Instance;
         if(!instance.Configuration.Contains(Self))
         {
             return null;
         }
 
-        return ScheduleFor(instance.Configuration, BaseDelay).ScheduleFor(instance.PreviousWriter).DelayFor(Self);
+        return captured.LeaderSchedule.ScheduleFor(instance.PreviousWriter).DelayFor(Self);
     }
-
-
-    /// <summary>The leader derivation over <paramref name="configuration"/>'s member order.</summary>
-    /// <param name="configuration">The membership the instance runs under.</param>
-    /// <param name="baseDelay">The hedging increment this register waits per position.</param>
-    /// <returns>The derivation.</returns>
-    private static QuePaxaLeaderSchedule ScheduleFor(QuePaxaConfiguration configuration, TimeSpan baseDelay) => new(configuration.ScheduleWith(baseDelay));
 
 
     /// <summary>The outcome of a reconfiguration that asked for the membership already installed.</summary>
     /// <param name="committed">The record the attempt captured, which is the one that installed that membership or an ordinary one carrying it forward.</param>
-    /// <returns>An outcome naming that record, with no attempt spent and nothing activated.</returns>
+    /// <param name="proposals">What the call did before it, of which no record is open.</param>
+    /// <returns>An outcome naming that record, with no further attempt spent.</returns>
     /// <remarks>
     /// It reports committed rather than a status of its own, because the membership the operator asked for
-    /// is installed and the record named here is the evidence. Nothing was proposed, which the spent-attempt
-    /// count of zero and the unset activation flag are what say.
+    /// is installed and the record named here is the evidence. A call that proposed nothing at all says so by a
+    /// spent-attempt count of zero and the unset activation flag.
     /// </remarks>
-    private static QuePaxaWriteOutcome<TValue> Unchanged(VersionedValue<TValue> committed)
+    private static QuePaxaWriteOutcome<TValue> Unchanged(VersionedValue<TValue> committed, QuePaxaWriteProposals<TValue> proposals)
     {
-        return new QuePaxaWriteOutcome<TValue>(QuePaxaWriteStatus.Committed, committed.Version, committed, RecorderStep.Zero, 0, false);
+        return new QuePaxaWriteOutcome<TValue>(QuePaxaWriteStatus.Committed, committed.Version, committed, RecorderStep.Zero, proposals.Attempts, proposals.HasProposed, []);
     }
 
 
@@ -1166,12 +1498,15 @@ public sealed class QuePaxaVersionedRegister<TValue>
     /// Every proposal this register makes draws its lane here, which is what keeps one proposal key to one
     /// value. A second proposal at one version needs a second identity whatever brought it about, so the
     /// counter is keyed on the version rather than on the call that asked for it, and a version this register
-    /// has not proposed at yet starts again at lane zero.
+    /// has not proposed at yet starts again at lane zero. The restart repeats no pair of version and lane, because
+    /// the version a register proposes at never falls. The count covers this instance's own proposals alone,
+    /// and <see cref="Epoch"/> separates them from those of every other register of the same replica. The lane is
+    /// stamped on the proposed record, so the same uniqueness makes the record name its attempt.
     /// </remarks>
     private ProposerLane AllocateLane(RegisterVersion version)
     {
         Lanes = Lanes.At(version);
-        var lane = new ProposerLane(Self, Lanes.NextLane);
+        var lane = new ProposerLane(Self, Epoch, Lanes.NextLane);
         Lanes = Lanes.Advanced();
 
         return lane;
@@ -1187,5 +1522,21 @@ public sealed class QuePaxaVersionedRegister<TValue>
     }
 
 
-    private void LeaveWrite() => Interlocked.Exchange(ref writing, 0);
+    /// <summary>Ends the write in flight: stops watching its version, then admits the next one.</summary>
+    private void LeaveWrite()
+    {
+        QuePaxaRegisterSnapshot<TValue> observed = Snapshot;
+        while(true)
+        {
+            QuePaxaRegisterSnapshot<TValue> current = Interlocked.CompareExchange(ref snapshot, observed.Unwatched(), observed);
+            if(ReferenceEquals(current, observed))
+            {
+                break;
+            }
+
+            observed = current;
+        }
+
+        _ = Interlocked.Exchange(ref writing, 0);
+    }
 }

@@ -1,8 +1,8 @@
+using Lumoin.Base;
 using Lumoin.Verisync.Core;
 using Lumoin.Verisync.Json;
 using System.Collections.Concurrent;
 using System.Collections.Immutable;
-using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.IO.Pipelines;
 using System.Net;
@@ -17,15 +17,13 @@ namespace Lumoin.Verisync.Tests;
 /// Drives the runner over a real localhost socket mesh with <see cref="RaftJson"/> envelope codecs and persist
 /// hooks, mirroring <see cref="SocketClusterTests"/> plumbing and cleanup discipline: every node owns one
 /// listener, one directed outbound link to each peer, and an inbound reader loop per peer that feeds the local
-/// runner. The class must survive three consecutive full runs, so the timeouts are generous and no fixed sleep
-/// is used as synchronization.
+/// runner. The class must survive three consecutive full runs, so no fixed sleep is used as
+/// synchronization.
 /// </summary>
 [TestClass]
 internal sealed class RaftSocketClusterTests
 {
     private const int NodeCount = 3;
-
-    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(30);
 
     public TestContext TestContext { get; set; } = null!;
 
@@ -41,9 +39,9 @@ internal sealed class RaftSocketClusterTests
 
         ReplicaId leader = await ElectAnyLeaderAsync(mesh, TestContext.CancellationToken).ConfigureAwait(false);
 
-        await mesh.Runner(leader).ProposeAsync("a", TestContext.CancellationToken).ConfigureAwait(false);
-        await mesh.Runner(leader).ProposeAsync("b", TestContext.CancellationToken).ConfigureAwait(false);
-        await mesh.Runner(leader).ProposeAsync("c", TestContext.CancellationToken).ConfigureAwait(false);
+        await mesh.ProposeAsync(leader, "a", TestContext.CancellationToken).ConfigureAwait(false);
+        await mesh.ProposeAsync(leader, "b", TestContext.CancellationToken).ConfigureAwait(false);
+        await mesh.ProposeAsync(leader, "c", TestContext.CancellationToken).ConfigureAwait(false);
 
         await DriveUntilAsync(mesh, () => mesh.Members.All(id => Commands(mesh.Applied(id)).Length >= 3), TestContext.CancellationToken).ConfigureAwait(false);
 
@@ -67,8 +65,8 @@ internal sealed class RaftSocketClusterTests
 
         ReplicaId leader = await ElectAnyLeaderAsync(mesh, TestContext.CancellationToken).ConfigureAwait(false);
 
-        await mesh.Runner(leader).ProposeAsync("x", TestContext.CancellationToken).ConfigureAwait(false);
-        await mesh.Runner(leader).ProposeAsync("y", TestContext.CancellationToken).ConfigureAwait(false);
+        await mesh.ProposeAsync(leader, "x", TestContext.CancellationToken).ConfigureAwait(false);
+        await mesh.ProposeAsync(leader, "y", TestContext.CancellationToken).ConfigureAwait(false);
         await DriveUntilAsync(mesh, () => mesh.Members.All(id => Commands(mesh.Applied(id)).Length >= 2), TestContext.CancellationToken).ConfigureAwait(false);
 
         ReplicaId follower = mesh.Members.First(id => id != leader);
@@ -86,48 +84,82 @@ internal sealed class RaftSocketClusterTests
     }
 
 
-    //--- Helpers --------------------------------------------------------------------------------------------
+    /// <summary>
+    /// The cause of a refused append crosses the socket: the third node knows a committed entry the elected
+    /// leader lacks, and both hosts report that conflict, the leader's report coming from the decoded reply.
+    /// </summary>
+    /// <remarks>
+    /// The second node has lost the entry, so the first is elected with its vote whatever the third answers.
+    /// </remarks>
+    [TestMethod]
+    [SuppressMessage("Reliability", "CA2000:Dispose objects before losing scope", Justification = "All listeners, sockets, runners, and reader loops are tracked in the mesh and disposed in its DisposeAsync.")]
+    public async Task ACommittedEntryConflictIsReportedByBothNodesOverASocket()
+    {
+        SocketMesh mesh = await SocketMesh.BuildAsync(NodeCount, TestContext.CancellationToken, FormerLeaderAtTheThirdNode).ConfigureAwait(false);
+        await using ConfiguredAsyncDisposable meshCleanup = mesh.ConfigureAwait(false);
+        ReplicaId elected = mesh.Members[0];
+        ReplicaId diverged = mesh.Members[2];
+
+        await mesh.Runner(elected).TriggerElectionAsync(TestContext.CancellationToken).ConfigureAwait(false);
+        await mesh.WaitForAppendRepliesAsync(1, TestContext.CancellationToken).ConfigureAwait(false);
+        await mesh.ProposeAsync(elected, "replacement", TestContext.CancellationToken).ConfigureAwait(false);
+
+        RaftDivergence refused = await mesh.Divergences(diverged).ReadAsync(TestContext.CancellationToken).AsTask().WaitAsync(TestContext.CancellationToken).ConfigureAwait(false);
+        RaftDivergence reported = await mesh.Divergences(elected).ReadAsync(TestContext.CancellationToken).AsTask().WaitAsync(TestContext.CancellationToken).ConfigureAwait(false);
+
+        Term term = new(2);
+        Assert.AreEqual(new RaftDivergence(RaftRole.Follower, elected, term, AppendEntriesRefusal.CommittedEntryConflict), refused);
+        Assert.AreEqual(new RaftDivergence(RaftRole.Leader, diverged, term, AppendEntriesRefusal.CommittedEntryConflict), reported);
+    }
+
 
     /// <summary>
-    /// Triggers an election on the first node and drives heartbeats until exactly one node is leader, returning it.
+    /// Builds the third node as the deposed leader of term one with a committed entry, and the others as members
+    /// of term one that hold nothing.
+    /// </summary>
+    private static RaftNode<string> FormerLeaderAtTheThirdNode(ReplicaId id, ImmutableArray<ReplicaId> members)
+    {
+        if(id != members[2])
+        {
+            return RaftNode<string>.FromState(id, members, new RaftNodeState<string>(Term.First, [], []));
+        }
+
+        RaftNode<string> former = new(id, members);
+        Assert.IsTrue(former.ReceiveVote(members[1], new RequestVoteReply(former.StartElection().Term, true)));
+        LogIndex index = former.Propose("committed");
+        former.ReceiveAppendEntriesReply(members[1], new AppendEntriesReply(former.CurrentTerm, AppendEntriesRefusal.None, index));
+
+        return former;
+    }
+
+
+    /// <summary>
+    /// Triggers an election on the first node, the only one that runs, and returns it once a follower has answered
+    /// the append a new leader opens with.
     /// </summary>
     private static async Task<ReplicaId> ElectAnyLeaderAsync(SocketMesh mesh, CancellationToken cancellationToken)
     {
         await mesh.Runner(mesh.Members[0]).TriggerElectionAsync(cancellationToken).ConfigureAwait(false);
-        await DriveUntilAsync(mesh, () => mesh.Members.Any(id => mesh.Node(id).Role == RaftRole.Leader), cancellationToken).ConfigureAwait(false);
+        await mesh.WaitForAppendRepliesAsync(1, cancellationToken).ConfigureAwait(false);
 
         return mesh.Members.First(id => mesh.Node(id).Role == RaftRole.Leader);
     }
 
 
-    /// <summary>
-    /// Drives heartbeats from the current leader and polls the predicate under the bounded timeout.
-    /// </summary>
+    /// <summary>Drives heartbeats from the leader, one round of follower answers at a time, until the predicate holds.</summary>
     /// <remarks>
-    /// The timeout — not a fixed sleep — is the synchronization boundary; the short delay is only loop back-off.
+    /// A follower applies before it answers, so each round's answers are the observed event the next check follows.
+    /// The token only ends a run whose cluster has stopped answering.
     /// </remarks>
     private static async Task DriveUntilAsync(SocketMesh mesh, Func<bool> satisfied, CancellationToken cancellationToken)
     {
-        Stopwatch stopwatch = Stopwatch.StartNew();
-        while(stopwatch.Elapsed < Timeout)
+        while(!satisfied())
         {
-            if(satisfied())
-            {
-                return;
-            }
-
-            foreach(ReplicaId id in mesh.Members)
-            {
-                if(mesh.Node(id).Role == RaftRole.Leader)
-                {
-                    await mesh.Runner(id).TriggerHeartbeatAsync(cancellationToken).ConfigureAwait(false);
-                }
-            }
-
-            await Task.Delay(10, cancellationToken).ConfigureAwait(false);
+            long answered = mesh.AppendReplies + mesh.Members.Length - 1;
+            ReplicaId leader = mesh.Members.First(id => mesh.Node(id).Role == RaftRole.Leader);
+            await mesh.Runner(leader).TriggerHeartbeatAsync(cancellationToken).ConfigureAwait(false);
+            await mesh.WaitForAppendRepliesAsync(answered, cancellationToken).ConfigureAwait(false);
         }
-
-        Assert.IsTrue(satisfied(), "The socket cluster did not reach the expected state within the timeout.");
     }
 
 
@@ -162,6 +194,8 @@ internal sealed class RaftSocketClusterTests
 
         private readonly ImmutableArray<ReplicaId> members;
         private readonly CancellationToken cancellationToken;
+        private readonly Func<ReplicaId, ImmutableArray<ReplicaId>, RaftNode<string>>? initial;
+        private readonly Dictionary<ReplicaId, Channel<RaftDivergence>> divergences = [];
         private readonly List<TcpListener> listeners = [];
         private readonly List<TcpClient> sockets = [];
         private readonly List<Task> readerLoops = [];
@@ -172,12 +206,17 @@ internal sealed class RaftSocketClusterTests
         private readonly Dictionary<ReplicaId, RaftNodeState<string>> lastPersisted = [];
         private readonly Dictionary<ReplicaId, int> persistCounts = [];
         private readonly Dictionary<(ReplicaId From, ReplicaId To), MessageChannelWriter<RaftEnvelope<string>>> outbound = [];
+        private readonly ConcurrentDictionary<ReplicaId, TaskCompletionSource> passed = [];
+        private readonly Lock repliesGate = new();
+        private long appendReplies;
+        private TaskCompletionSource replyArrived = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
 
-        private SocketMesh(ImmutableArray<ReplicaId> members, CancellationToken cancellationToken)
+        private SocketMesh(ImmutableArray<ReplicaId> members, Func<ReplicaId, ImmutableArray<ReplicaId>, RaftNode<string>>? initial, CancellationToken cancellationToken)
         {
             this.members = members;
             this.cancellationToken = cancellationToken;
+            this.initial = initial;
         }
 
 
@@ -197,13 +236,77 @@ internal sealed class RaftSocketClusterTests
 
 
         /// <summary>
+        /// Proposes a command to a leader and waits until its loop has passed the proposal, which then has to be
+        /// answered.
+        /// </summary>
+        /// <remarks>
+        /// The loop takes its queue in order, so its answer to a vote request queued behind the proposal shows that it
+        /// has passed the proposal. The request is of a term every node has left, so it changes nothing.
+        /// </remarks>
+        public async Task ProposeAsync(ReplicaId leader, string command, CancellationToken token)
+        {
+            Task<LogIndex> proposal = runners[leader].ProposeAsync(command, token);
+
+            ReplicaId peer = members.First(id => id != leader);
+            TaskCompletionSource answered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            passed[leader] = answered;
+            RequestVoteRequest stale = new(Term.Zero, peer, LogIndex.BeforeFirst, Term.Zero);
+            await runners[leader].SubmitAsync(RaftEnvelope<string>.ForVoteRequest(peer, stale), token).ConfigureAwait(false);
+            await RunEnds.SignalledAsync(answered.Task, runTasks[leader], token).ConfigureAwait(false);
+
+            _ = await RunEnds.Settled(proposal).ConfigureAwait(false);
+        }
+
+
+        /// <summary>The divergences the node's runner has reported, in order.</summary>
+        public ChannelReader<RaftDivergence> Divergences(ReplicaId id) => divergences[id].Reader;
+
+
+        /// <summary>The answers to append requests the followers have sent.</summary>
+        public long AppendReplies
+        {
+            get
+            {
+                lock(repliesGate)
+                {
+                    return appendReplies;
+                }
+            }
+        }
+
+
+        /// <summary>Completes once the followers have sent the given number of append answers in all.</summary>
+        public async Task WaitForAppendRepliesAsync(long count, CancellationToken token)
+        {
+            while(true)
+            {
+                Task next;
+                lock(repliesGate)
+                {
+                    if(appendReplies >= count)
+                    {
+                        return;
+                    }
+
+                    next = replyArrived.Task;
+                }
+
+                await next.WaitAsync(token).ConfigureAwait(false);
+            }
+        }
+
+
+        /// <summary>
         /// Stands up the full mesh: a listener per node, a directed socket per ordered pair, the reader loops
         /// that feed each node, and a started runner per node wired to send through the outbound writers.
         /// </summary>
-        public static async Task<SocketMesh> BuildAsync(int count, CancellationToken cancellationToken)
+        /// <param name="count">How many nodes to stand up.</param>
+        /// <param name="cancellationToken">The cancellation token of the mesh.</param>
+        /// <param name="initial">Builds each node, or <see langword="null"/> for fresh ones.</param>
+        public static async Task<SocketMesh> BuildAsync(int count, CancellationToken cancellationToken, Func<ReplicaId, ImmutableArray<ReplicaId>, RaftNode<string>>? initial = null)
         {
             ImmutableArray<ReplicaId> members = [.. Enumerable.Range(1, count).Select(i => Replica((byte)i))];
-            SocketMesh mesh = new(members, cancellationToken);
+            SocketMesh mesh = new(members, initial, cancellationToken);
 
             try
             {
@@ -226,14 +329,14 @@ internal sealed class RaftSocketClusterTests
         /// </summary>
         public async Task RestartFromLastPersistedAsync(ReplicaId id, CancellationToken token)
         {
-            runners[id].Complete();
+            RunEnds.Complete(runners[id], token);
             await runTasks[id].ConfigureAwait(false);
 
             RaftNodeState<string> state = lastPersisted[id];
             nodes[id] = RaftNode<string>.FromState(id, members, state);
             runners[id] = new RaftRunner<string>(nodes[id]);
             applied[id] = new ConcurrentQueue<(LogIndex, string)>();
-            runTasks[id] = runners[id].RunAsync(MakeSend(id), MakePersist(id), MakeApply(id), token);
+            runTasks[id] = runners[id].RunAsync(MakeSend(id), MakePersist(id), MakeObserve(id), MakeApply(id), LoopEnds.Ignored, token);
         }
 
 
@@ -241,7 +344,7 @@ internal sealed class RaftSocketClusterTests
         {
             foreach(RaftRunner<string> runner in runners.Values)
             {
-                runner.Complete();
+                RunEnds.Complete(runner, cancellationToken);
             }
 
             foreach(Task runTask in runTasks.Values)
@@ -335,16 +438,17 @@ internal sealed class RaftSocketClusterTests
                 TcpClient client = await connectTask.ConfigureAwait(false);
                 NetworkStream stream = client.GetStream();
                 outbound[pair] = new MessageChannelWriter<RaftEnvelope<string>>(
-                    PipeWriter.Create(stream, new StreamPipeWriterOptions(leaveOpen: true)), SerializeEnvelope);
+                    PipeWriter.Create(stream, new StreamPipeWriterOptions(leaveOpen: true)), SerializeEnvelope, BaseMemoryPool.Shared);
             }
 
             //Construct nodes, runners, sinks before reader loops so a freshly delivered envelope finds a runner.
             for(int i = 0; i < members.Length; i++)
             {
                 ReplicaId id = members[i];
-                nodes[id] = new RaftNode<string>(id, members);
+                nodes[id] = initial is null ? new RaftNode<string>(id, members) : initial(id, members);
                 runners[id] = new RaftRunner<string>(nodes[id]);
                 applied[id] = new ConcurrentQueue<(LogIndex, string)>();
+                divergences[id] = Channel.CreateUnbounded<RaftDivergence>();
                 persistCounts[id] = 0;
             }
 
@@ -363,7 +467,7 @@ internal sealed class RaftSocketClusterTests
             //Start the runners last so their consumer loops are live before any heartbeat or propose is issued.
             foreach(ReplicaId id in members)
             {
-                runTasks[id] = runners[id].RunAsync(MakeSend(id), MakePersist(id), MakeApply(id), cancellationToken);
+                runTasks[id] = runners[id].RunAsync(MakeSend(id), MakePersist(id), MakeObserve(id), MakeApply(id), LoopEnds.Ignored, cancellationToken);
             }
         }
 
@@ -393,7 +497,33 @@ internal sealed class RaftSocketClusterTests
 
         private SendRaftEnvelopeDelegate<string> MakeSend(ReplicaId from)
         {
-            return (to, envelope, token) => outbound[(from, to)].WriteAsync(envelope, token);
+            return async (to, envelope, token) =>
+            {
+                await outbound[(from, to)].WriteAsync(envelope, token).ConfigureAwait(false);
+                if(envelope.AppendReply is not null)
+                {
+                    RecordAppendReply();
+                }
+                else if(envelope.VoteReply is not null && passed.TryRemove(from, out TaskCompletionSource? answered))
+                {
+                    answered.SetResult();
+                }
+            };
+        }
+
+
+        /// <summary>Counts one follower's answer to an append and wakes whoever waits for the count.</summary>
+        private void RecordAppendReply()
+        {
+            TaskCompletionSource answered;
+            lock(repliesGate)
+            {
+                appendReplies++;
+                answered = replyArrived;
+                replyArrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
+
+            answered.SetResult();
         }
 
 
@@ -406,6 +536,14 @@ internal sealed class RaftSocketClusterTests
 
                 return ValueTask.CompletedTask;
             };
+        }
+
+
+        private ObserveRaftDivergenceDelegate MakeObserve(ReplicaId id)
+        {
+            ChannelWriter<RaftDivergence> sink = divergences[id].Writer;
+
+            return (divergence, token) => sink.WriteAsync(divergence, token);
         }
 
 

@@ -28,7 +28,10 @@ public static class VerisyncTelemetry
     /// <summary>Metric name for the count of versioned-register writes, dimensioned by what they established.</summary>
     public const string ConsensusWrites = "verisync.consensus.writes";
 
-    /// <summary>Metric name for the distribution of consensus attempts one write spent.</summary>
+    /// <summary>
+    /// Metric name for the distribution of the attempts one write spent of its budget, the ones that proposed
+    /// nothing included.
+    /// </summary>
     public const string ConsensusWriteAttempts = "verisync.consensus.write.attempts";
 
     /// <summary>Metric name for the size of the membership a register's next write runs under.</summary>
@@ -56,7 +59,10 @@ public static class VerisyncTelemetry
     /// <summary>Metric tag name for how a version probe answered.</summary>
     public const string TagProbeOutcome = "verisync.consensus.probe.outcome";
 
-    /// <summary>Activity tag name for the number of consensus attempts a write spent.</summary>
+    /// <summary>
+    /// Activity tag name for the number of attempts a write spent of its budget, the ones that proposed nothing
+    /// included.
+    /// </summary>
     public const string ActivityWriteAttempts = "verisync.consensus.write.attempts";
 
     /// <summary>Activity tag name for how many members of a measured membership answered.</summary>

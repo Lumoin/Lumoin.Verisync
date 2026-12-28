@@ -5,8 +5,8 @@ namespace Lumoin.Verisync.Tests;
 
 /// <summary>
 /// Agreement coverage for the SIMD XOR fold facade and its per-width backends: scalar semantics (the
-/// reference every backend must match), byte-for-byte agreement of each vector tier against the scalar
-/// backend over pinned lengths and deterministic buffers, the platform re-guard posture on unsupported
+/// reference every backend must match), byte-for-byte agreement of the word tier and each vector tier against
+/// the scalar backend over pinned lengths and deterministic buffers, the platform re-guard posture on unsupported
 /// hosts, length validation, and the wire-visible stream-level agreement where the encoder's emitted
 /// symbols equal a scalar-backend reference fold over the pinned vector items.
 /// </summary>
@@ -15,7 +15,7 @@ internal sealed class ReconciliationXorAgreementTests
 {
     /// <summary>
     /// The sibling batch lengths extended around the vector-width boundaries (128/256/512 bits map to 16/32/64
-    /// byte chunks), so every tier exercises full chunks, partial chunks, and a scalar-only tail.
+    /// byte chunks), so every tier exercises full chunks, partial chunks, and a tail that fills no chunk.
     /// </summary>
     private static readonly int[] Lengths = [0, 1, 2, 3, 7, 8, 31, 32, 33, 64, 257];
 
@@ -49,6 +49,178 @@ internal sealed class ReconciliationXorAgreementTests
     private delegate void CombineDelegate(ReadOnlySpan<byte> left, ReadOnlySpan<byte> right, Span<byte> destination);
 
     private delegate bool NeutralDelegate(ReadOnlySpan<byte> bytes);
+
+
+    /// <summary>The word backend agrees with the scalar backend over the pinned lengths.</summary>
+    [TestMethod]
+    public void WordAgreesWithScalar()
+    {
+        AssertTierAgreesWithScalar(
+            ReconciliationXorWordBackend.Fold,
+            ReconciliationXorWordBackend.Combine,
+            ReconciliationXorWordBackend.IsNeutral);
+    }
+
+
+    /// <summary>The word backend agrees with the scalar backend at every length up to two words and a tail.</summary>
+    [TestMethod]
+    public void WordAgreesWithScalarAtEveryLength()
+    {
+        AssertTierAgreesAtEveryLength(
+            sizeof(ulong),
+            ReconciliationXorWordBackend.Fold,
+            ReconciliationXorWordBackend.Combine,
+            ReconciliationXorWordBackend.IsNeutral);
+    }
+
+
+    /// <summary>The 128-bit backend agrees with the scalar backend at every length up to two chunks and a tail.</summary>
+    [TestMethod]
+    public void Vector128AgreesWithScalarAtEveryLength()
+    {
+        if(!ReconciliationXorVector128Backend.IsSupported)
+        {
+            Assert.Inconclusive("Vector128 is not hardware-accelerated on this host.");
+        }
+
+        AssertTierAgreesAtEveryLength(
+            16,
+            ReconciliationXorVector128Backend.Fold,
+            ReconciliationXorVector128Backend.Combine,
+            ReconciliationXorVector128Backend.IsNeutral);
+    }
+
+
+    /// <summary>The 256-bit backend agrees with the scalar backend at every length up to two chunks and a tail.</summary>
+    [TestMethod]
+    public void Vector256AgreesWithScalarAtEveryLength()
+    {
+        if(!ReconciliationXorVector256Backend.IsSupported)
+        {
+            Assert.Inconclusive("Vector256 is not hardware-accelerated on this host.");
+        }
+
+        AssertTierAgreesAtEveryLength(
+            32,
+            ReconciliationXorVector256Backend.Fold,
+            ReconciliationXorVector256Backend.Combine,
+            ReconciliationXorVector256Backend.IsNeutral);
+    }
+
+
+    /// <summary>The 512-bit backend agrees with the scalar backend at every length up to two chunks and a tail.</summary>
+    [TestMethod]
+    public void Vector512AgreesWithScalarAtEveryLength()
+    {
+        if(!ReconciliationXorVector512Backend.IsSupported)
+        {
+            Assert.Inconclusive("Vector512 is not hardware-accelerated on this host.");
+        }
+
+        AssertTierAgreesAtEveryLength(
+            64,
+            ReconciliationXorVector512Backend.Fold,
+            ReconciliationXorVector512Backend.Combine,
+            ReconciliationXorVector512Backend.IsNeutral);
+    }
+
+
+    /// <summary>
+    /// The facade agrees with the scalar backend at every length up to two of the widest chunks and a tail, so on
+    /// either side of every length at which it changes backend.
+    /// </summary>
+    [TestMethod]
+    public void TheFacadeAgreesWithScalarAtEveryLength()
+    {
+        AssertTierAgreesAtEveryLength(64, ReconciliationXor.Fold, ReconciliationXor.Combine, ReconciliationXor.IsNeutral);
+    }
+
+
+    /// <summary>The word backend needs no vector support, so it is supported on every host.</summary>
+    [TestMethod]
+    public void WordBackendIsAlwaysSupported()
+    {
+        Assert.IsTrue(ReconciliationXorWordBackend.IsSupported);
+    }
+
+
+    /// <summary>
+    /// A fold by the word backend refuses a source of another length and leaves the destination as it was, also when both
+    /// spans hold a whole word.
+    /// </summary>
+    /// <param name="destinationLength">The destination's length.</param>
+    /// <param name="sourceLength">The source's length.</param>
+    [TestMethod]
+    [DataRow(8, 16)]
+    [DataRow(16, 8)]
+    [DataRow(9, 10)]
+    public void WordFoldRefusesUnequalLengthsBeforeItWrites(int destinationLength, int sourceLength)
+    {
+        byte[] destination = Fill(destinationLength, FillSeeds[0]);
+        byte[] destinationBeforeCall = (byte[])destination.Clone();
+        byte[] source = Fill(sourceLength, FillSeeds[1]);
+
+        ArgumentException refused = Assert.ThrowsExactly<ArgumentException>(() => ReconciliationXorWordBackend.Fold(destination, source));
+
+        Assert.AreEqual("source", refused.ParamName);
+        Assert.AreSequenceEqual(destinationBeforeCall, destination);
+    }
+
+
+    /// <summary>
+    /// A combine by the word backend refuses a right operand or a destination of another length and leaves the destination
+    /// as it was, also when every span holds a whole word.
+    /// </summary>
+    /// <param name="leftLength">The left operand's length.</param>
+    /// <param name="rightLength">The right operand's length.</param>
+    /// <param name="destinationLength">The destination's length.</param>
+    [TestMethod]
+    [DataRow(16, 8, 16)]
+    [DataRow(8, 16, 8)]
+    [DataRow(16, 16, 8)]
+    [DataRow(8, 8, 16)]
+    public void WordCombineRefusesUnequalLengthsBeforeItWrites(int leftLength, int rightLength, int destinationLength)
+    {
+        byte[] left = Fill(leftLength, FillSeeds[0]);
+        byte[] right = Fill(rightLength, FillSeeds[1]);
+        byte[] destination = Fill(destinationLength, FillSeeds[0] ^ 0x0F0F0F0F0F0F0F0FUL);
+        byte[] destinationBeforeCall = (byte[])destination.Clone();
+
+        ArgumentException refused = Assert.ThrowsExactly<ArgumentException>(() => ReconciliationXorWordBackend.Combine(left, right, destination));
+
+        Assert.AreEqual("right", refused.ParamName);
+        Assert.AreSequenceEqual(destinationBeforeCall, destination);
+    }
+
+
+    /// <summary>A combine by the word backend may write over either operand.</summary>
+    [TestMethod]
+    public void WordCombineMayWriteOverEitherOperand()
+    {
+        const int length = 21;
+        byte[] expected = new byte[length];
+        ReconciliationXorScalarBackend.Combine(Fill(length, FillSeeds[0]), Fill(length, FillSeeds[1]), expected);
+
+        byte[] left = Fill(length, FillSeeds[0]);
+        ReconciliationXorWordBackend.Combine(left, Fill(length, FillSeeds[1]), left);
+        byte[] right = Fill(length, FillSeeds[1]);
+        ReconciliationXorWordBackend.Combine(Fill(length, FillSeeds[0]), right, right);
+
+        Assert.AreSequenceEqual(expected, left);
+        Assert.AreSequenceEqual(expected, right);
+    }
+
+
+    /// <summary>Two words that hold the same bytes do not cancel in the word backend's scan.</summary>
+    [TestMethod]
+    public void WordIsNeutralDoesNotCancelEqualWords()
+    {
+        byte[] bytes = new byte[2 * sizeof(ulong)];
+        bytes[5] = 0xFF;
+        bytes[5 + sizeof(ulong)] = 0xFF;
+
+        Assert.IsFalse(ReconciliationXorWordBackend.IsNeutral(bytes));
+    }
 
 
     [TestMethod]
@@ -292,6 +464,46 @@ internal sealed class ReconciliationXorAgreementTests
     }
 
 
+    /// <summary>
+    /// Asserts that a backend agrees with the scalar backend at every length from zero to two of its chunks and seven
+    /// bytes. The runs lie inside larger memory, whose bytes on both sides must stay as they are and must not be scanned.
+    /// </summary>
+    /// <param name="width">The backend's chunk in bytes.</param>
+    /// <param name="fold">The backend's fold.</param>
+    /// <param name="combine">The backend's combine.</param>
+    /// <param name="isNeutral">The backend's neutrality scan.</param>
+    private static void AssertTierAgreesAtEveryLength(int width, FoldDelegate fold, CombineDelegate combine, NeutralDelegate isNeutral)
+    {
+        for(int length = 0; length <= (2 * width) + 7; length++)
+        {
+            int backingLength = length + (2 * width);
+            byte[] left = Fill(backingLength, FillSeeds[0]);
+            byte[] right = Fill(backingLength, FillSeeds[1]);
+            byte[] expected = Fill(backingLength, FillSeeds[0]);
+            ReconciliationXorScalarBackend.Fold(expected.AsSpan(width, length), right.AsSpan(width, length));
+
+            byte[] folded = [.. left];
+            fold(folded.AsSpan(width, length), right.AsSpan(width, length));
+            Assert.AreSequenceEqual(expected, folded, $"The fold of {length} bytes.");
+
+            byte[] combined = [.. left];
+            combined.AsSpan(width, length).Clear();
+            combine(left.AsSpan(width, length), right.AsSpan(width, length), combined.AsSpan(width, length));
+            Assert.AreSequenceEqual(expected, combined, $"The combine of {length} bytes.");
+
+            byte[] scanned = [.. left];
+            scanned.AsSpan(width, length).Clear();
+            Assert.IsTrue(isNeutral(scanned.AsSpan(width, length)), $"The scan of {length} zero bytes.");
+            for(int probe = 0; probe < length; probe++)
+            {
+                scanned[width + probe] = 0x01;
+                Assert.IsFalse(isNeutral(scanned.AsSpan(width, length)), $"The scan of {length} bytes with only byte {probe} not zero.");
+                scanned[width + probe] = 0;
+            }
+        }
+    }
+
+
     private static void AssertPlatformReGuard(bool isSupported, Action unsupportedCall)
     {
         //The test asserts whichever branch the host allows and never fails on either kind of host: an
@@ -338,7 +550,7 @@ internal sealed class ReconciliationXorAgreementTests
     /// Pins that <see cref="ReconciliationXorVector256Backend.Fold"/> validates lengths before touching any
     /// vector-width block: a mismatch large enough to enter the vectorized loop must still throw
     /// <see cref="ArgumentException"/> without XORing any destination bytes, since skipping the guard would
-    /// let the loop write a full block into <c>destination</c> before the scalar fallback's own mismatch
+    /// let the loop write a full block into <c>destination</c> before the tail backend's own mismatch
     /// check eventually throws the same exception type, masking the missing guard.
     /// </summary>
     [TestMethod]
@@ -433,7 +645,7 @@ internal sealed class ReconciliationXorAgreementTests
     /// <c>destination</c>: a mismatch that trips only the destination-length half of the guard
     /// (<c>left.Length == right.Length</c> but <c>left.Length != destination.Length</c>) must still throw
     /// <see cref="ArgumentException"/> before the first block is written. The vectorized loop must
-    /// not XOR a block into <c>destination</c> before the guard throws, because the scalar fallback's own
+    /// not XOR a block into <c>destination</c> before the guard throws, because the tail backend's own
     /// mismatch check eventually throws the same exception type, so the exception type alone does not prove
     /// the guard fired ahead of any write.
     /// </summary>
@@ -556,7 +768,7 @@ internal sealed class ReconciliationXorAgreementTests
     /// Pins that <see cref="ReconciliationXorVector128Backend.Fold"/> validates lengths before touching any
     /// vector-width block: a mismatch large enough to enter the vectorized loop must still throw
     /// <see cref="ArgumentException"/> without XORing any destination bytes, since skipping the guard would
-    /// let the loop write a full block into <c>destination</c> before the scalar fallback's own mismatch
+    /// let the loop write a full block into <c>destination</c> before the tail backend's own mismatch
     /// check eventually throws the same exception type, masking the missing guard.
     /// </summary>
     [TestMethod]
@@ -582,7 +794,7 @@ internal sealed class ReconciliationXorAgreementTests
     /// <c>destination</c>: a mismatch that trips only the destination-length half of the guard
     /// (<c>left.Length == right.Length</c> but <c>left.Length != destination.Length</c>) must still throw
     /// <see cref="ArgumentException"/> before the first block is written. The vectorized loop must
-    /// not XOR a block into <c>destination</c> before the guard throws, because the scalar fallback's own
+    /// not XOR a block into <c>destination</c> before the guard throws, because the tail backend's own
     /// mismatch check eventually throws the same exception type, so the exception type alone does not prove
     /// the guard fired ahead of any write.
     /// </summary>

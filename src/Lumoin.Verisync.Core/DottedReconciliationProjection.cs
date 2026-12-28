@@ -54,7 +54,8 @@ public sealed class DottedReconciliationProjection<T>
     /// </exception>
     /// <exception cref="ArgumentException">
     /// Thrown when <paramref name="contract"/>'s domain is not <see cref="ReconciliationItemDomain.ContentHash"/>;
-    /// when an entry's replica is not exactly <see cref="ReplicaId.Size"/> bytes; when an entry's counter is below
+    /// when the state's entries are a default array or carry a <see langword="null"/>; when an entry's replica is
+    /// not exactly <see cref="ReplicaId.Size"/> bytes; when an entry's counter is below
     /// one; when a digest's width differs from <paramref name="contract"/>'s item width; or when two entries
     /// produce the same item, which would XOR-cancel two distinct entries silently.
     /// </exception>
@@ -71,9 +72,11 @@ public sealed class DottedReconciliationProjection<T>
         ArgumentNullException.ThrowIfNull(canonicalizeValue);
         ArgumentNullException.ThrowIfNull(pool);
 
-        if(contract.ItemDomain != ReconciliationItemDomain.ContentHash)
+        EnsureContentHashDomain(contract, nameof(contract));
+
+        if(state.Entries.IsDefault)
         {
-            throw new ArgumentException("The dotted projection digests a variable-length frame, so only the content-hash domain is supported; the structural fixed-width dotted item is out of scope.", nameof(contract));
+            throw new ArgumentException("A set state's entries cannot be a default array.", nameof(state));
         }
 
         Contract = contract;
@@ -90,42 +93,7 @@ public sealed class DottedReconciliationProjection<T>
         {
             foreach(DottedEntry<T> entry in state.Entries)
             {
-                if(entry.Replica.Length != ReplicaId.Size)
-                {
-                    throw new ArgumentException($"A dotted entry replica must be exactly {ReplicaId.Size} bytes; got {entry.Replica.Length}.", nameof(state));
-                }
-
-                if(entry.Counter < 1)
-                {
-                    throw new ArgumentException($"A dotted entry counter must be at least one; got {entry.Counter}.", nameof(state));
-                }
-
-                ReadOnlyMemory<byte> value = canonicalizeValue(entry.Value);
-                int frameLength = FrameValueOffset + value.Length;
-                if(scratchOwner.Memory.Length < frameLength)
-                {
-                    //Grow by re-rent: return the too-small scratch first, then rent the larger one, so a peak
-                    //frame never holds two scratches at once and the ledger never carries an orphaned rental.
-                    scratchOwner.Dispose();
-                    scratchOwner = Rent(frameLength, pool);
-                }
-
-                Memory<byte> frame = scratchOwner.Memory[..frameLength];
-                Span<byte> frameSpan = frame.Span;
-                entry.Replica.AsSpan().CopyTo(frameSpan);
-                BinaryPrimitives.WriteUInt64LittleEndian(frameSpan.Slice(ReplicaId.Size, sizeof(ulong)), (ulong)entry.Counter);
-                value.Span.CopyTo(frameSpan[FrameValueOffset..]);
-
-                ReadOnlyMemory<byte> digest = computeDigest(frame);
-                if(digest.Length != contract.ItemWidth)
-                {
-                    throw new ArgumentException($"A dotted item digest must be exactly the contract's {contract.ItemWidth}-byte item width; got {digest.Length}.", nameof(computeDigest));
-                }
-
-                //The item is an owned copy, never a view over the scratch (overwritten by the next frame) or over
-                //the digest delegate's returned memory (the caller may reuse its backing); .ToArray builds the
-                //ReadOnlyMemory because a collection expression cannot construct one.
-                ReadOnlyMemory<byte> item = digest.ToArray();
+                ReadOnlyMemory<byte> item = ComputeItem(entry, contract, computeDigest, canonicalizeValue, pool, ref scratchOwner, nameof(state));
                 var key = new ContentAddress(item);
                 if(!EntriesByItem.TryAdd(key, entry))
                 {
@@ -158,6 +126,51 @@ public sealed class DottedReconciliationProjection<T>
 
 
     /// <summary>
+    /// Computes the item of one dotted entry, byte for byte the item a projection produces for that entry under the
+    /// same contract and delegates.
+    /// </summary>
+    /// <param name="entry">The dotted entry to compute the item of.</param>
+    /// <param name="contract">The contract whose item width and domain the item must satisfy.</param>
+    /// <param name="computeDigest">The digest committing the frame's bytes to the item.</param>
+    /// <param name="canonicalizeValue">The pure canonicalization of the value into the bytes the frame commits to.</param>
+    /// <param name="pool">The pool the framing scratch is rented from; the rental is returned before this method ends.</param>
+    /// <returns>The item, exactly the contract's item width, as an owned copy the caller may keep.</returns>
+    /// <exception cref="ArgumentNullException">
+    /// Thrown when <paramref name="contract"/>, <paramref name="computeDigest"/>, <paramref name="canonicalizeValue"/>,
+    /// or <paramref name="pool"/> is <see langword="null"/>.
+    /// </exception>
+    /// <exception cref="ArgumentException">
+    /// Thrown when <paramref name="contract"/>'s domain is not <see cref="ReconciliationItemDomain.ContentHash"/>;
+    /// when <paramref name="entry"/> is <see langword="null"/>, its replica is not exactly
+    /// <see cref="ReplicaId.Size"/> bytes, or its counter is below one; or when the digest's width differs from
+    /// <paramref name="contract"/>'s item width.
+    /// </exception>
+    public static ReadOnlyMemory<byte> ComputeItem(
+        DottedEntry<T> entry,
+        ReconciliationContract contract,
+        ComputeDigestDelegate computeDigest,
+        CanonicalizeReconciliationValueDelegate<T> canonicalizeValue,
+        MemoryPool<byte> pool)
+    {
+        ArgumentNullException.ThrowIfNull(contract);
+        ArgumentNullException.ThrowIfNull(computeDigest);
+        ArgumentNullException.ThrowIfNull(canonicalizeValue);
+        ArgumentNullException.ThrowIfNull(pool);
+        EnsureContentHashDomain(contract, nameof(contract));
+
+        IMemoryOwner<byte> scratchOwner = Rent(FrameHeaderLength, pool);
+        try
+        {
+            return ComputeItem(entry, contract, computeDigest, canonicalizeValue, pool, ref scratchOwner, nameof(entry));
+        }
+        finally
+        {
+            scratchOwner.Dispose();
+        }
+    }
+
+
+    /// <summary>
     /// Resolves an item back to the dotted entry that produced it, by byte-sequence content, for a fetch, serve,
     /// or apply seam.
     /// </summary>
@@ -177,6 +190,81 @@ public sealed class DottedReconciliationProjection<T>
         }
 
         return EntriesByItem.TryGetValue(new ContentAddress(item), out entry);
+    }
+
+
+    /// <summary>Validates, frames, and digests one entry over a scratch rental the caller owns.</summary>
+    /// <param name="entry">The entry to compute the item of.</param>
+    /// <param name="contract">The contract whose item width the digest must have.</param>
+    /// <param name="computeDigest">The digest committing the frame's bytes to the item.</param>
+    /// <param name="canonicalizeValue">The canonicalization of the value.</param>
+    /// <param name="pool">The pool a larger scratch is rented from.</param>
+    /// <param name="scratchOwner">
+    /// The scratch, replaced by a larger rental when the frame does not fit. It holds exactly one live rental on
+    /// every path, a throw included, and the caller disposes it.
+    /// </param>
+    /// <param name="entryParamName">The caller's parameter an invalid entry is reported against.</param>
+    /// <returns>The item as an owned copy.</returns>
+    /// <exception cref="ArgumentException">Thrown when the entry is invalid or the digest's width differs from the contract's.</exception>
+    private static ReadOnlyMemory<byte> ComputeItem(
+        DottedEntry<T> entry,
+        ReconciliationContract contract,
+        ComputeDigestDelegate computeDigest,
+        CanonicalizeReconciliationValueDelegate<T> canonicalizeValue,
+        MemoryPool<byte> pool,
+        ref IMemoryOwner<byte> scratchOwner,
+        string entryParamName)
+    {
+        if(entry is null || entry.Replica.IsDefault || entry.Replica.Length != ReplicaId.Size)
+        {
+            throw new ArgumentException($"A dotted entry must be present and name a replica of exactly {ReplicaId.Size} bytes.", entryParamName);
+        }
+
+        if(entry.Counter < 1)
+        {
+            throw new ArgumentException($"A dotted entry counter must be at least one; got {entry.Counter}.", entryParamName);
+        }
+
+        ReadOnlyMemory<byte> value = canonicalizeValue(entry.Value);
+        int frameLength = FrameValueOffset + value.Length;
+        if(scratchOwner.Memory.Length < frameLength)
+        {
+            //Grow by re-rent. The larger scratch is rented before the smaller one is returned, so a failed rent
+            //leaves the caller's finally holding an owner that has not been disposed yet.
+            IMemoryOwner<byte> outgrown = scratchOwner;
+            scratchOwner = Rent(frameLength, pool);
+            outgrown.Dispose();
+        }
+
+        Memory<byte> frame = scratchOwner.Memory[..frameLength];
+        Span<byte> frameSpan = frame.Span;
+        entry.Replica.AsSpan().CopyTo(frameSpan);
+        BinaryPrimitives.WriteUInt64LittleEndian(frameSpan.Slice(ReplicaId.Size, sizeof(ulong)), (ulong)entry.Counter);
+        value.Span.CopyTo(frameSpan[FrameValueOffset..]);
+
+        ReadOnlyMemory<byte> digest = computeDigest(frame);
+        if(digest.Length != contract.ItemWidth)
+        {
+            throw new ArgumentException($"A dotted item digest must be exactly the contract's {contract.ItemWidth}-byte item width; got {digest.Length}.", nameof(computeDigest));
+        }
+
+        //The item is an owned copy, never a view over the scratch (overwritten by the next frame) or over the
+        //digest delegate's returned memory (the caller may reuse its backing); .ToArray builds the ReadOnlyMemory
+        //because a collection expression cannot construct one.
+        return digest.ToArray();
+    }
+
+
+    /// <summary>Refuses a contract whose items are not digests, because an entry's frame has no fixed width.</summary>
+    /// <param name="contract">The contract to check.</param>
+    /// <param name="paramName">The caller's parameter the failure names.</param>
+    /// <exception cref="ArgumentException">Thrown when the domain is not <see cref="ReconciliationItemDomain.ContentHash"/>.</exception>
+    private static void EnsureContentHashDomain(ReconciliationContract contract, string paramName)
+    {
+        if(contract.ItemDomain != ReconciliationItemDomain.ContentHash)
+        {
+            throw new ArgumentException("The dotted projection digests a variable-length frame, so only the content-hash domain is supported; the structural fixed-width dotted item is out of scope.", paramName);
+        }
     }
 
 

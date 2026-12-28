@@ -18,8 +18,8 @@ namespace Lumoin.Verisync.Tests;
 /// </para>
 /// <para>
 /// EVERY TEST PRINTS ITS SEED, because a failure that cannot be replayed gets marked flaky, and every await of
-/// a proposal is bounded by an explicit timeout with its completion asserted, because a proposer that waits
-/// for every endpoint rather than for the first quorum hangs instead of failing.
+/// a proposal observes the test's token with its completion asserted, because a proposer that waits for every
+/// endpoint rather than for the first quorum hangs instead of failing.
 /// </para>
 /// </remarks>
 [TestClass]
@@ -43,11 +43,9 @@ internal sealed class QuePaxaInterleavingLawTests
     /// </remarks>
     private static ProposerLane LaneA { get; } = ProposerLane.For(Replica(1));
     private static ProposerLane LaneB { get; } = ProposerLane.For(Replica(2));
-    private static ProposerLane SecondLaneOfReplicaA { get; } = new(Replica(1), 1);
+    private static ProposerLane SecondLaneOfReplicaA { get; } = new(Replica(1), ProposerEpoch.First, 1);
 
     private static int[] Seeds { get; } = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
-
-    private static TimeSpan BenchTimeout { get; } = TimeSpan.FromSeconds(60);
 
 
     public TestContext TestContext { get; set; } = null!;
@@ -473,11 +471,11 @@ internal sealed class QuePaxaInterleavingLawTests
     {
         cluster.RunToQuiescence();
 
-        QuePaxaOutcome<string>[] outcomes = await Task.WhenAll(proposals).WaitAsync(BenchTimeout, TestContext.CancellationToken).ConfigureAwait(false);
+        QuePaxaOutcome<string>[] outcomes = await Task.WhenAll(proposals).WaitAsync(TestContext.CancellationToken).ConfigureAwait(false);
 
         foreach(Task<QuePaxaOutcome<string>> proposal in proposals)
         {
-            Assert.IsTrue(proposal.IsCompletedSuccessfully, "A proposal did not complete under its timeout, so the run left a proposer waiting on a quorum it already had.");
+            Assert.IsTrue(proposal.IsCompletedSuccessfully, "A proposal did not complete successfully, so the run left a proposer waiting on a quorum it already had.");
         }
 
         return outcomes;
@@ -486,9 +484,9 @@ internal sealed class QuePaxaInterleavingLawTests
 
     private async Task<QuePaxaOutcome<string>> AwaitProposalAsync(Task<QuePaxaOutcome<string>> proposal)
     {
-        QuePaxaOutcome<string> outcome = await proposal.WaitAsync(BenchTimeout, TestContext.CancellationToken).ConfigureAwait(false);
+        QuePaxaOutcome<string> outcome = await proposal.WaitAsync(TestContext.CancellationToken).ConfigureAwait(false);
 
-        Assert.IsTrue(proposal.IsCompletedSuccessfully, "The proposal did not complete under its timeout.");
+        Assert.IsTrue(proposal.IsCompletedSuccessfully, "The proposal did not complete successfully.");
 
         return outcome;
     }

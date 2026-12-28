@@ -121,6 +121,7 @@ internal static class RmwQuePaxaArm
             registers[writer] = new QuePaxaVersionedRegister<string>(
                 genesis,
                 members[site],
+                ProposerEpoch.First,
                 VirtualTimePump.ToTimeSpan(request.BaseDelayMicroseconds),
                 member => Resolve(pump, topology, nodes, members, request, writer, site, member),
                 sources[writer].Next,

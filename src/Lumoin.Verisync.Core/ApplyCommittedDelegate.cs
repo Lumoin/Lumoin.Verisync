@@ -16,10 +16,12 @@ namespace Lumoin.Verisync.Core;
 /// <returns>A task that completes once the command has been applied.</returns>
 /// <remarks>
 /// <para>
-/// Within one process lifetime the runner invokes this exactly once per committed index, in order, with no
-/// gaps. Across a restart it is at-least-once: the commit index is volatile by Figure 2 and is rediscovered
-/// from the leader, so a node restored from its durable state replays from a commit index of zero and may
-/// re-apply entries it applied before the crash. A host that needs exactly-once application persists its own
+/// One runner invokes this exactly once per committed index, in order, with no gaps, and only after the
+/// persist delegate, when one is supplied, has acknowledged the state holding the entry. Across a restart it
+/// is at-least-once: the commit index is volatile by Figure 2 and is rediscovered from the leader, so a node
+/// restored from its durable state replays from a commit index of zero and may re-apply entries it applied
+/// before the crash. A further runner over the same node applies from the first index again for the same
+/// reason, because the applied watermark is the runner's own. A host that needs exactly-once application persists its own
 /// applied watermark alongside the application state and ignores any index at or below it.
 /// </para>
 /// <para>

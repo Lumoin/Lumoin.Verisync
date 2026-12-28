@@ -134,7 +134,7 @@ internal sealed class MasqueradePerDecodeScalingProbe
         using ReconciliationEncoder empty = new(WeakContract, ReconciliationInjectivityEnforcement.None, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
 
         int cap = 100 + (20 * d);
-        using ReconciliationDecoder decoder = new(WeakContract, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+        using ReconciliationDecoder decoder = new(WeakContract, ReconciliationTestLimits.MaxAbsorbedSymbols, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
         int absorbed = 0;
         while(!decoder.IsComplete && absorbed < cap)
         {

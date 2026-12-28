@@ -63,10 +63,10 @@ public static class StabilityFrontier
         ImmutableArray<ReplicaCounterEntry>.Builder entries = ImmutableArray.CreateBuilder<ReplicaCounterEntry>(replicas.Count);
         foreach(ReplicaId replica in replicas)
         {
-            int minimum = int.MaxValue;
+            long minimum = long.MaxValue;
             foreach(GossipDigest digest in memberDigests)
             {
-                int observed = digest.Summary[replica];
+                long observed = digest.Summary[replica];
                 if(observed < minimum)
                 {
                     minimum = observed;

@@ -147,7 +147,7 @@ internal sealed class RaftNodeTests
         _ = leader.HandleRequestVote(new RequestVoteRequest(higher, Stranger, LogIndex.BeforeFirst, Term.Zero));
         _ = leader.HandleAppendEntries(new AppendEntriesRequest<string>(higher, Stranger, LogIndex.BeforeFirst, Term.Zero, [], LogIndex.BeforeFirst));
         _ = leader.ReceiveVote(Stranger, new RequestVoteReply(higher, false));
-        leader.ReceiveAppendEntriesReply(Stranger, new AppendEntriesReply(higher, false, LogIndex.BeforeFirst));
+        leader.ReceiveAppendEntriesReply(Stranger, new AppendEntriesReply(higher, AppendEntriesRefusal.LeaderNotRecognized, LogIndex.BeforeFirst));
 
         Assert.AreEqual(term, leader.CurrentTerm, "A non-member raised the term.");
         Assert.AreEqual(RaftRole.Leader, leader.Role, "A non-member unseated the leader.");
@@ -282,7 +282,7 @@ internal sealed class RaftNodeTests
         RaftNode<string> s4 = new(N4, members);
         RaftNode<string> s5 = new(N5, members);
 
-        //--- S1's term: S1 leads, and commits a first entry everywhere so every log shares index 1. ---
+        //In S1's term S1 leads and commits a first entry everywhere, so every log shares index 1.
         ElectLeader(s1, s2, s3, s4, s5);
         Assert.AreEqual(RaftRole.Leader, s1.Role);
         s1.Propose("e1");
@@ -293,7 +293,7 @@ internal sealed class RaftNodeTests
             Assert.AreEqual(LogIndex.First, n.CommitIndex);
         }
 
-        //--- Still S1's term: it proposes a second entry at index 2 but reaches only a minority (S2). ---
+        //Still in its own term, S1 proposes a second entry at index 2 but reaches only a minority, S2.
         s1.Propose("e2-original-leader");
         Term s1ProposalTerm = s1.CurrentTerm;
         AppendEntriesRequest<string> toS2 = s1.CreateAppendEntries(N2);
@@ -306,8 +306,8 @@ internal sealed class RaftNodeTests
         Assert.HasCount(2, s1.Log);
         Assert.HasCount(2, s2.Log);
 
-        //--- A different node (S3) wins a higher term. Its log has only index 1, which is up-to-date enough to
-        //win votes from S4/S5, neither of which ever saw S1's minority index-2 entry. ---
+        //A different node, S3, wins a higher term. Its log has only index 1, which is up-to-date enough to win
+        //votes from S4 and S5, neither of which ever saw S1's minority index-2 entry.
         RequestVoteRequest s3Vote = s3.StartElection();
         Assert.IsGreaterThan(s1ProposalTerm, s3Vote.Term);
         foreach((RaftNode<string> node, ReplicaId id) in new[] { (s4, N4), (s5, N5) })
@@ -326,10 +326,10 @@ internal sealed class RaftNodeTests
         Assert.HasCount(2, s3.Log);
         Assert.AreEqual(competingTerm, s3.Log[1].Term);
 
-        //--- S1 returns and wins a still-higher term. To make its campaign strictly outrank the dead competing
+        //S1 returns and wins a still-higher term. To make its campaign strictly outrank the dead competing
         //line deterministically, S1 first adopts the competing term (a higher-term RPC forces term adoption and
         //a step-down to follower), then campaigns, incrementing past it. S4/S5 still hold only index 1, so S1's
-        //index-2 entry is "at least as up to date" by term (its LastLogTerm >= their last term), granting votes. ---
+        //index-2 entry is "at least as up to date" by term (its LastLogTerm >= their last term), granting votes.
         s1.HandleRequestVote(new RequestVoteRequest(competingTerm, N5, LogIndex.BeforeFirst, Term.Zero));
         Assert.AreEqual(competingTerm, s1.CurrentTerm);
         RequestVoteRequest s1Vote = s1.StartElection();
@@ -389,7 +389,7 @@ internal sealed class RaftNodeTests
         //state under re-delivery or reordering.
         ImmutableArray<ReplicaId> members = [N1, N2, N3];
 
-        //--- Truncation path. The follower has [t1, t2(bad)]; the leader of term 3 carries [t1, t3(good)]. ---
+        //The truncation path: the follower has [t1, t2(bad)] and the leader of term 3 carries [t1, t3(good)].
         RaftNode<string> diverged = new(N2, members);
         AppendEntriesReply seed = diverged.HandleAppendEntries(new AppendEntriesRequest<string>(
             new Term(2), N1, LogIndex.BeforeFirst, Term.Zero, [new RaftLogEntry<string>(new Term(1), "shared"), new RaftLogEntry<string>(new Term(2), "stale-suffix")], LogIndex.BeforeFirst));
@@ -405,7 +405,7 @@ internal sealed class RaftNodeTests
         Assert.AreEqual(new Term(3), diverged.Log[1].Term);
         Assert.AreEqual("authoritative", diverged.Log[1].Command);
 
-        //--- Idempotency path. A follower already holding [t1, t2] re-receives the exact same request. ---
+        //The idempotency path: a follower already holding [t1, t2] re-receives the exact same request.
         RaftNode<string> stable = new(N3, members);
         AppendEntriesRequest<string> original = new(
             new Term(2), N1, LogIndex.BeforeFirst, Term.Zero, [new RaftLogEntry<string>(new Term(1), "a"), new RaftLogEntry<string>(new Term(2), "b")], new LogIndex(2));
@@ -460,7 +460,7 @@ internal sealed class RaftNodeTests
         Assert.AreEqual(RaftRole.Leader, leader.Role);
 
         Term higher = new(leader.CurrentTerm.Value + 7);
-        leader.ReceiveAppendEntriesReply(N2, new AppendEntriesReply(higher, false, LogIndex.BeforeFirst));
+        leader.ReceiveAppendEntriesReply(N2, new AppendEntriesReply(higher, AppendEntriesRefusal.LeaderNotRecognized, LogIndex.BeforeFirst));
         Assert.AreEqual(RaftRole.Follower, leader.Role);
         Assert.AreEqual(higher, leader.CurrentTerm);
 
@@ -603,12 +603,31 @@ internal sealed class RaftNodeTests
         Assert.AreEqual(RaftRole.Leader, leader.Role);
 
         //The stale reply claims a MatchIndex that nothing in the current term ever sent.
-        leader.ReceiveAppendEntriesReply(N2, new AppendEntriesReply(Term.Zero, true, new LogIndex(5)));
+        leader.ReceiveAppendEntriesReply(N2, new AppendEntriesReply(Term.Zero, AppendEntriesRefusal.None, new LogIndex(5)));
 
         //If the stale reply had been (wrongly) applied, the next request to N2 would probe from index 5; the
         //untouched initial progress instead probes from the empty prefix.
         AppendEntriesRequest<string> request = leader.CreateAppendEntries(N2);
         Assert.AreEqual(LogIndex.BeforeFirst, request.PrevLogIndex, "A stale reply advanced the follower's progress.");
+    }
+
+
+    /// <summary>A stale reply that names an entry the leader does hold neither counts the follower nor commits
+    /// the entry, because the term alone refuses it.</summary>
+    [TestMethod]
+    public void AStaleTermReplyNamingAHeldEntryCommitsNothing()
+    {
+        ImmutableArray<ReplicaId> members = [N1, N2, N3];
+        RaftNode<string> leader = new(N1, members);
+        RaftNode<string> follower2 = new(N2, members);
+
+        ElectLeader(leader, follower2);
+        LogIndex proposed = leader.Propose("x");
+
+        leader.ReceiveAppendEntriesReply(N2, new AppendEntriesReply(Term.Zero, AppendEntriesRefusal.None, proposed));
+
+        Assert.AreEqual(LogIndex.BeforeFirst, leader.CommitIndex);
+        Assert.AreEqual(LogIndex.BeforeFirst, leader.CreateAppendEntries(N2).PrevLogIndex);
     }
 
 
@@ -712,6 +731,7 @@ internal sealed class RaftNodeTests
             new Term(2), N1, LogIndex.First, new Term(2), [], LogIndex.BeforeFirst));
 
         Assert.IsFalse(mismatched.Success, "A PrevLogTerm mismatch was reported as a successful append.");
+        Assert.AreEqual(AppendEntriesRefusal.PrefixMismatch, mismatched.Refusal);
         Assert.AreEqual(LogIndex.BeforeFirst, mismatched.MatchIndex);
         Assert.HasCount(1, follower.Log, "The follower's log changed even though the consistency check failed.");
     }
@@ -894,7 +914,7 @@ internal sealed class RaftNodeTests
 
         //N1 sits at membership position 0. A successful reply from it must count toward the majority just
         //like any other follower's — two of three (the leader plus N1) is already a quorum.
-        leader.ReceiveAppendEntriesReply(N1, new AppendEntriesReply(leader.CurrentTerm, true, LogIndex.First));
+        leader.ReceiveAppendEntriesReply(N1, new AppendEntriesReply(leader.CurrentTerm, AppendEntriesRefusal.None, LogIndex.First));
 
         Assert.AreEqual(LogIndex.First, leader.CommitIndex, "A reply from the first membership entry was silently dropped.");
     }
@@ -941,7 +961,320 @@ internal sealed class RaftNodeTests
     }
 
 
-    //--- Helpers --------------------------------------------------------------------------------------------
+    /// <summary>A current append whose range ends below the commit index leaves the commit index where it is, even with a higher LeaderCommit.</summary>
+    [TestMethod]
+    public void AnAppendEndingBelowTheCommitIndexNeverLowersIt()
+    {
+        ImmutableArray<ReplicaId> members = [N1, N2, N3];
+        RaftNode<string> follower = new(N2, members);
+        ImmutableArray<RaftLogEntry<string>> entries = [.. Enumerable.Range(1, 5).Select(n => new RaftLogEntry<string>(Term.First, $"c{n}"))];
+
+        Assert.IsTrue(follower.HandleAppendEntries(new AppendEntriesRequest<string>(Term.First, N1, LogIndex.BeforeFirst, Term.Zero, entries, new LogIndex(5))).Success);
+        Assert.AreEqual(new LogIndex(5), follower.CommitIndex);
+
+        AppendEntriesReply reply = follower.HandleAppendEntries(new AppendEntriesRequest<string>(
+            Term.First, N1, new LogIndex(2), Term.First, [entries[2]], new LogIndex(9)));
+
+        Assert.IsTrue(reply.Success);
+        Assert.AreEqual(new LogIndex(5), follower.CommitIndex);
+    }
+
+
+    /// <summary>A successful reply claiming a match beyond the leader's log is ignored.</summary>
+    [TestMethod]
+    public void AReplyMatchingBeyondTheLeadersLogIsNeitherRecordedNorCounted()
+    {
+        ImmutableArray<ReplicaId> members = [N1, N2, N3];
+        RaftNode<string> leader = new(N1, members);
+        ElectLeader(leader, new RaftNode<string>(N2, members));
+        leader.Propose("solo");
+
+        leader.ReceiveAppendEntriesReply(N2, new AppendEntriesReply(leader.CurrentTerm, AppendEntriesRefusal.None, new LogIndex(5)));
+        leader.ReceiveAppendEntriesReply(N3, new AppendEntriesReply(leader.CurrentTerm, AppendEntriesRefusal.None, LogIndex.MaxValue));
+
+        Assert.AreEqual(LogIndex.BeforeFirst, leader.CommitIndex);
+        Assert.HasCount(1, leader.CreateAppendEntries(N2).Entries);
+        Assert.HasCount(1, leader.CreateAppendEntries(N3).Entries);
+    }
+
+
+    /// <summary>
+    /// An append whose entry terms decrease is refused before any entry reaches the log, and the same append
+    /// with non-decreasing terms is taken. Every term stays at or below the request's, so the order alone is
+    /// what refuses it.
+    /// </summary>
+    [TestMethod]
+    public void AnAppendWhoseEntryTermsDecreaseIsRefusedWhole()
+    {
+        RaftNode<string> follower = FollowerHoldingOneCommittedEntry();
+        RaftNodeState<string> before = follower.ToState();
+
+        AppendEntriesReply refused = follower.HandleAppendEntries(AppendAfterTheFirst([new RaftLogEntry<string>(new Term(3), "b"), new RaftLogEntry<string>(new Term(2), "c")]));
+
+        AssertRefusedWithoutATrace(follower, before, refused, AppendEntriesRefusal.InadmissibleEntryTerms);
+
+        AppendEntriesReply accepted = follower.HandleAppendEntries(AppendAfterTheFirst([new RaftLogEntry<string>(new Term(2), "b"), new RaftLogEntry<string>(new Term(2), "c")]));
+
+        Assert.IsTrue(accepted.Success);
+        Assert.AreEqual(new LogIndex(3), follower.CommitIndex);
+    }
+
+
+    /// <summary>
+    /// The first entry's term is compared with the term of the entry before it, so a single entry below that
+    /// term is refused and one at it is taken.
+    /// </summary>
+    [TestMethod]
+    public void AnAppendWhoseFirstEntryTermIsBelowThePrecedingOneIsRefused()
+    {
+        RaftNode<string> follower = FollowerHoldingOneCommittedEntry();
+        RaftNodeState<string> before = follower.ToState();
+
+        AppendEntriesReply refused = follower.HandleAppendEntries(AppendAfterTheFirst([new RaftLogEntry<string>(Term.First, "b")]));
+
+        AssertRefusedWithoutATrace(follower, before, refused, AppendEntriesRefusal.InadmissibleEntryTerms);
+
+        AppendEntriesReply accepted = follower.HandleAppendEntries(AppendAfterTheFirst([new RaftLogEntry<string>(new Term(2), "b")]));
+
+        Assert.IsTrue(accepted.Success);
+        Assert.AreEqual(new LogIndex(2), follower.CommitIndex);
+    }
+
+
+    /// <summary>
+    /// An entry term above the request's own term is refused, and one at the request's term is taken. The
+    /// terms do not decrease in either request, so the upper bound alone is what refuses the first.
+    /// </summary>
+    [TestMethod]
+    public void AnAppendWhoseEntryTermExceedsTheRequestTermIsRefused()
+    {
+        RaftNode<string> follower = FollowerHoldingOneCommittedEntry();
+        RaftNodeState<string> before = follower.ToState();
+
+        AppendEntriesReply refused = follower.HandleAppendEntries(AppendAfterTheFirst([new RaftLogEntry<string>(new Term(4), "b")]));
+
+        AssertRefusedWithoutATrace(follower, before, refused, AppendEntriesRefusal.InadmissibleEntryTerms);
+
+        AppendEntriesReply accepted = follower.HandleAppendEntries(AppendAfterTheFirst([new RaftLogEntry<string>(new Term(3), "b")]));
+
+        Assert.IsTrue(accepted.Success);
+        Assert.AreEqual(new LogIndex(2), follower.CommitIndex);
+    }
+
+
+    /// <summary>
+    /// A refused append truncates nothing either: its first entry conflicts with an uncommitted entry, which
+    /// the splice would have removed before it reached the inadmissible term.
+    /// </summary>
+    [TestMethod]
+    public void ARefusedAppendDoesNotTruncateAConflictingSuffix()
+    {
+        RaftNode<string> follower = FollowerHoldingOneCommittedEntry();
+        Assert.IsTrue(follower.HandleAppendEntries(AppendAfterTheFirst([new RaftLogEntry<string>(new Term(2), "kept")]) with { LeaderCommit = LogIndex.First }).Success);
+        RaftNodeState<string> before = follower.ToState();
+
+        AppendEntriesReply refused = follower.HandleAppendEntries(AppendAfterTheFirst([new RaftLogEntry<string>(new Term(3), "b"), new RaftLogEntry<string>(new Term(2), "c")]));
+
+        AssertRefusedWithoutATrace(follower, before, refused, AppendEntriesRefusal.InadmissibleEntryTerms);
+    }
+
+
+    /// <summary>
+    /// An append whose first entry conflicts with the committed one is refused whole, and the same append naming
+    /// the committed entry's own term is taken and truncates the uncommitted entry above it. Every term in both
+    /// requests is admissible, so the commit index alone is what refuses the first.
+    /// </summary>
+    [TestMethod]
+    public void AnAppendThatWouldTruncateACommittedEntryIsRefusedWhole()
+    {
+        RaftNode<string> follower = FollowerHoldingOneCommittedEntry();
+        Assert.IsTrue(follower.HandleAppendEntries(AppendAfterTheFirst([new RaftLogEntry<string>(new Term(2), "uncommitted")]) with { LeaderCommit = LogIndex.First }).Success);
+        RaftNodeState<string> before = follower.ToState();
+
+        AppendEntriesReply refused = follower.HandleAppendEntries(AppendFromTheStart(new Term(3)));
+
+        AssertRefusedWithoutATrace(follower, before, refused, AppendEntriesRefusal.CommittedEntryConflict);
+
+        AppendEntriesReply accepted = follower.HandleAppendEntries(AppendFromTheStart(new Term(2)));
+
+        Assert.IsTrue(accepted.Success);
+        Assert.AreSequenceEqual([new RaftLogEntry<string>(new Term(2), "a"), new RaftLogEntry<string>(new Term(3), "b")], follower.Log.ToArray());
+        Assert.AreEqual(LogIndex.First, follower.CommitIndex);
+    }
+
+
+    /// <summary>
+    /// A preceding entry the log does not hold is a divergence at the commit index and an ordinary mismatch one
+    /// index above it, because only the first contradicts something known committed.
+    /// </summary>
+    [TestMethod]
+    [DataRow(1, AppendEntriesRefusal.CommittedEntryConflict)]
+    [DataRow(2, AppendEntriesRefusal.PrefixMismatch)]
+    public void AMismatchedPrecedingEntryIsADivergenceOnlyAtOrBelowTheCommitIndex(int precedingIndex, AppendEntriesRefusal expected)
+    {
+        RaftNode<string> follower = FollowerHoldingOneCommittedEntry();
+        Assert.IsTrue(follower.HandleAppendEntries(AppendAfterTheFirst([new RaftLogEntry<string>(new Term(2), "uncommitted")]) with { LeaderCommit = LogIndex.First }).Success);
+        RaftNodeState<string> before = follower.ToState();
+
+        //Both entries held are of term two, so a preceding term of three mismatches at either index.
+        AppendEntriesReply refused = follower.HandleAppendEntries(new AppendEntriesRequest<string>(
+            new Term(3), N1, new LogIndex(precedingIndex), new Term(3), [], LogIndex.First));
+
+        AssertRefusedWithoutATrace(follower, before, refused, expected);
+        Assert.AreEqual(expected == AppendEntriesRefusal.CommittedEntryConflict, refused.IsDivergence);
+    }
+
+
+    /// <summary>An append of an earlier term, and one that names a leader outside the membership, carry the refusal that says nothing about the log.</summary>
+    [TestMethod]
+    public void AnUnrecognizedLeaderIsRefusedAsSuch()
+    {
+        RaftNode<string> follower = FollowerHoldingOneCommittedEntry();
+
+        AppendEntriesReply stale = follower.HandleAppendEntries(new AppendEntriesRequest<string>(new Term(2), N1, LogIndex.BeforeFirst, Term.Zero, [], LogIndex.BeforeFirst));
+        AppendEntriesReply foreign = follower.HandleAppendEntries(new AppendEntriesRequest<string>(new Term(3), Stranger, LogIndex.BeforeFirst, Term.Zero, [], LogIndex.BeforeFirst));
+
+        Assert.AreEqual(AppendEntriesRefusal.LeaderNotRecognized, stale.Refusal);
+        Assert.AreEqual(AppendEntriesRefusal.LeaderNotRecognized, foreign.Refusal);
+        Assert.IsFalse(stale.IsDivergence);
+    }
+
+
+    /// <summary>
+    /// A divergence marks the follower on the leader and leaves its next index in place, a later success clears
+    /// the mark, and so does a new leadership.
+    /// </summary>
+    [TestMethod]
+    [DataRow(AppendEntriesRefusal.CommittedEntryConflict)]
+    [DataRow(AppendEntriesRefusal.InadmissibleEntryTerms)]
+    public void ADivergedFollowerIsMarkedUntilASuccessOrANewLeadership(AppendEntriesRefusal divergence)
+    {
+        ImmutableArray<ReplicaId> members = [N1, N2, N3];
+        RaftNode<string> leader = new(N1, members);
+        RaftNode<string> peer = new(N3, members);
+        ElectLeader(leader, peer);
+        _ = leader.Propose("a");
+        leader.ReceiveAppendEntriesReply(N2, new AppendEntriesReply(leader.CurrentTerm, AppendEntriesRefusal.None, LogIndex.First));
+
+        leader.ReceiveAppendEntriesReply(N2, new AppendEntriesReply(leader.CurrentTerm, divergence, LogIndex.BeforeFirst));
+
+        Assert.IsTrue(leader.HasDiverged(N2));
+        Assert.IsFalse(leader.HasDiverged(N3));
+        Assert.AreEqual(LogIndex.First, leader.CreateAppendEntries(N2).PrevLogIndex);
+
+        leader.ReceiveAppendEntriesReply(N2, new AppendEntriesReply(leader.CurrentTerm, AppendEntriesRefusal.None, LogIndex.First));
+
+        Assert.IsFalse(leader.HasDiverged(N2));
+
+        leader.ReceiveAppendEntriesReply(N2, new AppendEntriesReply(leader.CurrentTerm, divergence, LogIndex.BeforeFirst));
+        _ = leader.StartElection();
+
+        Assert.IsFalse(leader.HasDiverged(N2), "A candidate answered for the progress of the leadership it gave up.");
+
+        Assert.IsTrue(leader.ReceiveVote(N3, new RequestVoteReply(leader.CurrentTerm, true)));
+        Assert.IsFalse(leader.HasDiverged(N2));
+        Assert.ThrowsExactly<ArgumentException>(() => leader.HasDiverged(Stranger));
+    }
+
+
+    /// <summary>
+    /// A membership that names a replica twice is refused, because the repeated entry counts toward the quorum
+    /// size and never votes. The same membership without the repetition is taken.
+    /// </summary>
+    [TestMethod]
+    public void AMembershipThatRepeatsAReplicaIsRefused()
+    {
+        ArgumentException constructed = Assert.ThrowsExactly<ArgumentException>(() => new RaftNode<string>(N1, [N1, N2, N2]));
+        ArgumentException restored = Assert.ThrowsExactly<ArgumentException>(() => RaftNode<string>.FromState(N1, [N1, N2, N2], new RaftNodeState<string>(Term.Zero, [], [])));
+
+        Assert.AreEqual("members", constructed.ParamName);
+        Assert.AreEqual("members", restored.ParamName);
+        Assert.HasCount(3, new RaftNode<string>(N1, [N1, N2, N3]).Members);
+    }
+
+
+    /// <summary>A refusal outside the enumeration is refused by the constructor and by the accessor.</summary>
+    [TestMethod]
+    [DataRow(-1)]
+    [DataRow(99)]
+    public void AnUndefinedRefusalIsRefusedOnBothPaths(int undefined)
+    {
+        AppendEntriesRefusal undefinedRefusal = (AppendEntriesRefusal)undefined;
+        AppendEntriesReply defined = new(Term.First, AppendEntriesRefusal.InadmissibleEntryTerms, LogIndex.BeforeFirst);
+
+        ArgumentOutOfRangeException constructed = Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => new AppendEntriesReply(Term.First, undefinedRefusal, LogIndex.BeforeFirst));
+        ArgumentOutOfRangeException assigned = Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => defined with { Refusal = undefinedRefusal });
+
+        Assert.AreEqual("Refusal", constructed.ParamName);
+        Assert.AreEqual("Refusal", assigned.ParamName);
+        Assert.AreNotEqual(defined, defined with { Refusal = AppendEntriesRefusal.CommittedEntryConflict });
+    }
+
+
+    /// <summary>
+    /// A follower at term three holding one committed entry of term two, so the term rule moves nothing for a
+    /// request of term three.
+    /// </summary>
+    /// <returns>The follower.</returns>
+    private static RaftNode<string> FollowerHoldingOneCommittedEntry()
+    {
+        RaftNode<string> follower = new(N2, [N1, N2, N3]);
+        AppendEntriesReply seeded = follower.HandleAppendEntries(new AppendEntriesRequest<string>(
+            new Term(3), N1, LogIndex.BeforeFirst, Term.Zero, [new RaftLogEntry<string>(new Term(2), "a")], LogIndex.First));
+
+        Assert.IsTrue(seeded.Success);
+        Assert.AreEqual(LogIndex.First, follower.CommitIndex);
+
+        return follower;
+    }
+
+
+    /// <summary>A term-three append of <paramref name="entries"/> after the first entry, whose commit index would cover them all.</summary>
+    /// <param name="entries">The entries to append.</param>
+    /// <returns>The request.</returns>
+    private static AppendEntriesRequest<string> AppendAfterTheFirst(ImmutableArray<RaftLogEntry<string>> entries)
+    {
+        return new AppendEntriesRequest<string>(new Term(3), N1, LogIndex.First, new Term(2), entries, new LogIndex(9));
+    }
+
+
+    /// <summary>A term-three append of two entries from the start of the log, committing the first of them.</summary>
+    /// <param name="firstTerm">The term of the first entry.</param>
+    /// <returns>The request.</returns>
+    private static AppendEntriesRequest<string> AppendFromTheStart(Term firstTerm)
+    {
+        return new AppendEntriesRequest<string>(
+            new Term(3), N1, LogIndex.BeforeFirst, Term.Zero, [new RaftLogEntry<string>(firstTerm, "a"), new RaftLogEntry<string>(new Term(3), "b")], LogIndex.First);
+    }
+
+
+    /// <summary>
+    /// Asserts that a refused append left the log, the commit index and the durable state as they were, and
+    /// that the node still restores from that state.
+    /// </summary>
+    /// <param name="follower">The node that refused.</param>
+    /// <param name="before">Its durable state before the request.</param>
+    /// <param name="refused">Its reply.</param>
+    /// <param name="refusal">The refusal the reply must carry.</param>
+    private static void AssertRefusedWithoutATrace(RaftNode<string> follower, RaftNodeState<string> before, AppendEntriesReply refused, AppendEntriesRefusal refusal)
+    {
+        Assert.IsFalse(refused.Success);
+        Assert.AreEqual(refusal, refused.Refusal);
+        Assert.AreEqual(LogIndex.BeforeFirst, refused.MatchIndex);
+        Assert.AreEqual(before.CurrentTerm, refused.Term);
+        Assert.AreEqual(LogIndex.First, follower.CommitIndex);
+
+        RaftNodeState<string> after = follower.ToState();
+
+        Assert.AreEqual(before.CurrentTerm, after.CurrentTerm);
+        Assert.AreSequenceEqual(before.VotedFor.ToArray(), after.VotedFor.ToArray());
+        Assert.AreSequenceEqual(before.Log.ToArray(), after.Log.ToArray());
+
+        RaftNode<string> restored = RaftNode<string>.FromState(N2, [N1, N2, N3], after);
+
+        Assert.AreSequenceEqual(before.Log.ToArray(), restored.Log.ToArray());
+    }
+
 
     /// <summary>
     /// Runs one full election: the leader campaigns and every listed peer that grants its vote is counted,

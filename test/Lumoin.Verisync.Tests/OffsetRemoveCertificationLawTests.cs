@@ -125,7 +125,7 @@ internal sealed class OffsetRemoveCertificationLawTests
         string[] visible = ["b0", "x", "b2"];
         Assert.AreSequenceEqual(keptBase, kept.ToState().Base.ToArray());
         Assert.AreSequenceEqual(visible, kept.Values.ToArray());
-        Assert.AreEqual(new OffsetAddress(OffsetAnchor.AtBase(2), 1), kept.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtBase(1), 0)));
+        Assert.AreEqual(Translated.Exact(new OffsetAddress(OffsetAnchor.AtBase(2), 1)), kept.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtBase(1), 0)));
         OffsetBaseRemovalEntry riddenMarking = kept.ToState().RemovedBaseOffsets[0];
         Assert.AreEqual(2, riddenMarking.Offset);
         Assert.HasCount(1, riddenMarking.RemoveDots);
@@ -145,7 +145,7 @@ internal sealed class OffsetRemoveCertificationLawTests
         OffsetAnchoredSequence<string> stillKept = removed.Compact(certified, projectionCertified);
         Assert.AreSequenceEqual(keptBase, stillKept.ToState().Base.ToArray());
         Assert.AreSequenceEqual(visible, stillKept.Values.ToArray());
-        Assert.AreEqual(new OffsetAddress(OffsetAnchor.AtBase(2), 1), stillKept.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtBase(1), 0)));
+        Assert.AreEqual(Translated.Exact(new OffsetAddress(OffsetAnchor.AtBase(2), 1)), stillKept.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtBase(1), 0)));
         OffsetBaseRemovalEntry certifiedMarking = stillKept.ToState().RemovedBaseOffsets[0];
         Assert.AreEqual(2, certifiedMarking.Offset);
         Assert.HasCount(1, certifiedMarking.RemoveDots);
@@ -304,7 +304,7 @@ internal sealed class OffsetRemoveCertificationLawTests
         VectorClock dropFrontier = FrontierOf(ghostRemoved.CausalContext, ghostRemoved.CausalContext);
         OffsetAnchoredSequence<string> dropped = ghostRemoved.Compact(dropFrontier, ghostRemoved.CertifiedProjection(dropFrontier));
         Assert.AreSequenceEqual(equalBase.ToArray(), dropped.ToState().Base.ToArray());
-        Assert.AreEqual(new OffsetAddress(OffsetAnchor.Head, 0), dropped.TranslateAnchor(g));
+        Assert.AreEqual(Translated.Nearest(new OffsetAddress(OffsetAnchor.Head, 0)), dropped.TranslateAnchor(g));
         Assert.AreEqual(VectorClock.Empty, VectorClock.FromState(dropped.ToState().BaseFrontier));
     }
 
@@ -356,7 +356,7 @@ internal sealed class OffsetRemoveCertificationLawTests
         OffsetAnchoredSequence<string> gen1 = withH.Compact(f1, withH.CertifiedProjection(f1));
         string[] gen1Base = ["h", "b0"];
         Assert.AreSequenceEqual(gen1Base, gen1.ToState().Base.ToArray());
-        Assert.AreEqual(new OffsetAddress(OffsetAnchor.AtBase(1), 1), gen1.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtBase(0), 0)));
+        Assert.AreEqual(Translated.Exact(new OffsetAddress(OffsetAnchor.AtBase(1), 1)), gen1.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtBase(0), 0)));
 
         //On the new generation the only below-line live vertex is a childless x that is certified-removed, so
         //its compaction drops x and converts nothing — a genuinely drop-only walk. x names a
@@ -368,7 +368,7 @@ internal sealed class OffsetRemoveCertificationLawTests
 
         //The base is untouched and the prior base-offset map still serves the previous generation's address.
         Assert.AreSequenceEqual(gen1Base, dropped.ToState().Base.ToArray());
-        Assert.AreEqual(new OffsetAddress(OffsetAnchor.AtBase(1), 1), dropped.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtBase(0), 0)));
+        Assert.AreEqual(Translated.Exact(new OffsetAddress(OffsetAnchor.AtBase(1), 1)), dropped.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtBase(0), 0)));
 
         //The generation did not advance: the base identity is carried unchanged, so the drop-only result
         //still merges with the pre-compaction state in both orders.
@@ -404,14 +404,14 @@ internal sealed class OffsetRemoveCertificationLawTests
 
         //The exactness contrast: offsets 0 and 1 as CURRENT-generation addresses are the identity, and as
         //PRIOR-generation addresses map through to offsets 1 and 2.
-        Assert.AreEqual(new OffsetAddress(OffsetAnchor.AtBase(0), 1), gen1.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtBase(0), 1)));
-        Assert.AreEqual(new OffsetAddress(OffsetAnchor.AtBase(1), 1), gen1.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtBase(1), 1)));
-        Assert.AreEqual(new OffsetAddress(OffsetAnchor.AtBase(1), 1), gen1.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtBase(0), 0)));
-        Assert.AreEqual(new OffsetAddress(OffsetAnchor.AtBase(2), 1), gen1.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtBase(1), 0)));
+        Assert.AreEqual(Translated.Exact(new OffsetAddress(OffsetAnchor.AtBase(0), 1)), gen1.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtBase(0), 1)));
+        Assert.AreEqual(Translated.Exact(new OffsetAddress(OffsetAnchor.AtBase(1), 1)), gen1.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtBase(1), 1)));
+        Assert.AreEqual(Translated.Exact(new OffsetAddress(OffsetAnchor.AtBase(1), 1)), gen1.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtBase(0), 0)));
+        Assert.AreEqual(Translated.Exact(new OffsetAddress(OffsetAnchor.AtBase(2), 1)), gen1.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtBase(1), 0)));
 
         //Offset 2 is the current generation's own anchor: the prior generation had length 2, so the map
         //holds no key for it, and the current-generation address translates to itself.
-        Assert.AreEqual(new OffsetAddress(OffsetAnchor.AtBase(2), 1), gen1.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtBase(2), 1)));
+        Assert.AreEqual(Translated.Exact(new OffsetAddress(OffsetAnchor.AtBase(2), 1)), gen1.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtBase(2), 1)));
 
         //A genuinely drop-only walk on the new generation: a childless x is certified-removed, so nothing
         //converts and the prior base-offset map (keys 0..1) is kept verbatim.
@@ -423,10 +423,10 @@ internal sealed class OffsetRemoveCertificationLawTests
         //Offset 2 is still unmapped in the kept map, so the current-generation address still translates to
         //itself rather than to null.
         Assert.AreSequenceEqual(gen1Base, dropped.ToState().Base.ToArray());
-        Assert.AreEqual(new OffsetAddress(OffsetAnchor.AtBase(2), 1), dropped.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtBase(2), 1)));
+        Assert.AreEqual(Translated.Exact(new OffsetAddress(OffsetAnchor.AtBase(2), 1)), dropped.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtBase(2), 1)));
 
         //The current-generation address still serves an insert: z lands immediately after b.
-        OffsetAddress translated = dropped.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtBase(2), 1))!;
+        OffsetAddress translated = dropped.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtBase(2), 1))!.Anchor;
         (OffsetAnchoredSequence<string> withZ, _) = dropped.InsertAfter(translated, "z", R3);
         string[] withZVisible = ["h", "a", "b", "z"];
         Assert.AreSequenceEqual(withZVisible, withZ.Values.ToArray());
@@ -445,11 +445,11 @@ internal sealed class OffsetRemoveCertificationLawTests
         Assert.AreSequenceEqual(TripleBase.ToArray(), genesisDropped.ToState().Base.ToArray());
         for(int offset = 0; offset < TripleBase.Length; offset++)
         {
-            Assert.AreEqual(new OffsetAddress(OffsetAnchor.AtBase(offset), 0), genesisDropped.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtBase(offset), 0)));
+            Assert.AreEqual(Translated.Exact(new OffsetAddress(OffsetAnchor.AtBase(offset), 0)), genesisDropped.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtBase(offset), 0)));
         }
 
         //And a current-generation base address still serves an insert: y lands immediately after b1.
-        OffsetAddress translatedGenesis = genesisDropped.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtBase(1), 0))!;
+        OffsetAddress translatedGenesis = genesisDropped.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtBase(1), 0))!.Anchor;
         (OffsetAnchoredSequence<string> withY, _) = genesisDropped.InsertAfter(translatedGenesis, "y", R2);
         string[] withYVisible = ["b0", "b1", "y", "b2"];
         Assert.AreSequenceEqual(withYVisible, withY.Values.ToArray());
@@ -469,8 +469,8 @@ internal sealed class OffsetRemoveCertificationLawTests
     {
         OffsetAnchoredSequence<string> gen2 = TwoBaseChangesOverSingleBase();
 
-        Assert.AreEqual(new OffsetAddress(OffsetAnchor.AtBase(0), 2), gen2.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtBase(0), 2)));
-        Assert.AreEqual(new OffsetAddress(OffsetAnchor.AtBase(1), 2), gen2.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtBase(0), 1)));
+        Assert.AreEqual(Translated.Exact(new OffsetAddress(OffsetAnchor.AtBase(0), 2)), gen2.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtBase(0), 2)));
+        Assert.AreEqual(Translated.Exact(new OffsetAddress(OffsetAnchor.AtBase(1), 2)), gen2.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtBase(0), 1)));
         Assert.IsNull(gen2.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtBase(0), 0)));
     }
 
@@ -490,7 +490,7 @@ internal sealed class OffsetRemoveCertificationLawTests
         VectorClock frontier = FrontierOf(withH.CausalContext, withH.CausalContext);
         OffsetAnchoredSequence<string> gen1 = withH.Compact(frontier, withH.CertifiedProjection(frontier));
 
-        Assert.AreEqual(new OffsetAddress(OffsetAnchor.AtBase(0), 1), gen1.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtBase(0), 1)));
+        Assert.AreEqual(Translated.Exact(new OffsetAddress(OffsetAnchor.AtBase(0), 1)), gen1.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtBase(0), 1)));
         Assert.IsNull(gen1.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtBase(0), 2)));
     }
 
@@ -735,7 +735,7 @@ internal sealed class OffsetRemoveCertificationLawTests
         bool everyDroppedDotTranslatesToTheSlot = true;
         for(int i = 1; i <= Depth; i++)
         {
-            if(!new OffsetAddress(OffsetAnchor.AtBase(0), 0).Equals(compacted.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtLive(new Dot(R1, i)), 0))))
+            if(!Translated.Nearest(new OffsetAddress(OffsetAnchor.AtBase(0), 0)).Equals(compacted.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtLive(new Dot(R1, i)), 0))))
             {
                 everyDroppedDotTranslatesToTheSlot = false;
 
@@ -791,7 +791,7 @@ internal sealed class OffsetRemoveCertificationLawTests
         OffsetBaseRemovalEntry persisted = laterGeneration.ToState().RemovedBaseOffsets[0];
         Assert.AreEqual(1, persisted.Offset);
         Assert.HasCount(1, persisted.RemoveDots);
-        Assert.AreEqual(new OffsetAddress(OffsetAnchor.AtBase(1), 1), laterGeneration.TranslateAnchor(x));
+        Assert.AreEqual(Translated.Exact(new OffsetAddress(OffsetAnchor.AtBase(1), 1)), laterGeneration.TranslateAnchor(x));
     }
 
 

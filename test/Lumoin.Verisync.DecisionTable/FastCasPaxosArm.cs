@@ -17,11 +17,11 @@ namespace Lumoin.Verisync.DecisionTable;
 /// as they would in a deployment, and every instant is measured.
 /// </para>
 /// <para>
-/// THE SHIPPED PROPOSER IS PACED BY THE FARTHEST ACCEPTOR. <see cref="FastProposer{TValue}"/> gathers every
-/// phase over all acceptors and does not act on the first quorum, so its fast write completes when the last
-/// reply has landed rather than when the fast-quorum-th did. Both instants are measured and both are
-/// reported: the shipped one is what a deployment gets, the quorum one is what the distance arithmetic
-/// prices, and reporting either alone misstates the comparison.
+/// THE SHIPPED PROPOSER IS PACED BY ITS QUORUM. <see cref="FastProposer{TValue}"/> settles a phase as soon as its
+/// quorum granted it or can no longer be reached, so a committed fast write returns when the fast-quorum-th
+/// acceptance lands. The instant the write returned and the instant the transport saw the quorum complete are
+/// measured apart, because a contended write returns without a quorum and only the first of the two exists for
+/// it.
 /// </para>
 /// <para>
 /// THE STAGGER IS THE SHIPPED POLICY RATHER THAN A RESTATEMENT. <see cref="HedgedFastWriter{TValue}"/> takes
@@ -152,7 +152,7 @@ internal static class FastCasPaxosArm
 
         HedgedFastWriteOutcome hedged = await writerClient.TryWriteAsync(FastBallot.InitialFast(), value, CancellationToken.None).ConfigureAwait(false);
 
-        //The continuation resumes inline on the pump's thread at the instant the last reply landed, so this
+        //The continuation resumes inline on the pump's thread at the instant the settling reply landed, so this
         //reads the shipped gather's own instant rather than the instant the pump next happens to look.
         state.Activated = hedged.Activated;
         state.AddedWaitMicroseconds = VirtualTimePump.ToMicroseconds(hedged.Delay);
@@ -235,9 +235,8 @@ internal static class FastCasPaxosArm
     /// What the pump and the client jointly record about one writer while its trial runs.
     /// </summary>
     /// <remarks>
-    /// The quorum instant cannot come from the client, because the shipped proposer never observes it: it
-    /// gathers all acceptors and reports the total. The transport is where the fast-quorum-th accepting reply
-    /// is visible, so that is where it is stamped.
+    /// The quorum instant is stamped at the transport rather than read from the client, so the instant the
+    /// shipped proposer returned at is checked against a reading the proposer had no part in.
     /// </remarks>
     private sealed class WriterState(int fastQuorum)
     {

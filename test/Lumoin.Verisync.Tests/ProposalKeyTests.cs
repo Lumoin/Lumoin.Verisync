@@ -31,7 +31,7 @@ internal sealed class ProposalKeyTests
     [TestMethod]
     public void ANegativeLaneThrowsAtConstruction()
     {
-        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => _ = new ProposerLane(ReplicaA, -1));
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => _ = new ProposerLane(ReplicaA, ProposerEpoch.First, -1));
     }
 
 
@@ -53,7 +53,66 @@ internal sealed class ProposalKeyTests
 
         Assert.AreEqual(ReplicaA, lane.Replica);
         Assert.AreEqual(0, lane.Lane);
-        Assert.AreEqual(new ProposerLane(ReplicaA, 0), lane);
+        Assert.AreEqual(new ProposerLane(ReplicaA, ProposerEpoch.First, 0), lane);
+    }
+
+
+    [TestMethod]
+    public void ForAnEpochIsLaneZeroOfThatEpoch()
+    {
+        ProposerEpoch epoch = new(5UL);
+        ProposerLane lane = ProposerLane.For(ReplicaA, epoch);
+
+        Assert.AreEqual(new ProposerLane(ReplicaA, epoch, 0), lane);
+        Assert.AreEqual(epoch, lane.Epoch);
+        Assert.AreEqual(ProposerEpoch.First, ProposerLane.For(ReplicaA).Epoch);
+        Assert.AreEqual(ProposerLane.For(ReplicaA), ProposerLane.For(ReplicaA, ProposerEpoch.First));
+        Assert.AreNotEqual(ProposerLane.For(ReplicaA), lane);
+        Assert.AreEqual(lane, ProposerLane.For(ReplicaA) with { Epoch = epoch });
+    }
+
+
+    /// <summary>
+    /// The epoch orders between the replica and the lane: a higher replica outranks any epoch, and a higher epoch
+    /// outranks any lane.
+    /// </summary>
+    [TestMethod]
+    public void TheEpochOrdersAfterTheReplicaAndBeforeTheLane()
+    {
+        ProposerLane[] ascending =
+        [
+            new(ReplicaA, ProposerEpoch.First, 0),
+            new(ReplicaA, ProposerEpoch.First, 99),
+            new(ReplicaA, new ProposerEpoch(1UL), 0),
+            new(ReplicaA, new ProposerEpoch(ulong.MaxValue), 0),
+            new(ReplicaB, ProposerEpoch.First, 0)
+        ];
+
+        for(int i = 0; i < ascending.Length; i++)
+        {
+            for(int j = i + 1; j < ascending.Length; j++)
+            {
+                Assert.IsLessThan(0, ascending[i].CompareTo(ascending[j]));
+                Assert.IsGreaterThan(0, ascending[j].CompareTo(ascending[i]));
+                Assert.AreNotEqual(ascending[i], ascending[j]);
+            }
+        }
+    }
+
+
+    /// <summary>
+    /// Two keys that differ in the owner's epoch alone are distinct and ordered, which is what keeps the proposal
+    /// of a register rebuilt after a restart from sharing a key with the one it replaced.
+    /// </summary>
+    [TestMethod]
+    public void AnEpochDifferenceAloneOrdersTwoKeysOfOneLane()
+    {
+        ProposalKey first = new(ProposalPriority.Reserved, ProposerLane.For(ReplicaA));
+        ProposalKey later = new(ProposalPriority.Reserved, ProposerLane.For(ReplicaA, new ProposerEpoch(1UL)));
+
+        Assert.AreNotEqual(first, later);
+        Assert.IsTrue(first < later);
+        Assert.IsTrue(later > first);
     }
 
 
@@ -65,6 +124,7 @@ internal sealed class ProposalKeyTests
         ProposerLane lane = default;
 
         Assert.AreEqual(0, lane.Lane);
+        Assert.AreEqual(ProposerEpoch.First, lane.Epoch);
         Assert.AreEqual(Replica(0), lane.Replica);
     }
 
@@ -72,8 +132,8 @@ internal sealed class ProposalKeyTests
     [TestMethod]
     public void LaneOrderingIsReplicaThenLane()
     {
-        ProposerLane lowReplicaHighLane = new(ReplicaA, 99);
-        ProposerLane highReplicaLowLane = new(ReplicaB, 0);
+        ProposerLane lowReplicaHighLane = new(ReplicaA, ProposerEpoch.First, 99);
+        ProposerLane highReplicaLowLane = new(ReplicaB, ProposerEpoch.First, 0);
 
         //The replica dominates: a high lane on the lower replica still sorts below lane zero of the higher.
         Assert.IsTrue(lowReplicaHighLane < highReplicaLowLane);
@@ -85,8 +145,8 @@ internal sealed class ProposalKeyTests
     [TestMethod]
     public void TwoLanesOfOneReplicaAreOrderedAndDistinct()
     {
-        ProposerLane first = new(ReplicaA, 0);
-        ProposerLane second = new(ReplicaA, 1);
+        ProposerLane first = new(ReplicaA, ProposerEpoch.First, 0);
+        ProposerLane second = new(ReplicaA, ProposerEpoch.First, 1);
 
         Assert.AreNotEqual(first, second);
         Assert.IsTrue(first < second);
@@ -126,8 +186,8 @@ internal sealed class ProposalKeyTests
     {
         //This is the reason the reserved priority is granted to a lane rather than to a replica: two lanes of
         //one replica are distinct proposer identities and the order over them must be total.
-        ProposalKey laneZero = new(ProposalPriority.Reserved, new ProposerLane(ReplicaA, 0));
-        ProposalKey laneOne = new(ProposalPriority.Reserved, new ProposerLane(ReplicaA, 1));
+        ProposalKey laneZero = new(ProposalPriority.Reserved, new ProposerLane(ReplicaA, ProposerEpoch.First, 0));
+        ProposalKey laneOne = new(ProposalPriority.Reserved, new ProposerLane(ReplicaA, ProposerEpoch.First, 1));
 
         Assert.AreNotEqual(laneZero, laneOne);
         Assert.IsTrue(laneZero < laneOne);
@@ -142,8 +202,8 @@ internal sealed class ProposalKeyTests
             new(ProposalPriority.None, ProposerLane.For(ReplicaA)),
             new(ProposalPriority.Lowest, ProposerLane.For(ReplicaA)),
             new(ProposalPriority.Lowest, ProposerLane.For(ReplicaB)),
-            new(new ProposalPriority(7), new ProposerLane(ReplicaA, 1)),
-            new(new ProposalPriority(7), new ProposerLane(ReplicaB, 0)),
+            new(new ProposalPriority(7), new ProposerLane(ReplicaA, ProposerEpoch.First, 1)),
+            new(new ProposalPriority(7), new ProposerLane(ReplicaB, ProposerEpoch.First, 0)),
             new(ProposalPriority.Reserved, ProposerLane.For(ReplicaA)),
             new(ProposalPriority.Reserved, ProposerLane.For(ReplicaB))
         ];
@@ -171,7 +231,7 @@ internal sealed class ProposalKeyTests
     [TestMethod]
     public void WithPriorityReplacesThePriorityAndKeepsTheOwner()
     {
-        ProposalKey key = new(ProposalPriority.Reserved, new ProposerLane(ReplicaA, 3));
+        ProposalKey key = new(ProposalPriority.Reserved, new ProposerLane(ReplicaA, ProposerEpoch.First, 3));
 
         ProposalKey restamped = key.WithPriority(ProposalPriority.Lowest);
 
@@ -205,8 +265,8 @@ internal sealed class ProposalKeyTests
     [TestMethod]
     public void EqualLanesSatisfyEveryOperatorAtTheComparisonBoundary()
     {
-        ProposerLane first = new(ReplicaA, 3);
-        ProposerLane second = new(ReplicaA, 3);
+        ProposerLane first = new(ReplicaA, ProposerEpoch.First, 3);
+        ProposerLane second = new(ReplicaA, ProposerEpoch.First, 3);
 
         Assert.AreEqual(0, first.CompareTo(second));
         Assert.IsFalse(first < second);

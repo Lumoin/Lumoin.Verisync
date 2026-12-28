@@ -12,9 +12,10 @@ namespace Lumoin.Verisync.Core;
 /// <remarks>
 /// <para>
 /// The live instance is the version after the committed one, and it is the only one this host serves. A host
-/// that has learned version v derives the leader for v+1, which is the writer of v; the leader for v+2 is the
-/// writer of v+1, which it has not learned. Serving a window would put two hosts at different committed
-/// versions on one instance under two different leaders, which is the reserved-priority divergence hazard.
+/// that has learned version v derives the leader for v+1, which is the register instance that wrote v, named by
+/// its replica and its epoch; the leader for v+2 is the writer of v+1, which it has not learned. Serving a
+/// window would put two hosts at different committed versions on one instance under two different leaders, which
+/// is the reserved-priority divergence hazard.
 /// </para>
 /// <para>
 /// A host that cannot derive the leader declines the instance rather than serving it leaderless. A recorder
@@ -28,12 +29,13 @@ namespace Lumoin.Verisync.Core;
 /// <para>
 /// A request for any other instance is declined, and so is one from another chain, one addressed to a host a
 /// configuration change removed, one addressed to a host holding a store the membership does not admit for
-/// its replica, and one whose carried record disagrees with the envelope about its own
-/// version. Declining is a host act rather than a protocol refusal. <see cref="RecordReply{TValue}"/> has no
-/// rejection field: the node throws, a transport reports that as a fault like any other unreachable recorder,
-/// and a proposer retries within its attempt budget and otherwise concludes a missed quorum. Nothing in the
-/// protocol learns that a decline happened. <see cref="Declines"/> is the classifier and
-/// <see cref="Handle"/> the act, and both read one predicate, so a rule cannot hold at one and not the other.
+/// its replica, one whose carried record disagrees with the envelope about its own version, and one whose
+/// carried record disagrees with the proposal's key about who proposed it. Declining is a host act rather
+/// than a protocol refusal. <see cref="RecordReply{TValue}"/> has no rejection field: the node throws, a
+/// transport reports that as a fault like any other unreachable recorder, and a proposer retries within its
+/// attempt budget and otherwise concludes a missed quorum. Nothing in the protocol learns that a decline
+/// happened. <see cref="Declines"/> is the classifier and <see cref="Handle"/> the act, and both
+/// read one predicate, so a rule cannot hold at one and not the other.
 /// </para>
 /// <para>
 /// The membership every instance runs under is derived and never configured. A host is handed one genesis
@@ -63,8 +65,9 @@ namespace Lumoin.Verisync.Core;
 /// <para>
 /// Restarting is this host's own operation and not the recorder's alone. <see cref="ToState"/> snapshots the
 /// committed record beside the recorder serving the instance that record implies, and <see cref="FromState"/>
-/// refuses a snapshot whose stored leader or stored version disagrees with the record beside it, which is what
-/// a write torn across the two leaves behind. The committed record has to be durable before any reply that
+/// refuses a snapshot whose stored leader, version or membership disagrees with the record beside it, or
+/// whose register carries a proposal of another instance. A tear that leaves an empty register is not
+/// refusable, so the snapshot is one durable write. The committed record has to be durable before any reply that
 /// depends on it leaves the process, for the same reason the register does: the leader every recorder enforces
 /// is derived from it, so a host that answered at one version and restarted holding an older record re-opens
 /// an instance that has already decided, with an empty register.
@@ -155,7 +158,7 @@ public sealed class QuePaxaVersionedNode<TValue>
         Committed = committed;
         ActiveConfiguration = active;
         LeaderSchedule = ScheduleFor(active);
-        Serving = new QuePaxaNode<VersionedValue<TValue>>(LeaderSchedule.RecorderFor<VersionedValue<TValue>>(committed?.Writer));
+        Serving = new QuePaxaNode<VersionedValue<TValue>>(LeaderSchedule.RecorderFor<VersionedValue<TValue>>(committed?.Writer, committed?.WriterEpoch));
         PersistedGeneration = Generation;
         PersistedServingGeneration = Serving.Generation;
     }
@@ -256,11 +259,11 @@ public sealed class QuePaxaVersionedNode<TValue>
 
     /// <summary>
     /// The instance this host serves, as one read: the version, the membership it runs under and the
-    /// previous writer, every field derived from a single capture of the committed record.
+    /// previous writer with its epoch, every field derived from a single capture of the committed record.
     /// </summary>
     /// <exception cref="ConsensusRefusedException">Thrown if the committed record is at <see cref="RegisterVersion.MaxValue"/>, so that no version follows it, carrying <see cref="ConsensusRefusal.VersionRangeSpent"/>.</exception>
     /// <remarks>
-    /// The three facts are also readable one property at a time, and a reader beside a running loop must not
+    /// The facts are also readable one property at a time, and a reader beside a running loop must not
     /// pair them that way: a learn replaces the record and then the derived memos, so separate reads can pair
     /// a new record with an old membership. This is the pairing-safe read, on the rule
     /// <see cref="QuePaxaVersionedRegister{TValue}.Instance"/> exists for one layer up, and it stays open off
@@ -273,7 +276,7 @@ public sealed class QuePaxaVersionedNode<TValue>
         {
             VersionedValue<TValue>? committed = Committed;
 
-            return new RegisterInstance(LiveVersionFor(committed), ConfigurationFor(committed, Genesis), committed?.Writer);
+            return new RegisterInstance(LiveVersionFor(committed), ConfigurationFor(committed, Genesis), committed?.Writer, committed?.WriterEpoch);
         }
     }
 
@@ -330,6 +333,30 @@ public sealed class QuePaxaVersionedNode<TValue>
     /// <summary>The serving generation half of the durable baseline documented at <see cref="PersistedGeneration"/>.</summary>
     private ulong PersistedServingGeneration { get; set; }
 
+    /// <summary>
+    /// Whether a learn that may have installed a membership has been adopted and no durable write has completed since.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// An advancing learn sets it when the record's membership differs from <see cref="ActiveConfiguration"/>, and
+    /// when the record's version is not the one this host serves, which is <see cref="RegisterVersion.First"/> for a
+    /// host that holds no record and the version after the held record's otherwise. The record that installs a
+    /// membership may be the only copy of it inside that membership. A learn that skips a version cannot tell
+    /// whether the versions between changed the membership and changed it back, so the record it adopts can have
+    /// installed the membership it names even where that membership equals the one this host ran under. Only a
+    /// completed durable write clears it, so a write that fails leaves it set for every later learn.
+    /// </para>
+    /// <para>
+    /// A learn of the served version under an unchanged membership sets nothing, which is what lets the ordinary
+    /// dissemination of a decision be answered from memory.
+    /// </para>
+    /// <para>
+    /// A constructed or restored host owes nothing, on the reasoning documented at
+    /// <see cref="PersistedGeneration"/>.
+    /// </para>
+    /// </remarks>
+    internal bool OwesLearnWrite { get; private set; }
+
 
     /// <summary>
     /// Applies <paramref name="request"/> to the live instance and returns the reply.
@@ -340,8 +367,9 @@ public sealed class QuePaxaVersionedNode<TValue>
     /// <exception cref="ArgumentOutOfRangeException">Thrown if the request does not name <see cref="LiveVersion"/>.</exception>
     /// <exception cref="ArgumentException">
     /// Thrown if the carried record names a chain other than <see cref="ActiveConfiguration"/>'s, if
-    /// <see cref="Self"/>'s replica is outside <see cref="ActiveConfiguration"/>, or if the carried record's
-    /// own version is absent or differs from the envelope's.
+    /// <see cref="Self"/>'s replica is outside <see cref="ActiveConfiguration"/>, if the carried record's
+    /// own version is absent or differs from the envelope's, or if the proposal's key is owned by a lane other
+    /// than the writer, epoch and lane the carried record names.
     /// </exception>
     /// <exception cref="InvalidOperationException">Thrown if a runner owns this host.</exception>
     /// <exception cref="ConsensusRefusedException">Thrown if <see cref="Self"/>'s replica is admitted under a store other than this host's, carrying <see cref="ConsensusRefusal.StoreNotAdmittedForMember"/>, and if the committed record is at <see cref="RegisterVersion.MaxValue"/>, so that this host serves no version at all, carrying <see cref="ConsensusRefusal.VersionRangeSpent"/>.</exception>
@@ -359,7 +387,7 @@ public sealed class QuePaxaVersionedNode<TValue>
     /// host cannot derive, and serving it under the leader of a different version is the hazard.
     /// </para>
     /// <para>
-    /// The four membership refusals are each a different claim. A carried record naming another chain is a
+    /// The remaining refusals are each a different claim. A carried record naming another chain is a
     /// host of a different genesis addressing this one, and answering it would merge two chains that have
     /// never agreed on anything. A host whose replica is outside its own active configuration is one a change
     /// removed, and a recorder outside the set a quorum is counted over is a shadow recorder no arithmetic
@@ -367,7 +395,9 @@ public sealed class QuePaxaVersionedNode<TValue>
     /// member, which a quorum counted over distinct replicas would count once. A carried record whose own
     /// version differs from the envelope's is a defective proposer's request, and deciding it would wedge the
     /// instance, because every host that learns the decision throws on the mismatch before it can adopt the
-    /// record.
+    /// record. A key owned by another proposer than the record names is defective in the other direction: the
+    /// protocol orders and honours the proposal by the key's owner, while the next leader and the writer's own
+    /// comparison read the record, so the two would credit one decision to two proposers.
     /// </para>
     /// <para>
     /// Every refusal precedes any mutation, so a declined request leaves this host exactly as it found it,
@@ -489,6 +519,11 @@ public sealed class QuePaxaVersionedNode<TValue>
             return RequestRefusal.CarriedRecord;
         }
 
+        if(NamesAnotherProposer(request.Request.Proposal.Key, carried))
+        {
+            return RequestRefusal.Proposer;
+        }
+
         return RequestRefusal.None;
     }
 
@@ -509,6 +544,7 @@ public sealed class QuePaxaVersionedNode<TValue>
             RequestRefusal.Cluster => new ArgumentException($"This host records for chain {ActiveConfiguration.Cluster} and the request carries a record of another chain. Two independently bootstrapped chains decline each other rather than merging, so a host wired to the wrong one loses progress and never agreement.", nameof(request)),
             RequestRefusal.Membership => new ArgumentException("This host is outside the membership the live instance runs under, so it is not one of the recorders a quorum for that instance is counted over. A configuration change removed it, and a removed recorder that kept answering would be a shadow recorder no arithmetic accounts for.", nameof(request)),
             RequestRefusal.Store => new ConsensusRefusedException(ConsensusRefusal.StoreNotAdmittedForMember, $"The membership the live instance runs under admits {ActiveConfiguration.IncarnationOf(Self.Replica)} to answer for replica {Self.Replica}, and this host holds {Self.Incarnation}. A store that lost its contents comes back as a new store, and answering under the identity the old one held would put two stores that have agreed on nothing into one slot of a quorum counted over distinct replicas."),
+            RequestRefusal.Proposer => new ArgumentException($"A proposal's key must be owned by the proposer its record names, which is {ProposerOf(request.Request.Proposal.Value)}, and it is owned by {request.Request.Proposal.Key.Owner}. A register stamps both from one lane and a proposer carrying the proposal on changes neither, so the two disagree only in a defective or corrupted request.", nameof(request)),
             _ => new ArgumentException($"A request addressed to version {request.Version.Value} must carry a record written at that same version. A record whose own version disagrees with the instance it is proposed to wedges that instance, because every host that learns the decision refuses the mismatch before it can adopt the record.", nameof(request))
         };
     }
@@ -595,10 +631,18 @@ public sealed class QuePaxaVersionedNode<TValue>
             return false;
         }
 
+        QuePaxaConfiguration installed = ConfigurationFor(committed, Genesis);
+        if(!installed.Equals(ActiveConfiguration) || committed.Version != LiveVersionFor(Committed))
+        {
+            //A skipped version can have changed the membership and a later one changed it back, so equal
+            //memberships across a skip do not show that this record installed nothing.
+            OwesLearnWrite = true;
+        }
+
         Committed = committed;
-        ActiveConfiguration = ConfigurationFor(committed, Genesis);
-        LeaderSchedule = ScheduleFor(ActiveConfiguration);
-        Serving = new QuePaxaNode<VersionedValue<TValue>>(LeaderSchedule.RecorderFor<VersionedValue<TValue>>(committed.Writer));
+        ActiveConfiguration = installed;
+        LeaderSchedule = ScheduleFor(installed);
+        Serving = new QuePaxaNode<VersionedValue<TValue>>(LeaderSchedule.RecorderFor<VersionedValue<TValue>>(committed.Writer, committed.WriterEpoch));
 
         return true;
     }
@@ -645,6 +689,29 @@ public sealed class QuePaxaVersionedNode<TValue>
     /// configuration minted at another genesis does not.
     /// </remarks>
     private bool NamesAnotherChain(VersionedValue<TValue> carried) => !carried.NextConfiguration.Cluster.Equals(ActiveConfiguration.Cluster);
+
+
+    /// <summary>The proposer <paramref name="carried"/> says it was proposed by.</summary>
+    /// <param name="carried">The record naming its writer, epoch and lane.</param>
+    /// <returns>The lane the three fields name together.</returns>
+    private static ProposerLane ProposerOf(VersionedValue<TValue> carried) => new(carried.Writer, carried.WriterEpoch, carried.WriterLane);
+
+
+    /// <summary>
+    /// Whether <paramref name="key"/> is owned by a proposer other than the one <paramref name="carried"/> names.
+    /// </summary>
+    /// <param name="key">The key the record is proposed under.</param>
+    /// <param name="carried">The proposed record.</param>
+    /// <returns>
+    /// <see langword="true"/> when the key's owner differs from the record in its replica, epoch or lane.
+    /// </returns>
+    /// <remarks>
+    /// The register stamps the key and the record from one lane, and every later step moves a proposal whole or
+    /// changes its priority alone. A value carried on from another proposer therefore keeps that proposer's key,
+    /// and the two agree in every proposal an honest member sends or holds. The request path and the restore both
+    /// read this comparison.
+    /// </remarks>
+    private static bool NamesAnotherProposer(ProposalKey key, VersionedValue<TValue> carried) => key.Owner != ProposerOf(carried);
 
 
     /// <summary>
@@ -706,8 +773,8 @@ public sealed class QuePaxaVersionedNode<TValue>
     /// reply, whichever comes first. A request's step is floored above <see cref="RecorderStep.Zero"/>, so
     /// the first request after any learn advances the serving generation. The four paths are
     /// <see cref="QuePaxaVersionedRunner{TValue}.MakeDurableAsync"/>, a
-    /// <see cref="LearnDurability.Durable"/> learn, a learn that moved
-    /// <see cref="ActiveConfiguration"/>, and
+    /// <see cref="LearnDurability.Durable"/> learn, a learn that moves <see cref="ActiveConfiguration"/>, skips a
+    /// version or finds the write of an earlier such learn still owed, and
     /// <see cref="QuePaxaVersionedRunner{TValue}.ReadCommittedAsync"/>. The last two meet in the routine
     /// case: a change that removes its own writer both installs a membership and leaves the instance after
     /// it leaderless, which advances the host generation before any request advances the serving generation.
@@ -738,6 +805,13 @@ public sealed class QuePaxaVersionedNode<TValue>
     /// <returns>A task that completes once the captured generations are durable or were already.</returns>
     internal async ValueTask MakeDurableForOwnerAsync(PersistVersionedNodeDelegate<TValue> persistNode, CancellationToken cancellationToken)
     {
+        //The keep-nothing choice takes no snapshot and records nothing as durable, so a store supplied
+        //afterwards still finds every write owed.
+        if(EphemeralPersistence.KeepsNothing(persistNode))
+        {
+            return;
+        }
+
         ulong generation = Generation;
         ulong serving = Serving.Generation;
         if(generation == PersistedGeneration && serving == PersistedServingGeneration)
@@ -749,6 +823,7 @@ public sealed class QuePaxaVersionedNode<TValue>
 
         PersistedGeneration = generation;
         PersistedServingGeneration = serving;
+        OwesLearnWrite = false;
     }
 
 
@@ -763,8 +838,8 @@ public sealed class QuePaxaVersionedNode<TValue>
     /// <para>
     /// The derived leader and the live version are written into the snapshot rather than left to be recomputed
     /// on restore. Both are functions of the committed record, so recomputing them would compare each with
-    /// itself; writing them down is what lets <see cref="FromState"/> refuse a snapshot torn across the record
-    /// and the register.
+    /// itself; writing them down is what lets <see cref="FromState"/> refuse a snapshot torn between the record
+    /// and those copies.
     /// </para>
     /// <para>
     /// This is the inverse of <see cref="FromState"/> over every state a host reaches, including the interval
@@ -777,8 +852,8 @@ public sealed class QuePaxaVersionedNode<TValue>
     /// <para>
     /// It refuses while a runner owns the host, unlike the read-only members. A snapshot is four fields read
     /// off two references a learn replaces in two stores, so one taken beside a running loop can pair a
-    /// record with the register of another instance — the torn snapshot <see cref="FromState"/> exists to
-    /// refuse, produced by a reader rather than by a store. The sequenced snapshot is the one taken inside
+    /// record with the register of another instance — a torn snapshot, which <see cref="FromState"/> cannot
+    /// always refuse, produced by a reader rather than by a store. The sequenced snapshot is the one taken inside
     /// the host's <see cref="PersistVersionedNodeDelegate{TValue}"/>, which the loop invokes while it owns
     /// the node. On an unowned host the single consumer is the caller, so its snapshot is consistent by
     /// construction, which is what leaves the never-torn claim true of every reader that remains.
@@ -848,20 +923,26 @@ public sealed class QuePaxaVersionedNode<TValue>
     /// Thrown when the snapshot was written by a host other than <paramref name="self"/>, carrying
     /// <see cref="StateRestoreRefusal.HostIdentityMismatch"/>, and when the snapshot's parts disagree: a
     /// <see cref="QuePaxaVersionedNodeState{TValue}.ConfiguredLeader"/> other than the one
-    /// <see cref="QuePaxaLeaderSchedule.LeaderFor(ReplicaId?)"/> derives from the restored record; a
+    /// <see cref="QuePaxaLeaderSchedule.LeaderFor(ReplicaId?, ProposerEpoch?)"/> derives from the restored record; a
     /// <see cref="QuePaxaVersionedNodeState{TValue}.RecorderVersion"/> other than the version after the restored
     /// record's; a <see cref="QuePaxaVersionedNodeState{TValue}.ActiveConfiguration"/> other than the one the
     /// restored record implies; a restored membership naming a chain other than
-    /// <paramref name="genesis"/>'s; or a recorder standing at <see cref="RecorderStep.Zero"/> that carries a
-    /// proposal in any slot. Also thrown for every state no recorder-driven register can hold, as
+    /// <paramref name="genesis"/>'s; a recorder standing at <see cref="RecorderStep.Zero"/> that carries a
+    /// proposal in any slot; or a recorder above that step carrying, in any slot, a proposal whose record is
+    /// not written at the version this host serves, carrying
+    /// <see cref="StateRestoreRefusal.HostProposalVersionMismatch"/>, or names a chain other than
+    /// <paramref name="genesis"/>'s, carrying <see cref="StateRestoreRefusal.HostProposalForeignChain"/>, or names
+    /// a writer, epoch and lane other than its key's owner, carrying
+    /// <see cref="StateRestoreRefusal.HostProposalProposerMismatch"/>. Also thrown for every state no
+    /// recorder-driven register can hold, as
     /// <see cref="QuePaxaRecorder{TValue}.FromState(ProposerLane?, QuePaxaRecorderState{TValue})"/> defines
     /// them.
     /// </exception>
     /// <exception cref="ConsensusRefusedException">Thrown if the restored record is at <see cref="RegisterVersion.MaxValue"/>, so that no version follows it and this host would serve none, carrying <see cref="ConsensusRefusal.VersionRangeSpent"/>.</exception>
     /// <remarks>
     /// <para>
-    /// The cross-checks are what a torn snapshot fails, and each reads a stored copy of something the record
-    /// already implies. A stored leader other than the derived one means two hosts can hold records implying
+    /// Three cross-checks refuse a snapshot torn between the record and the fields stored beside it, and each
+    /// reads a stored copy of something the record already implies. A stored leader other than the derived one means two hosts can hold records implying
     /// different leaders for one instance, which is the reserved-priority divergence hazard, and a host whose
     /// own snapshot says so refuses to start rather than joining as the second leader. A stored version other
     /// than the derived one means a register from one instance beside a record from another. A stored
@@ -870,18 +951,36 @@ public sealed class QuePaxaVersionedNode<TValue>
     /// value the restore recomputed, which is why all three are stored.
     /// </para>
     /// <para>
+    /// The register is checked by its own contents, because all three stored copies sit outside it. Every
+    /// proposal it carries holds a record, and <see cref="Handle"/> admits only records written at the live
+    /// version on this chain, so a proposal carrying any other record says the register belongs to another
+    /// instance and the snapshot is refused. <see cref="Handle"/> also admits only a record proposed under its
+    /// own writer's lane, so a proposal whose key and record name different proposers was never recorded here.
+    /// </para>
+    /// <para>
+    /// An empty register says nothing about its instance, and that tear is not refusable. A record of one
+    /// version beside the unwritten register of a later instance is field for field the state of a host that
+    /// has learned that record and answered nothing since, although the register it replaced may already have
+    /// been answered from. A tear inside the register between two states of one instance is likewise not
+    /// always refusable. <see cref="PersistVersionedNodeDelegate{TValue}"/> places the obligation those tears
+    /// leave on the store.
+    /// </para>
+    /// <para>
     /// The chain check is a different claim and not a tear at all. It compares the restored membership's chain
     /// identity against the genesis this host was handed, so a store attached to the wrong cluster, or a
     /// genesis edited under a restarting host, refuses to start rather than joining a chain it never agreed
     /// with. It names an operator act, because no protocol path can produce it.
     /// </para>
     /// <para>
-    /// A stale record that is internally consistent restores without complaint, and that is correct rather than
-    /// a gap. The leader is a deterministic function of the record, so a genuinely old record yields exactly
-    /// the leader its own instance ran under, and <see cref="Handle"/>'s version gate keeps such a host from
-    /// serving the live instance at all. What a stale host costs a deployment is availability, since no write
-    /// gathers a quorum until a quorum of hosts has learned the previous version, and that is the same cost the
-    /// derivation charges a host that has merely fallen behind.
+    /// A snapshot holding an old record restores when it is internally consistent. The leader is a
+    /// deterministic function of the record, so an old record yields exactly the leader its own instance ran
+    /// under, and <see cref="Handle"/>'s version gate keeps such a host from serving any later instance. When
+    /// the snapshot is the last state the store acknowledged, the host has merely fallen behind and costs a
+    /// deployment availability, since no write gathers a quorum until a quorum of hosts has learned the
+    /// previous version. When the store acknowledged a later state and handed back an earlier one, the restored
+    /// host has forgotten answers it gave, and agreement is no longer protected. The two snapshots are
+    /// identical, so this method cannot tell them apart, and the protocol's safety rests on the host's store
+    /// not handing back the second.
     /// </para>
     /// <para>
     /// A recorder standing at <see cref="RecorderStep.Zero"/> is rebuilt unwritten rather than handed to the
@@ -919,7 +1018,8 @@ public sealed class QuePaxaVersionedNode<TValue>
         QuePaxaConfiguration derived = ConfigurationFor(state.Committed, genesis);
         QuePaxaLeaderSchedule schedule = ScheduleFor(derived);
         ReplicaId? previousWriter = state.Committed?.Writer;
-        ProposerLane? derivedLeader = schedule.LeaderFor(previousWriter);
+        ProposerEpoch? previousWriterEpoch = state.Committed?.WriterEpoch;
+        ProposerLane? derivedLeader = schedule.LeaderFor(previousWriter, previousWriterEpoch);
 
         if(state.ConfiguredLeader != derivedLeader)
         {
@@ -950,14 +1050,60 @@ public sealed class QuePaxaVersionedNode<TValue>
                 throw new StateRestoreException(StateRestoreRefusal.HostUnwrittenRecorderCarriesProposal, "A restored recorder at step zero must be the unwritten register, carrying no proposal in any slot. A recorder records nothing below round one phase zero, so a proposal standing at step zero was never recorded there and rebuilding the register unwritten would discard it.", nameof(state));
             }
 
-            recorder = schedule.RecorderFor<VersionedValue<TValue>>(previousWriter);
+            recorder = schedule.RecorderFor<VersionedValue<TValue>>(previousWriter, previousWriterEpoch);
         }
         else
         {
-            recorder = schedule.RecorderFor<VersionedValue<TValue>>(previousWriter, state.Recorder);
+            //The proposals are read before the recorder's own rules, because a register of another instance is
+            //not this instance's state at all, whatever shape it has.
+            ThrowIfRecordedElsewhere(state.Recorder.First, live, genesis, "first proposal", nameof(state));
+            ThrowIfRecordedElsewhere(state.Recorder.CurrentAggregate, live, genesis, "current aggregate", nameof(state));
+            ThrowIfRecordedElsewhere(state.Recorder.PriorAggregate, live, genesis, "prior aggregate", nameof(state));
+
+            recorder = schedule.RecorderFor<VersionedValue<TValue>>(previousWriter, previousWriterEpoch, state.Recorder);
         }
 
         return new QuePaxaVersionedNode<TValue>(genesis, self, state.Committed, derived, schedule, new QuePaxaNode<VersionedValue<TValue>>(recorder));
+    }
+
+
+    /// <summary>Refuses a restored proposal that this host's live instance cannot have recorded.</summary>
+    /// <param name="proposal">The proposal in one of the recorder's slots, or <see langword="null"/> when the slot is empty.</param>
+    /// <param name="live">The version the restored host serves.</param>
+    /// <param name="genesis">The chain's genesis membership, which names the chain every record belongs to.</param>
+    /// <param name="slot">The slot's name for the message.</param>
+    /// <param name="parameterName">The restore's parameter that carried the proposal.</param>
+    /// <exception cref="StateRestoreException">
+    /// Thrown if the proposal carries no record or one written at another version, carrying
+    /// <see cref="StateRestoreRefusal.HostProposalVersionMismatch"/>, or one naming another chain, carrying
+    /// <see cref="StateRestoreRefusal.HostProposalForeignChain"/>, or if its key is owned by a proposer other than
+    /// the one its record names, carrying <see cref="StateRestoreRefusal.HostProposalProposerMismatch"/>.
+    /// </exception>
+    /// <remarks>
+    /// The comparisons are ones <see cref="Handle"/> makes before a request reaches the register, so no
+    /// register it filled holds a proposal refused here.
+    /// </remarks>
+    private static void ThrowIfRecordedElsewhere(PrioritizedProposal<VersionedValue<TValue>>? proposal, RegisterVersion live, QuePaxaConfiguration genesis, string slot, string parameterName)
+    {
+        if(proposal is null)
+        {
+            return;
+        }
+
+        if(proposal.Value is not { } carried || carried.Version != live)
+        {
+            throw new StateRestoreException(StateRestoreRefusal.HostProposalVersionMismatch, $"A restored {slot} must carry a record written at the version this host serves, which is {live.Value}, and it does not. A host declines every request whose record is written at another version, so the register belongs to another instance than the record beside it.", parameterName);
+        }
+
+        if(!carried.NextConfiguration.Cluster.Equals(genesis.Cluster))
+        {
+            throw new StateRestoreException(StateRestoreRefusal.HostProposalForeignChain, $"A restored {slot} must carry a record of the chain this host was given, which is {genesis.Cluster}, and it names {carried.NextConfiguration.Cluster}. A host declines every request whose record names another chain, so no register it filled holds one.", parameterName);
+        }
+
+        if(NamesAnotherProposer(proposal.Key, carried))
+        {
+            throw new StateRestoreException(StateRestoreRefusal.HostProposalProposerMismatch, $"A restored {slot}'s key must be owned by the proposer its record names, which is {ProposerOf(carried)}, and it is owned by {proposal.Key.Owner}. A host declines every request in which the two disagree and a recorder never changes an owner, so no register it filled holds one.", parameterName);
+        }
     }
 
 
@@ -1018,6 +1164,9 @@ public sealed class QuePaxaVersionedNode<TValue>
         Store,
 
         /// <summary>The carried record is absent, or its own version differs from the envelope's.</summary>
-        CarriedRecord
+        CarriedRecord,
+
+        /// <summary>The proposal's key is owned by a lane other than the one the carried record names.</summary>
+        Proposer
     }
 }

@@ -32,6 +32,17 @@ public sealed record ReconciliationContract
     /// </summary>
     public const int MinimumProductionChecksumWidth = 4;
 
+    /// <summary>The number of bits in a byte.</summary>
+    private const int BitsPerByte = 8;
+
+    /// <summary>
+    /// Numbers the form of the coded symbols: which cells an item maps to, how an item's checksum is computed, and how
+    /// a symbol is laid out in lent memory. A version of the library that changes any of these changes the number. A
+    /// host that keeps cells at rest stores the number beside them and rebuilds the cells from its set when the stored
+    /// number differs. The key check of a <see cref="ReconciliationOffer"/> covers the number.
+    /// </summary>
+    public static int SymbolFormat { get; } = 1;
+
 
     /// <summary>
     /// Initializes a production contract, validating that every field is within the range two honest streams can
@@ -118,6 +129,12 @@ public sealed record ReconciliationContract
     /// </summary>
     public int ChecksumWidth { get; }
 
+    /// <summary>
+    /// The width in bytes of one coded symbol in memory a caller lends: <see cref="ItemWidth"/> bytes of sum followed by
+    /// <see cref="ChecksumWidth"/> bytes of checksum. A run of symbols is consecutive symbols, with nothing between them.
+    /// </summary>
+    public int SymbolWidth => ItemWidth + ChecksumWidth;
+
     /// <summary>The low 64 bits of the checksum key.</summary>
     public ulong ChecksumKeyLow { get; }
 
@@ -131,4 +148,17 @@ public sealed record ReconciliationContract
     /// supplies its own secret key.
     /// </summary>
     public static ReconciliationContract ContentHashDefault { get; } = new(ReconciliationItemDomain.ContentHash, 32, 8, WellKnownChecksumKeyLow, WellKnownChecksumKeyHigh);
+
+
+    /// <summary>
+    /// Gives the bound on the probability that a decode under this contract accepted a mixed cell as an item: the union
+    /// over its purity checks, <c>purityCheckCount * 2^(-8 * ChecksumWidth)</c>, clamped to one. The bound is against
+    /// random corruption, not against an adversary who holds the checksum key.
+    /// </summary>
+    /// <param name="purityCheckCount">The number of purity checks of non-neutral cells the decode made, zero or more.</param>
+    /// <returns>The bound, from zero to one.</returns>
+    internal double FalseDecodeProbabilityBound(long purityCheckCount)
+    {
+        return Math.Min(1.0, Math.ScaleB((double)purityCheckCount, -BitsPerByte * ChecksumWidth));
+    }
 }

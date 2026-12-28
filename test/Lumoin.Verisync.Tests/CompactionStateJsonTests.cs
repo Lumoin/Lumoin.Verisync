@@ -109,7 +109,7 @@ internal sealed class CompactionStateJsonTests
 
         Assert.AreEqual(reclaimed, back);
         Assert.IsEmpty(back.Values);
-        Assert.AreEqual(new OffsetAddress(OffsetAnchor.Head, 0), back.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtBase(0), 0)));
+        Assert.AreEqual(Translated.Nearest(new OffsetAddress(OffsetAnchor.Head, 0)), back.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtBase(0), 0)));
     }
 
 
@@ -130,7 +130,7 @@ internal sealed class CompactionStateJsonTests
             array.ToRunState(),
             CrdtStateJson.CreateRgaRunStateSerializer<int>(WriteInt),
             CrdtStateJson.CreateRgaRunStateDeserializer(ReadInt));
-        Rga<int> back = Rga<int>.FromRunState(reloaded);
+        Rga<int> back = Rga<int>.FromRunState(reloaded, maxSpanDots: 2);
 
         Assert.AreEqual(array, back);
     }
@@ -150,7 +150,7 @@ internal sealed class CompactionStateJsonTests
             array.ToRunState(),
             CrdtStateJson.CreateRgaRunStateSerializer<int>(WriteInt),
             CrdtStateJson.CreateRgaRunStateDeserializer(ReadInt));
-        Rga<int> back = Rga<int>.FromRunState(reloaded);
+        Rga<int> back = Rga<int>.FromRunState(reloaded, maxSpanDots: 2);
 
         Assert.AreEqual(array, back);
     }
@@ -177,11 +177,11 @@ internal sealed class CompactionStateJsonTests
             compacted.ToRunState(),
             CrdtStateJson.CreateRgaRunStateSerializer<int>(WriteInt),
             CrdtStateJson.CreateRgaRunStateDeserializer(ReadInt));
-        Rga<int> back = Rga<int>.FromRunState(reloaded);
+        Rga<int> back = Rga<int>.FromRunState(reloaded, maxSpanDots: 2);
 
         Assert.AreEqual(compacted, back);
-        Assert.AreEqual(idA, back.TranslateAnchor(idB));
-        Assert.AreEqual(idA, back.TranslateAnchor(idC));
+        Assert.AreEqual(Translated.Nearest(idA), back.TranslateAnchor(idB));
+        Assert.AreEqual(Translated.Nearest(idA), back.TranslateAnchor(idC));
     }
 
 
@@ -344,11 +344,85 @@ internal sealed class CompactionStateJsonTests
           "vertices":[],
           "tombstones":[],
           "compactedDotAnchors":[],
-          "compactedBaseOffsets":[{"previous":0,"target":{"baseOffset":0,"liveId":{"replica":"{{{{Hex(R1)}}}}","counter":1}}}]
+          "compactedBaseOffsets":[{"previous":0,"target":{"baseOffset":0,"liveId":{"replica":"{{{{Hex(R1)}}}}","counter":1}},"kind":"exact"}]
         }
         """;
 
         Assert.ThrowsExactly<MessageDeserializationException>(() => DeserializeOffset(json));
+    }
+
+
+    /// <summary>
+    /// The kind of a translation entry is required and has two tokens. A document decodes with either token on
+    /// either map, and the same document with the field absent, null, numeric, or another token fails closed.
+    /// </summary>
+    /// <param name="kind">The kind member as written after the entry's target.</param>
+    /// <param name="decodes">Whether the document decodes.</param>
+    [TestMethod]
+    [DataRow(",\"kind\":\"exact\"", true)]
+    [DataRow(",\"kind\":\"nearest\"", true)]
+    [DataRow("", false)]
+    [DataRow(",\"kind\":null", false)]
+    [DataRow(",\"kind\":1", false)]
+    [DataRow(",\"kind\":\"Exact\"", false)]
+    [DataRow(",\"kind\":\"none\"", false)]
+    public void OffsetDeserializerRequiresAKnownTranslationKind(string kind, bool decodes)
+    {
+        string dotEntry = $$$"""{"consumed":{"replica":"{{{Hex(R1)}}}","counter":1},"target":{"baseOffset":0,"liveId":null}{{{kind}}}}""";
+        string offsetEntry = $$$"""{"previous":0,"target":{"baseOffset":0,"liveId":null}{{{kind}}}}""";
+
+        foreach(string json in new[] { Document(dotEntry, ""), Document("", offsetEntry) })
+        {
+            if(decodes)
+            {
+                Assert.IsNotNull(DeserializeOffset(json));
+            }
+            else
+            {
+                Assert.ThrowsExactly<MessageDeserializationException>(() => DeserializeOffset(json));
+            }
+        }
+
+        static string Document(string dotAnchors, string baseOffsets)
+        {
+            return $$"""
+            {
+              "base":[10],
+              "baseFrontier":{"entries":[]},
+              "baseGeneration":0,
+              "removedBaseOffsets":[],
+              "context":{"entries":[]},
+              "vertices":[],
+              "tombstones":[],
+              "compactedDotAnchors":[{{dotAnchors}}],
+              "compactedBaseOffsets":[{{baseOffsets}}]
+            }
+            """;
+        }
+    }
+
+
+    /// <summary>
+    /// The kind survives the codec on both maps: a converted and a dropped dot keep their answers after a round
+    /// trip, and a remove by the converted dot still finds its base element.
+    /// </summary>
+    [TestMethod]
+    public void TheTranslationKindRoundTripsThroughTheJsonCodec()
+    {
+        OffsetAnchoredSequenceState<int> reloaded = RoundTrip(
+            CompactedWithBothMaps().ToState(),
+            CrdtStateJson.CreateOffsetAnchoredSequenceStateSerializer<int>(WriteInt),
+            CrdtStateJson.CreateOffsetAnchoredSequenceStateDeserializer(ReadInt));
+        OffsetAnchoredSequence<int> back = OffsetAnchoredSequence<int>.FromState(reloaded);
+
+        Assert.AreEqual(AnchorTranslationKind.Exact, reloaded.CompactedDotAnchors[0].Kind);
+        Assert.AreEqual(AnchorTranslationKind.Nearest, reloaded.CompactedDotAnchors[1].Kind);
+        Assert.AreEqual(AnchorTranslationKind.Nearest, RoundTrip(
+            ReclaimedShape(),
+            CrdtStateJson.CreateOffsetAnchoredSequenceStateSerializer<int>(WriteInt),
+            CrdtStateJson.CreateOffsetAnchoredSequenceStateDeserializer(ReadInt)).CompactedBaseOffsets[0].Kind);
+        int[] expected = [10, 20, 30];
+        Assert.AreSequenceEqual(expected, back.Remove(new OffsetAddress(OffsetAnchor.AtLive(new Dot(R1, 1)), 0), R3).Values.ToArray());
     }
 
 
@@ -428,7 +502,7 @@ internal sealed class CompactionStateJsonTests
 
 
     [TestMethod]
-    public void RunStateDeserializerRejectsMissingV2Fields()
+    public void RunStateDeserializerRejectsMissingFields()
     {
         //A tombstone span missing its removeReplica.
         string missingRemoveReplica = $$"""
@@ -469,6 +543,52 @@ internal sealed class CompactionStateJsonTests
         }
         """;
         Assert.ThrowsExactly<MessageDeserializationException>(() => DeserializeRunState(missingTranslationSpanTarget));
+    }
+
+
+    /// <summary>
+    /// A run that hangs from a dot of another replica keeps that predecessor through the run-state codec.
+    /// </summary>
+    [TestMethod]
+    public void ABranchingRgaRunStateRoundTripsThroughTheJsonCodec()
+    {
+        (Rga<int> withA, Dot idA) = Rga<int>.Empty.InsertAtHead(1, R1);
+        (Rga<int> array, _) = withA.InsertAfter(idA, 2, R2);
+
+        RgaRunState<int> reloaded = RoundTrip(
+            array.ToRunState(),
+            CrdtStateJson.CreateRgaRunStateSerializer<int>(WriteInt),
+            CrdtStateJson.CreateRgaRunStateDeserializer(ReadInt));
+        Rga<int> back = Rga<int>.FromRunState(reloaded, maxSpanDots: 2);
+
+        Assert.ContainsSingle(reloaded.Runs.Where(run => run.Predecessor is not null));
+        Assert.AreEqual(array, back);
+    }
+
+
+    /// <summary>
+    /// A single dropped dot travels as a translation entry rather than a span, and keeps its answer through the
+    /// run-state codec.
+    /// </summary>
+    [TestMethod]
+    public void ASingleDroppedDotRoundTripsAsATranslationEntry()
+    {
+        (Rga<int> withA, Dot idA) = Rga<int>.Empty.InsertAtHead(1, R1);
+        (Rga<int> withB, Dot idB) = withA.InsertAfter(idA, 2, R1);
+        Rga<int> removed = withB.Remove(idB, R2);
+        VectorClock frontier = removed.CausalContext;
+        Rga<int> compacted = removed.Compact(frontier, removed.CertifiedProjection(frontier));
+
+        RgaRunState<int> reloaded = RoundTrip(
+            compacted.ToRunState(),
+            CrdtStateJson.CreateRgaRunStateSerializer<int>(WriteInt),
+            CrdtStateJson.CreateRgaRunStateDeserializer(ReadInt));
+        Rga<int> back = Rga<int>.FromRunState(reloaded, maxSpanDots: 2);
+
+        Assert.HasCount(1, reloaded.Translations);
+        Assert.IsEmpty(reloaded.TranslationSpans);
+        Assert.AreEqual(compacted, back);
+        Assert.AreEqual(Translated.Nearest(idA), back.TranslateAnchor(idB));
     }
 
 
@@ -578,7 +698,7 @@ internal sealed class CompactionStateJsonTests
             [],
             [],
             [],
-            [new OffsetBaseAnchorEntry(0, new OffsetAnchorState(-1, null))]);
+            [new OffsetBaseAnchorEntry(0, new OffsetAnchorState(-1, null), AnchorTranslationKind.Nearest)]);
     }
 
 

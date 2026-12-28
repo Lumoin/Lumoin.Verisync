@@ -1,14 +1,19 @@
 # TLA+ workspace
 
-Model-checked specifications for the protocol tiers this repository ships or is deciding whether to
-ship: the anti-entropy session pair with the completion frame, the consensus-anchored checkpoint
-seal, QuePaxa, and Raft's leader election and log rules. The session pair, the seal, the election and the
-log model the code as it is. The two QuePaxa protocol modules model the published protocol before any
-code exists, which is the point of ordering it that way, while the QuePaxa durability module and its
-torn-write sibling model the code that followed them. `QuePaxaMembership` is a third case again: it
-models a design for code that does not exist yet and is not in the published protocol either, since
-the QuePaxa paper is silent on reconfiguration. The abstraction decisions are
-documented in each module's header comment.
+Model-checked specifications for the protocol tiers this repository ships: the anti-entropy session
+pair with the completion frame and its answer, the fold rule of a transfer that travels in parts, the
+consensus-anchored checkpoint seal, QuePaxa, Raft's leader election and log rules, and the end of a
+runner's loop. The session pair, the parted transfer, the seal, the election, the log and the loop's end
+model the code as it is. The two QuePaxa protocol modules model the published protocol, which the code
+follows, while the QuePaxa durability module and its torn-write sibling model that code's durable
+state, and `QuePaxaInstanceChange` carries that state from one consensus instance to the next.
+`QuePaxaMembership` and `QuePaxaIncarnation` are a third case: they model the
+reconfiguration and the store binding this repository ships, neither of which is in the published
+protocol, since the QuePaxa paper is silent on reconfiguration. `QuePaxaMembershipRestart` puts crashes
+under the first of them. `QuePaxaRestart`, `QuePaxaRegisters` and `QuePaxaSuccession` put a proposer
+restart on top of the concrete protocol module, and `QuePaxaWriteCall` and `QuePaxaLearn` model the
+versioned register above the rounds. The abstraction decisions are documented in each module's
+header comment.
 
 ## Negative models
 
@@ -17,23 +22,24 @@ guard) and whose TLC run MUST report a violation. A green negative run means the
 abstract to trust and its positive runs prove nothing. The runners (`Run-SessionAndSeal`,
 `Run-QuePaxa` and `Run-Raft`, each as a `.ps1` and a `.sh`) enforce the expected outcome of every
 configuration in the matrices below and fail on any deviation. A configuration that no runner pins does not
-belong in this directory. The two shapes of each runner pin the same matrix, and each refuses to run when
-its count of configurations disagrees with its counterpart's.
+belong in this directory. The two shapes of each runner read one matrix file, so they pin one set of
+configurations and cannot drift apart.
 
 A bound is derived from what the property needs to express, not from what finishes quickly. A
-constant chosen for cost can leave the hazard unwritable rather than unreached: a scenario that
-turns on a minority replication a later majority revisits needs a membership whose minority is at
-least two, so at three servers, where the minority is one, the sequence cannot be constructed at
-all and the configuration goes green over a state space in which the defect does not exist. That
-green is indistinguishable from the green a sound bound produces, which is what makes the rule
-worth stating rather than inferring.
+constant chosen for cost can leave the hazard unwritable rather than unreached: the Figure 8
+scenario of the Raft log needs a leader, a rival, the leader again and the rival again, so at three
+terms the sequence cannot be constructed at all and its negative goes green over a state space in
+which the defect does not exist. That green is indistinguishable from the green a sound bound
+produces, which is what makes the rule worth stating rather than inferring.
 
 The test that settles a bound follows from it: a positive is only meaningful at a bound where its
 paired negative is red. Pinning both arms at the same constants is what shows the bound admits the
 hazard, and only then does the positive beside them carry the claim that the guard excludes it.
-`RaftElection` runs at `MaxTerm = 1` on that basis rather than as a concession to run time, because
-both of its negatives are red there; a positive checked at a looser bound than its negative
-certifies nothing about the states between them.
+`RaftElection` takes its term bound per pair on that basis rather than as a concession to run time. The
+pairs about who sent a message and about what a restart remembers run at `MaxTerm = 1`, because each of
+their negatives is red there. The pair about votes that outlive their candidacy runs at `MaxTerm = 2`,
+because a server cannot campaign twice below that and its negatives could not be written; a positive
+checked at a bound where its negative is green certifies nothing about the guard between them.
 
 ## Toolchain
 
@@ -78,24 +84,127 @@ A single module or configuration takes the same two entry points the runners tak
 
 ## The session and seal matrix
 
-The Fast CASPaxos register is out of scope for these two modules and is collapsed to a linearizable
-cell with the seal's monotone dominate-or-refuse change function.
+`SessionPair` is the session and its turn-taking, `PartedTransfer` is what a receiver folds as a transfer arrives in parts,
+and `SealProtocol` and `SealRebirth` are the checkpoint seal and the recovery beside it. The CASPaxos register the seal commits through is out of scope and is collapsed to a
+linearizable cell with the seal's monotone dominate-or-refuse change function.
 
 | Configuration | Spec | Checks | Expected |
 |---|---|---|---|
-| `MCSessionPairSafety` | SessionPair | the Interrupted-zero-folds and terminal-converged invariants under crash and wind-down everywhere | green |
-| `MCSessionPairTC` | SessionPair | fold implies eventual delivery under arbitrary wind-down | green |
-| `MCSessionPairCrashTC` | SessionPair | fold implies eventual delivery with crash at every await; certifies the fetch-answer apply order | green |
-| `MCSessionPairDrainClobber` | SessionPair | negative model: the drain epilogue folds a captured context on a bare wind-down | red (required) |
-| `MCSessionPairEagerDrops` | SessionPair | negative model: the local drops apply and fold with the fetch still outstanding | red (required) |
-| `MCSessionPairLiveness` | SessionPair | crash-free fair sessions converge both contexts in one session | green |
-| `MCSealSafety` | SealProtocol | the chain invariant and recorded-generation consistency through seals, applies, adoptions, partitions | green |
-| `MCSealIsland` | SealProtocol | negative model: a member seals a frontier the group cannot apply, with partitions enabled | red (required) |
+| `MCSessionPairSafety` | SessionPair | every state invariant of the session, with refusal in either direction, lost refusals, crash, wind-down and a cut connection everywhere | green |
+| `MCSessionPairTC` | SessionPair | a merged context implies eventual delivery under arbitrary wind-down, and every state invariant; neither a completion whose answer is lost nor a serving end without the completion frame converges | green |
+| `MCSessionPairCrashTC` | SessionPair | a merged context implies eventual delivery with refusal in either direction and crash at every await | green |
+| `MCSessionPairDrainClobber` | SessionPair | negative model: the drain epilogue merges a captured context on a wind-down, which no delivery follows | red (required) |
+| `MCSessionPairDrainMerges` | SessionPair | negative model: the same drain leaves an Interrupted end with a merged context | red (required) |
+| `MCSessionPairLocalDropsMerge` | SessionPair | negative model: the local drops merge the whole context with the fetch still to be answered, and the initiator ends Incomplete with it | red (required) |
+| `MCSessionPairDoneMerges` | SessionPair | negative model: the serving end merges the whole context at the done signal and ends Incomplete with it | red (required) |
+| `MCSessionPairLiveness` | SessionPair | crash-free fair sessions converge both contexts in one session, whatever number of parts either transfer takes, with one part in flight and no frame rejected | green |
+| `MCSessionPairMergedTwice` | SessionPair | negative model: each part merges the whole context, so a side merges it more than once | red (required) |
+| `MCSessionPairDropFolds` | SessionPair | negative model: a drop folds | red (required) |
+| `MCSessionPairCountsPushOnly` | SessionPair | negative model: the completion frame counts no drops, and the serving end rejects the frame of an honest initiator | red (required) |
+| `MCSessionPairPushUnasked` | SessionPair | negative model: the initiator sends each push part without waiting for the continue frame | red (required) |
+| `MCSessionPairAnswered` | SessionPair | with a serving end free to refuse at every part, drop and merge, every exchange ends with its word: landed is told as converged, refused as refused | green |
+| `MCSessionPairRefusedApplies` | SessionPair | negative model: a serving end that refused goes on applying what still arrives | red (required) |
+| `MCSessionPairUnansweredRefusal` | SessionPair | negative model: the initiator converges at its last send beside a serving end that refused | red (required) |
+| `MCSessionPairUnansweredLoss` | SessionPair | negative model: the initiator converges at its last send beside a serving end wound down before the push | red (required) |
+| `MCSessionPairUnansweredAhead` | SessionPair | negative model: the initiator converges at its last send before the serving end has completed | red (required) |
+| `MCSessionPairDrainConverges` | SessionPair | negative model: a serving end wound down after the done signal and before the completion frame reports converged without a transfer its peer has yet to send | red (required) |
+| `MCSessionPairIncompleteWitness` | SessionPair | reachability witness: a serving end does end Incomplete | red (required) |
+| `MCSessionPairCutOff` | SessionPair | a connection that ends after any frame: no side has merged the whole context unless its incoming transfer was whole, and a side that completed had every part of both transfers applied | green |
+| `MCSessionPairCutOffEveryPart` | SessionPair | negative model: each part merges the whole context, and a cut can leave one merged behind the first of two parts | red (required) |
+| `MCSessionPairCutOffCompletes` | SessionPair | negative model: a serving end takes the end of the connection for the end of the exchange | red (required) |
+| `MCSessionPairCutOffServingWitness` | SessionPair | reachability witness: a serving end is cut off between two parts of the push | red (required) |
+| `MCSessionPairCutOffInitiatorWitness` | SessionPair | reachability witness: an initiator is cut off between two parts of the answer | red (required) |
+| `MCSessionPairStrayContinue` | SessionPair | one continue frame that no part gave rise to, in either channel at any moment, beside refusal and wind-down: no end merges, converges or completes past what it applied, and the push stays behind the answer | green |
+| `MCSessionPairAnyContinue` | SessionPair | negative model: a continue frame is accepted in every phase, and the push overtakes the answer | red (required) |
+| `MCSessionPairRefusalEitherWay` | SessionPair | either end may refuse in place of a frame it cannot send: a refusal that is not lost ends both ends Refused, whichever made it, and two that cross fault neither | green |
+| `MCSessionPairRefusalEitherWayWitness` | SessionPair | reachability witness: a serving end that refused nothing does end Refused on the initiator's word | red (required) |
+| `MCSessionPairCrossingRefusal` | SessionPair | negative model: a serving end that refused rejects the initiator's crossing refusal as out of turn | red (required) |
+| `MCSessionPairAddOnlySafety` | SessionPair | the add-only exchange: every state invariant with refusal in either direction, crash, wind-down and a cut connection everywhere | green |
+| `MCSessionPairAddOnlyAnswered` | SessionPair | the add-only exchange: every exchange ends with the serving end's word | green |
+| `MCSessionPairAddOnlyUnanswered` | SessionPair | negative model: the add-only initiator converges at its last send beside a serving end that refused | red (required) |
+| `MCPartedTransferSafety` | PartedTransfer | the prefix fold in dot order, at two replicas and two counters: at every cut-off each context covers what its end holds and no standing entry it does not, and a completed exchange leaves both ends equal | green |
+| `MCPartedTransferSafetyCounters` | PartedTransfer | the same at two replicas and three counters | green |
+| `MCPartedTransferSafetyReplicas` | PartedTransfer | the same at three replicas and two counters | green |
+| `MCPartedTransferWholeContext` | PartedTransfer | negative model: each part folds the peer's whole context | red (required) |
+| `MCPartedTransferWholeContextReplicas` | PartedTransfer | negative model: the same over three replicas | red (required) |
+| `MCPartedTransferWholeReplica` | PartedTransfer | negative model: each part folds the peer's counter for its own replica, past the entry that has arrived | red (required) |
+| `MCPartedTransferWholeReplicaReplicas` | PartedTransfer | negative model: the same over three replicas | red (required) |
+| `MCPartedTransferAnyOrder` | PartedTransfer | negative model: the prefix fold with the entries arriving in any order | red (required) |
+| `MCPartedTransferAnyOrderReplicas` | PartedTransfer | negative model: the same over three replicas | red (required) |
+| `MCSealForeignFrontier` | SealProtocol | negative model: a member seals a frontier it has not fully observed, so the committed digest omits an element and no member that has observed the frontier can apply it | red (required) |
+| `MCSealConcurrentSeals` | SealProtocol | negative model: the register admits a seal that does not dominate the committed one, and two members record commitments with concurrent frontiers | red (required) |
+| `MCSealRepeatedFrontier` | SealProtocol | negative model: the same constants, pinned on a frontier the register takes twice, so two members record different digests for it | red (required) |
+| `MCSealSafety` | SealProtocol | the chain invariant, the order of any two recorded commitments, recorded-generation consistency and the applicability of a committed seal through seals, applies, merges, adoptions, partitions | green |
+| `MCSealCaughtUpWitness` | SealProtocol | reachability witness: a member does catch up with a committed seal it has not recorded | red (required) |
+| `MCSealIsland` | SealProtocol | negative model: the shipped protocol still wedges when every partition heals; the partition is not what wedges it | red (required) |
+| `MCSealIslandGuarded` | SealProtocol | the full host gate with partitions enabled: partitions that heal never stop the group re-converging | green |
 | `MCSealRace` | SealProtocol | negative model: a seal racing gossip wedges the group with no partition at all | red (required) |
 | `MCSealProbeOnly` | SealProtocol | negative model: the seal-time probe-fold without the write barrier | red (required) |
 | `MCSealGuarded` | SealProtocol | the full host gate: group probe-fold at seal plus the write barrier through the apply window | green |
 | `MCRebirthDetector` | SealRebirth | the conflicting-identity detector keeps acquired copies stable | green |
 | `MCRebirthSilent` | SealRebirth | negative model: vertex-union-by-overwrite silently merges divergent re-mint camps | red (required) |
+
+After the done signal `SessionPair` runs a fetch, its answer and a push, each of up to two parts and each possibly
+absent, with up to two drop frames after each answer part; `MaxParts` and `MaxDrops` are those bounds, and every
+combination within them is an initial state. Two parts are the least that have a point between them. A part is a
+number there: the state counts the parts and drops each end applied, its partial folds and its merges of the whole
+context. Each negative model sets `Defect` to the one rule that is off, and apart from it runs at the constants of
+a green row that checks the same property.
+
+An end wound down before the done signal is Interrupted and has applied nothing. One wound down after it is
+Incomplete and keeps the parts it applied: a serving end has then not merged the whole context, and an initiator
+has only if its answer was whole. `InterruptedAppliedNothing` and `IncompleteMergedBehindAnswer` state the two, and
+`MCSessionPairLocalDropsMerge` and `MCSessionPairDoneMerges` break the second on one role each. A cut delivers some
+prefix of what was under way in each direction and winds both ends down, and `MergedOnlyWhole` holds in every
+reachable state, so at every cut.
+
+A session converges at an end only once the exchange has landed there: at the initiator on the landed answer, at
+the serving end on the completion frame. `ConvergedBehindLanded` states the first and
+`ServingConvergedHoldsTransfers` the second. The done signal precedes every transfer, so a serving end that took it
+for convergence would vouch for a transfer it never received, which is what `MCSessionPairDrainConverges` shows.
+The shipped end is Incomplete. `MCSessionPairTC` has no crash and no refusal, so an exchange cut short by either is
+outside it, and `MCSessionPairSafety` carries the same invariants there without the fold-delivery property.
+
+`NoHonestFrameRejected` is the turn-taking seen from the guards: between two honest ends no handler refuses a frame
+for its phase or its count. The continue frame's guard has nothing to reject there, so `MCSessionPairStrayContinue`
+sends one frame that no part gave rise to, and leaves out that invariant and `OnePartInFlight`, which such a frame
+may break.
+
+A refusal is one frame in both directions, legal in every phase before the receiver's own end and never answered. A
+serving end whose host refused answers at once and ignores the transfer frames and the refusal that still arrive.
+The model lets either end refuse at each of its sends, prologue included, and a refusal is lost where a crash is
+allowed, because the connection failed. `MCSessionPairRefusalEitherWay` allows neither crash nor wind-down: with
+them on, a refusal need not be told, and only the safety rows speak. A symbol limit or a counter-advance limit that
+is passed faults the session and tells the peer nothing, which is the crash action here, and a contract mismatch is
+not modelled, so what those three answer is the unit suite's.
+The host supplies the frontier a seal is computed at, and two checks in `CheckpointedSequence.Seal` bound it.
+The quiescence probe refuses a frontier that leaves uncovered an insert the sealer holds, and it cannot report
+an insert the sealer never received. The dominance check refuses a frontier the sealer has not fully observed.
+`MCSealForeignFrontier` withdraws the second. `RecordedOnChain` and `RecordedGenConsistent` cannot see the
+difference, because the chain and the generations are in order; what breaks is that the committed digest is one
+nobody who catches up can reproduce, and `CaughtUpMemberCanApply` is that. The liveness rows cannot carry this
+pair: without the host gate `GroupConverges` is red with the check in force, and the gate's probe-fold admits
+only the sealer's own context, which the check admits too.
+
+`PartedTransfer` holds the rule a parted transfer rests on: entries travel in ascending dot order, and after a
+part the receiver folds the peer's context for the replicas below that of the part's last entry, and that
+entry's counter for its own replica. A part is one entry there, and every state of an exchange is a possible
+cut-off. The positive's three bounds are two replicas with two and three counters and three replicas with two;
+each negative is red at the first and the last of them, and the middle one contains the first. Local writes
+during an exchange, two sessions of one end, a peer that breaks the rules and the turn-taking of the frames are
+outside it, the last being `SessionPair`'s. No row checks deadlock, because a run ends where its exchange does.
+
+Gossip hands over the later recorded commitment, as `CheckpointedSequence.Merge` does, so a member can record a
+commitment without applying it. That is confined to one generation by the fence, and no outcome in the table
+depends on it.
+
+`CheckpointedSequence.Merge` refuses two operands whose recorded commitments differ at one ballot, or whose
+frontier at the higher ballot is behind or concurrent to the other. `RecordedFrontiersAreOrdered` and
+`OneCommitmentPerFrontier` say that no two members of the model are such operands, so the refusals meet only a
+forged or corrupt one, or a host that recorded what the register never chose. What they rest on is the register's
+rule that a new seal strictly dominates the committed one, which `SealsAscend` withdraws. The model has no
+ballots: a frontier stands in for the ballot it was admitted at, so the rows say nothing about a commitment
+recorded under a ballot it was not learned at.
 
 ## The QuePaxa matrix
 
@@ -306,6 +415,52 @@ was never answered. Withdrawing that clause alone breaks nothing the `served` gh
 green must not be read as the C# check being redundant - what it protects is outside what this
 module can state.
 
+These two modules certify the step-zero premise for a single consensus instance and for nothing wider.
+In the versioned host, `QuePaxaVersionedNode.Learn` adopts a newer committed record and installs an
+unwritten recorder for the instance after it, which stands at step zero, and the next durable write
+makes that register the stored one. Across instances the durable step therefore does return to zero.
+Neither `QuePaxaDurable` nor this module has a version or an action that replaces the register. The next
+section does.
+
+## The QuePaxa instance-change matrix
+
+`QuePaxaInstanceChange` is one versioned host that learns a committed record, leaves the instance it was
+serving and starts the next one with an unwritten register, with a crash possible on either side of the
+write that records the change. It extends `QuePaxaDurable` and inherits `Serve`, `Observe` and the
+stability invariants, whose `served` holds the answers of the instance the host is serving. `Persist` and
+`Crash` are restated because they carry the instance beside the register.
+
+Three rules are constants. `RepliesAfterInstanceWrite` has a reply for an instance wait for the write
+that records the change to it. `WritesInstanceWithRegister` makes the instance and the register one write.
+`RestoreRefusesForeignRegister` is the check `QuePaxaVersionedNode.FromState` makes on the versions the
+register's own proposals carry.
+
+| Configuration | Spec | Checks | Expected |
+|---|---|---|---|
+| `MCInstanceChangeDurable` | QuePaxaInstanceChange | every rule in force: no crash takes back an answer for the instance the host stands at, or returns it to an instance before one it has answered for | green |
+| `MCInstanceChangeVolatile` | QuePaxaInstanceChange | negative model: the host answers for the new instance before the write that records it, and after a crash answers one step twice | red (required) |
+| `MCInstanceChangeReturns` | QuePaxaInstanceChange | negative model: the same constants, pinned on the return to the earlier instance, which is reached first | red (required) |
+| `MCInstanceChangeSplitWrite` | QuePaxaInstanceChange | negative model: the instance and the register are two writes, and the unwritten register lands over an answered one | red (required) |
+| `MCInstanceChangeForeignRegister` | QuePaxaInstanceChange | negative model: two writes and no check on the register's own proposals, so one instance is served from the register of another | red (required) |
+| `MCInstanceChangeWitness` | QuePaxaInstanceChange | reachability witness: a new instance is in memory, with a proposal recorded, over an answered earlier one on the disk | red (required) |
+
+The first two negatives share their constants and differ in the invariant each lists, on the durability
+matrix's precedent. `MCInstanceChangeSplitWrite` runs with the restore's check in force, and that is its
+point: the check reads the proposals in the register, an unwritten register has none, and a host that has
+forgotten its answers looks exactly like one that has just learned the record. The single write is
+therefore the store's obligation and not something a restore can stand in for.
+
+The parent's `StepZeroDurableStateWasNeverServed` is false of a versioned host and no configuration here
+lists it. `UnwrittenDurableInstanceWasNeverServed` is the premise that holds: an unwritten register on
+the disk has answered nothing for the instance stored beside it.
+
+Three things are outside these rows. A write that tears inside one instance is the torn-write matrix's
+and is not combined with the change. The membership is not modelled, and neither is the rule for when a
+learn is written before it is answered: where it moves the membership or skips a version, where the write
+such a learn owed has failed and is still owed, and always under `LearnDurability.Durable`. And the
+instances are numbered one to three, which lets a host
+change twice and lets it skip an instance, and leaves a longer run of changes out.
+
 ## The QuePaxa membership matrix
 
 `QuePaxaMembership` is dynamic membership for the versioned register: the configuration is a field
@@ -415,8 +570,8 @@ matrix discharges by derivation instead of by a run. `RaftElection` carries a pl
 member's term *before* the tally, so a filter placed after it leaves an outsider a lever. The
 versioned host has no such lever: every refusal in `QuePaxaVersionedNode.Handle` precedes any
 mutation, so no state exists for a wrongly-ordered filter to move, and there is nothing for a
-negative to demonstrate. The Raft pair is in the next section and must not be imported here on the
-strength of the resemblance.
+negative to demonstrate. The Raft pair is described under the Raft election matrix and must not be
+imported here on the strength of the resemblance.
 
 Three bounds are derived rather than chosen for cost. `Hosts` is strictly larger than every
 configuration in every row, or `MCMembershipOutsiderCounted` would have no outsider to inject and
@@ -450,6 +605,224 @@ value field would be a dimension that only multiplies states. And a decision cou
 quorum rather than at least one, which is faithful rather than a reduction - the endpoint array has
 one slot per member, so a stranger occupies a slot instead of adding one.
 
+## The QuePaxa membership-restart matrix
+
+`QuePaxaMembershipRestart` puts a disk, a crash and a restore under `QuePaxaMembership`, whose hosts move
+forward and never back. It asks what a host must have written before it answers that it learned a
+membership, and which stored record a restarted host may take up. `Decide` and `Learn` are the parent's
+with their effect on the disk conjoined. `Decommission` is restated, because its gate reads what hosts
+answered rather than what they hold.
+
+`LearnGate` says when a learn is answered. `Debt` is the rule of `QuePaxaVersionedNode`: a learn owes a
+write where the record's membership differs from the held one or where the record is not the direct
+successor of the held one, the debt outlives a write that failed, and no learn is answered while it stands.
+A direct successor under an unchanged membership is answered from memory. `GateReads` says what the decommission gate takes for an answer, the completion of a learn
+or a readiness report, which a host gives after making its state durable. `RestoreBindsCluster` is the
+chain check of `QuePaxaVersionedNode.FromState`.
+
+| Configuration | Spec | Checks | Expected |
+|---|---|---|---|
+| `MCMembershipRestartDurable` | QuePaxaMembershipRestart | the shipped learn gate, with hosts free to skip versions: no crash takes back a membership the host answered for, and the newest decision stays recoverable | green |
+| `MCMembershipRestartVolatileLearn` | QuePaxaMembershipRestart | negative model: every learn is answered from memory, and one that moved the membership is lost with the process | red (required) |
+| `MCMembershipRestartLostInstall` | QuePaxaMembershipRestart | negative model: the same constants, pinned on what the lost answer costs once the outgoing hosts are retired on the strength of it | red (required) |
+| `MCMembershipRestartRetriedLearn` | QuePaxaMembershipRestart | negative model: a learn repeated after a failed write is answered, because it owes nothing itself | red (required) |
+| `MCMembershipRestartWitness` | QuePaxaMembershipRestart | reachability witness: a crash does take back a record its host answered for | red (required) |
+| `MCMembershipRestartSkippedInstall` | QuePaxaMembershipRestart | negative model: the gate that compares memberships only, so a host that skipped a change and its reversal answers without a write | red (required) |
+| `MCMembershipRestartSkipWitness` | QuePaxaMembershipRestart | reachability witness: a host does answer for a record it learned over a change and its reversal | red (required) |
+| `MCMembershipRestartProbed` | QuePaxaMembershipRestart | the decommission gate reads readiness reports instead of learn completions: the newest decision stays recoverable | green |
+| `MCMembershipRestartProbedWitness` | QuePaxaMembershipRestart | reachability witness: the gate does let the deciding hosts be retired | red (required) |
+| `MCMembershipRestartGuardedStore` | QuePaxaMembershipRestart | a host may come back over another host's store, and the chain check keeps it in its own chain | green |
+| `MCMembershipRestartForeignStore` | QuePaxaMembershipRestart | negative model: the chain check withdrawn, so the host serves a chain it was never provisioned into | red (required) |
+
+`MCMembershipRestartSkippedInstall` is why a skip owes a write. The membership changes from one set of hosts
+to another and back. A founding host that never learned the change away compares the change back with the
+membership it runs under and finds them equal, although the record installed that membership. Answered from
+memory, it gives an answer that is true at the time and that a crash can make false. The versions tell the
+host what the memberships cannot, and `MCMembershipRestartDurable` is green at the same constants. The gate
+that `docs/quepaxa.md` describes reads readiness reports, which are written before they are given, and
+`MCMembershipRestartProbed` is its row.
+
+The memberships are the smallest pair with nothing in common, two founding hosts and a third that takes the
+chain over, over three versions. Three versions is what a change and its reversal take, with one more
+decision under the restored membership. Outside the rows are a longer chain, a membership of three or more
+hosts, and a store of the same chain attached to the wrong host, which the code refuses by the host
+identity and this module does not model.
+
+## The QuePaxa incarnation matrix
+
+`QuePaxaIncarnation` is the duplicated identity: two stores answering under one replica identity. A
+host there is a pair of an identity and an incarnation, the membership counts identities and the
+transport reaches hosts. The rule under test is the one the versioned host and register enforce: the
+membership admits one incarnation per identity, and an answer from another store of that identity is
+refused.
+
+| Configuration | Spec | Checks | Expected |
+|---|---|---|---|
+| `MCIncarnationGuarded` | QuePaxaIncarnation | agreement with an identity bound to the incarnation the membership admits | green |
+| `MCIncarnationShared` | QuePaxaIncarnation | negative model: a membership naming identities alone, so two stores of one identity both count | red (required) |
+| `MCIncarnationVolatile` | QuePaxaIncarnation | negative model: the binding held only in memory and lost with the process | red (required) |
+| `MCIncarnationWitness` | QuePaxaIncarnation | reachability witness: the guarded model still decides | red (required) |
+
+## The QuePaxa restart matrix
+
+`QuePaxaRestart` is a proposer whose process restarts inside one consensus instance and proposes again,
+with another value. The question is what identity it proposes under. `ProposalKey` requires that one
+key name one value, and an identity made of a replica and a lane counted in memory repeats after a
+restart. The rule under test is that the restarted proposer takes an identity never used before for its
+replica, which an epoch supplied by the host gives it, and that this identity is not the configured
+leader of the instance it restarts into.
+
+The module extends `QuePaxaConcrete` and inherits `Send`, `Serve` and `Act` unchanged, so the fold that
+keeps the incumbent on an exact key tie and the fast path are the parent's own operators. It adds one
+variable, one action and no constant to the parent, whose configurations are unaffected.
+
+| Configuration | Spec | Checks | Expected |
+|---|---|---|---|
+| `MCRestartReusedIdentity` | QuePaxaRestart | negative model: the restarted leader proposes a second value under the identity it already used, reserved priority included, with every defence the library ships in force | red (required) |
+| `MCRestartFreshIdentity` | QuePaxaRestart | the same restart under a fresh identity that is not the configured leader | green |
+| `MCRestartWitness` | QuePaxaRestart | reachability witness: under the fresh identity the second value is still decided while a recorder holds the first | red (required) |
+
+All three run at three recorders, a leader that restarts and one other proposer, which is what the
+failure needs. One recorder holds the first proposal when the leader dies. The other two record the
+second one under the same key and give the restarted leader a fast-path decision. The other proposer
+reads one recorder of each kind, sees one key with two values, and carries the first value to a decision
+through the ordinary phases. The negative and the positive differ in `RestartIdentity` alone. Whether a
+process claims the reserved priority follows from its identity, as `QuePaxaRound.ClaimsLeadership` has
+it, so it is not a second difference.
+
+A restarted proposer that takes a fresh identity and still claims the reserved priority has no
+configuration here, because the concrete matrix already has it: two identities, two values and two
+reserved claims. Where the recorders honour both claims, that is `MCConcreteTwoLeaders`, and
+`MCConcreteIdenticalKeyOnly` under the library's fast path; both are red. Where the recorders honour the
+configured leader alone, the second claim is recorded at the lowest ordinary priority, which is
+`MCConcreteConfiguredLeaderOnly` and is green. A restart adds only that the first claimant stops, and a
+proposer that stops is already among the behaviours of those configurations.
+
+The positive explores about 4.86 million distinct states to exhaustion, under recorder symmetry and a
+state view that removes what no later step can read. The module's comments carry the argument for both.
+Its counts are not reproducible digit for digit, unlike those of the other greens here: TLC picks the
+representative of a symmetry class from the whole state before it applies the view, so what the view
+hides can decide which of several representatives is counted. Two exhaustive runs gave 4,855,962 and
+4,835,847. The view without the symmetry reproduces
+exactly. Judge the row by its outcome and its empty queue. Four limits bound what it certifies:
+
+- The first process is replaced at some point through step 5. A restart after it has sent or decided at
+  step 6 is outside the bound.
+- The process restarts once, and the two processes never run at the same time. `QuePaxaRegisters` below
+  has further restarts and registers that run together.
+- The fresh identity is assumed. That a host never supplies an epoch twice is the host's obligation, and
+  nothing here checks it.
+- One instance is modelled. Who holds the reserved priority in the next instance after a restart is
+  `QuePaxaSuccession`'s subject.
+
+## The QuePaxa registers matrix
+
+`QuePaxaRegisters` lets one replica run several registers in one instance, one after another or at the same
+time. `QuePaxaVersionedRegister` claims that the epoch makes them distinct proposers in both cases. The
+module extends `QuePaxaConcrete` and inherits its actions. `MaxRestarts` is how many further registers can
+start and `MaxLive` how many can be live at once. `FreshEpochs` is the rule, and it is the only difference
+between each negative and its positive.
+
+| Configuration | Spec | Checks | Expected |
+|---|---|---|---|
+| `MCRegistersLiveFresh` | QuePaxaRegisters | two registers of one replica, live together, each under an epoch of its own, beside a proposer of another replica | green |
+| `MCRegistersLiveReused` | QuePaxaRegisters | negative model: the same two registers under one identity | red (required) |
+| `MCRegistersTwiceFresh` | QuePaxaRegisters | three registers of one replica, one live at a time, each under an epoch of its own | green |
+| `MCRegistersTwiceReused` | QuePaxaRegisters | negative model: the same three registers under one identity | red (required) |
+| `MCRegistersWitness` | QuePaxaRegisters | reachability witness: a later register's value is decided while the first register is live and has its own proposal at a recorder | red (required) |
+
+No other replica is needed for either red. In `MCRegistersLiveReused` the two live registers reach
+different decisions between themselves, and in `MCRegistersTwiceReused` two successors of a stopped one do.
+The configured-leader check at the recorders and the whole-proposal fast path are in force throughout.
+
+The positives are bounded where their state spaces outgrow a working session, and each negative carries the
+bounds of its positive. The two live registers draw one ordinary priority, so two ordinary proposals are
+always ranked by their proposer and never by the draw, and the other replica's proposer falls silent after
+the round's first step, which leaves its proposal in the network and removes the runs in which it goes on.
+Two priorities, or a rival that acts throughout, make a state space that is not explored here, and nothing
+is claimed there. The three registers that follow one another draw two priorities and have no
+rival. Two restarts beside a rival, three registers live at once, and a restarted register that writes in a
+later instance are outside both rows.
+
+## The QuePaxa succession matrix
+
+`QuePaxaSuccession` spans two consecutive instances and asks who may claim the reserved priority in the
+second. `QuePaxaLeaderSchedule.LeaderFor` answers with the previous writer under the epoch it wrote with, so
+a register rebuilt for that replica under a new epoch does not lead the instance it restarts into. The
+module extends `QuePaxaRestart`, collapses the first instance to a record naming its writer, and derives the
+leader of the second from it, at the proposer that claims the priority and at the recorder that honours it.
+
+| Configuration | Spec | Checks | Expected |
+|---|---|---|---|
+| `MCSuccessionEpochLeads` | QuePaxaSuccession | the epoch that wrote the previous version leads: agreement, and one identity holding the reserved priority | green |
+| `MCSuccessionReplicaLeads` | QuePaxaSuccession | negative model: the replica alone is compared, so a register and its replacement both lead and decide differently | red (required) |
+| `MCSuccessionTwoClaims` | QuePaxaSuccession | negative model: the same constants, pinned on the two claims the recorders then hold, which are reached first | red (required) |
+| `MCSuccessionWitness` | QuePaxaSuccession | reachability witness: the rebuilt register's value is decided while a recorder holds its predecessor's | red (required) |
+| `MCSuccessionLeadsAgain` | QuePaxaSuccession | reachability witness: a rebuilt register that wrote the previous version decides the next at its first step | red (required) |
+
+Fresh identities do not help the negative. Its two claims carry different keys, and
+the recorders honour both, which is the state `MCConcreteIdenticalKeyOnly` is red on. What the epoch in the
+comparison buys is that this state is never reached.
+
+The positive explores about 4.90 million distinct states, counted under the parent's symmetry and view and
+therefore no more reproducible than the parent's. Outside its bound are a first version written by the
+other replica, whose register never restarts and for which the two rules agree, a restart after step 5, a
+second restart, and the rounds of the first instance. Every recorder derives from the one decided record,
+so recorders that have learned different amounts stay with the split-leader rows of the concrete matrix.
+
+## The QuePaxa write-call matrix
+
+`QuePaxaWriteCall` is one call to a versioned register's write methods. An attempt can end without a
+decision and leave a proposal that another proposer carries to a decision later, so a call that computes its
+update again may apply it twice. The rounds are collapsed to one decided record for each version, chosen
+among the records proposed there, which is the agreement `QuePaxaConcrete` checks. The invariants are that
+the chain carries the call's update at most once, whenever its proposals are decided, that the call
+reports the write committed exactly when it knows a record it proposed to be the decided one, and that a
+decided record is one call's. A reconfiguration that asks for the installed membership with no proposal of
+its own still open is outside the module: it proposes nothing, is reported committed, and names the record
+already installed.
+
+The last two rest on a record being unique to the attempt that proposed it. `VersionedValue` carries the
+writer, the writer's epoch and the lane beside the version, which is the attempt's `ProposerLane`. The writer
+and the epoch keep a rival's record from equalling the call's, and the model has them distinct throughout.
+The lane separates the attempts of one register, and `RecordsNameTheLane` withdraws it. A register runs one
+write at a time, so the other attempt that matters is one an earlier call left undecided, which the initial
+state holds or does not.
+
+| Configuration | Spec | Checks | Expected |
+|---|---|---|---|
+| `MCWriteCallOnce` | QuePaxaWriteCall | every rule in force: at most one application, and a report that agrees with the chain | green |
+| `MCWriteCallUncompared` | QuePaxaWriteCall | negative model: a record learned at the version the call proposed at is taken for a rival's without comparing it | red (required) |
+| `MCWriteCallSkipLost` | QuePaxaWriteCall | negative model: a version the register passed without its record is counted as lost, and the call proposes again | red (required) |
+| `MCWriteCallForgetsWatched` | QuePaxaWriteCall | negative model: the register keeps only its latest record, so the call ends in doubt about a decision it had learned | red (required) |
+| `MCWriteCallSharedRecord` | QuePaxaWriteCall | negative model: records without the lane, so a record an earlier call left behind equals the call's own and its decision answers for both | red (required) |
+| `MCWriteCallWitness` | QuePaxaWriteCall | reachability witness: a call does end indeterminate | red (required) |
+| `MCWriteCallEarlierWitness` | QuePaxaWriteCall | reachability witness: the record an earlier call left is decided at a version the call proposed at too | red (required) |
+
+All seven run at five versions and four attempts, with at most one record left by an earlier call. An indeterminate
+end is the price of the guarantee and not a failure of it: the record of the version the call proposed at
+never reached its register, so the call can neither claim the write nor repeat it. The row bounds one call. A
+caller that issues the same write again after an undecided or indeterminate end makes a second call, and both
+can be applied. What the rows say about the pair is only that no decided record is credited to both. A call ended by an exception or a cancellation reports nothing and is left out. No
+progress is claimed.
+
+## The QuePaxa learn matrix
+
+`QuePaxaLearn` is concurrent learns on one versioned register, which a host may start from any thread. The
+register has to end at the newest record offered, beside the membership and the leader derivation of that
+same record. `LearnMode` says how a learn changes the register, and `CompareExchange` is
+`QuePaxaVersionedRegister.LearnFrom`.
+
+| Configuration | Spec | Checks | Expected |
+|---|---|---|---|
+| `MCLearnCompareExchange` | QuePaxaLearn | the snapshot is replaced whole, and only where it is the one the version test was made against | green |
+| `MCLearnUncompared` | QuePaxaLearn | negative model: the snapshot is replaced whole without that comparison, so an older record overwrites a newer one | red (required) |
+| `MCLearnSeparateAssignments` | QuePaxaLearn | negative model: the test and the three assignments are separate steps, so one record is left beside another's membership | red (required) |
+| `MCLearnWitness` | QuePaxaLearn | reachability witness: a learn does find its snapshot replaced | red (required) |
+
+All four run four learners over four versions, one learn each. The memory model is outside the module: each
+step is atomic and seen by every learner at once.
+
 ## The Raft election matrix
 
 `RaftElection` models leader election over a fixed membership. It exists for a hazard no conventional Raft
@@ -457,95 +830,244 @@ specification can express: a specification that quantifies messages over the ser
 member by construction, so the question of a message from somewhere else cannot be asked. A deployment
 cannot assume it, because the sender identity arrives from the wire and a codec that validates field shapes
 does not know the membership. `Outsiders` is the set of identities outside the membership that may inject a
-well-formed message, and it is empty in the closed-cluster configuration.
+well-formed message, and it is empty in the configurations that are not about them.
 
-Logs are not modelled here. Election safety follows from one vote per term and majority intersection alone,
-and the election restriction that compares logs only ever refuses votes, so a model without it admits every
-interleaving a model with it admits and more.
+A vote request carries two identities: the envelope's sender and the candidate the payload names. `RaftNode`
+sees the payload alone and filters on it. `RaftRunner.HandleEnvelopeAsync` sees both, drops an envelope from
+outside the membership, and drops a request that names someone other than its sender. The module has a constant
+for each layer. Beside them it models the term and the vote on disk, a restart that restores them, and the
+order of the write and the send.
+
+Logs and `AppendEntries` are not modelled here. Election safety follows from one vote per term and majority
+intersection alone, and the election restriction that compares logs only ever refuses votes, so a model without
+it admits every interleaving a model with it admits and more.
 
 | Configuration | Module | What it models | Expected |
 | --- | --- | --- | --- |
 | `MCRaftElectionClosed` | RaftElection | the closed cluster, where every message comes from a member | green |
 | `MCRaftElectionOutsiderUnguarded` | RaftElection | negative model: the tally counts a granted reply from an outsider, so two candidates complete a majority count in one term | red (required) |
-| `MCRaftElectionOutsiderGuarded` | RaftElection | the same outsider against the shipped filter, which restores election safety | green |
+| `MCRaftElectionOutsiderGuarded` | RaftElection | the same outsider against a filter placed after the term rule, which is enough to restore election safety | green |
 | `MCRaftElectionTermInflation` | RaftElection | negative model: the filter placed after the term rule, where an outsider that cannot win still moves a member's term | red (required) |
-| `MCRaftElectionFilterFirst` | RaftElection | the shipped placement, with the filter before the term rule, which closes the inflation lever | green |
+| `MCRaftElectionFilterFirst` | RaftElection | the shipped placement, with the filter before the term rule, which closes the inflation lever for an outsider that names itself | green |
+| `MCRaftElectionImpersonated` | RaftElection | negative model: the runner's sender rule withdrawn, so an outsider that names a member passes the node's filter and moves a member's term | red (required) |
+| `MCRaftElectionSenderBound` | RaftElection | the shipped pair of filters against an outsider that names any member | green |
+| `MCRaftElectionSenderWitness` | RaftElection | reachability witness: a server is still elected under the sender rule | red (required) |
+| `MCRaftElectionStaleVote` | RaftElection | negative model: the tally counts a grant for an earlier term, so a candidate wins a term no majority voted for it in | red (required) |
+| `MCRaftElectionKeptVotes` | RaftElection | negative model: a new candidacy keeps the earlier one's votes, with the same result | red (required) |
+| `MCRaftElectionTwoTerms` | RaftElection | both rules in force over two terms, with every earlier reply still deliverable | green |
+| `MCRaftElectionTwoTermsWitness` | RaftElection | reachability witness: a server leads the second term while a stale grant waits to be counted | red (required) |
+| `MCRaftElectionVolatileVote` | RaftElection | negative model: a message leaves before the vote it rests on is on disk, and a restarted server votes twice in one term | red (required) |
+| `MCRaftElectionDurableVote` | RaftElection | restarts with the write before the send | green |
+| `MCRaftElectionRestartWitness` | RaftElection | reachability witness: a candidate restarts with its vote intact and another server is elected in that term | red (required) |
+| `MCRaftElectionForgottenDebt` | RaftElection | negative model: a write that failed is forgotten by the runner that follows, a repeated request is answered on a vote no disk holds, and a restarted server votes twice in one term | red (required) |
+| `MCRaftElectionKeptDebt` | RaftElection | writes that fail and restarts from the disk, with the owed write kept on the node | green |
+| `MCRaftElectionFailedWriteWitness` | RaftElection | reachability witness: a candidate is elected while a server that voted for it stands behind a failed write | red (required) |
 
-The last two are the pair that decided the placement rather than recording it. Discarding a non-member
-before the tally is enough for election safety, and `MCRaftElectionOutsiderGuarded` is green on it, but
-`NoTermInflation` still fails there: a stranger that can never complete a quorum can raise a member's term
-and unseat a leader the cluster agreed on. Filtering before the term rule closes that, and it costs nothing
-for member traffic, because the filter admits every member unconditionally.
+`MCRaftElectionTermInflation` and `MCRaftElectionFilterFirst` are the pair that decided the placement of the
+node's filter rather than recording it. The runner's rule is off in both, and in the
+`MCRaftElectionOutsiderUnguarded` pair, because with it on nothing an outsider sends reaches the node.
+
+Discarding a non-member before the tally is enough for election safety, and `MCRaftElectionOutsiderGuarded` is
+green on it, but `NoTermInflation` still fails there: a stranger that can never complete a quorum can raise a
+member's term and unseat a leader the cluster agreed on. Filtering before the term rule closes that, and it
+costs nothing for member traffic, because the filter admits every member unconditionally.
+
+Neither placement helps against an outsider that names a member, because the name passes. The runner's rule
+does, and the red beside it is on `NoTermInflation`: a member adopts a term nobody campaigned at, and gives its
+vote there to a member that did not ask. Election safety survives that, because the vote is still one per term
+and the reply goes to the sender. The two halves of the rule cannot be told apart in this module, since the only
+sender that names someone else is an outsider. The rule covers the leader an `AppendEntries` request names in
+the same way, and no configuration checks that arm.
+
+`ElectionSafety` reads every election there ever was, not the leaders standing at one moment. A leader that
+restarted has lost its role but was still elected, and comparing only current leaders would miss a second
+election in its term.
+
+The durability rows separate handling, writing and sending, so a restart can fall between any two. They run at
+one term, where their negative is red. A restart in a later term, and one combined with votes left over from an
+earlier candidacy, are outside them. Under `EphemeralPersistence.RaftState` nothing is written at all, so a
+restart there is among the behaviours of the negative and not of the positive.
+
+A write can also fail with the process still up. The loop ends, what it was about to send is lost, and a fresh
+runner over the same `RaftNode` finds a memory that is ahead of the disk. `RaftNode.OwesDurableWrite` keeps the
+debt on the node, and nothing is sent while it stands. A gate that asked only what the present runner's items
+changed would answer a repeated vote request without a write, because the request changes nothing the second
+time. `DebtIsWhatTheDiskLacks` ties the debt to the difference between memory and disk, and
+`MCRaftElectionKeptDebt` checks it. That configuration has 11,438 distinct states, against 8,658 in
+`MCRaftElectionDurableVote`, where no write fails. These rows run at one term as well, so a candidate whose own
+write failed never campaigns again there. The log has a debt of the same kind, and `RaftLog` has no failed write.
 
 ## The Raft log matrix
 
-`RaftLog` models the two rules that govern the log: the Figure 8 commit restriction and the
-persist-before-reply obligation. Each is a constant, so the model is what says the rule is load-bearing
-rather than tidy. Elections are collapsed into a single `Elect` action that raises the term against the
-paper's election restriction, because running the votes message by message adds only interleavings that
-reach the same leader states, and `RaftElection` already carries the message-level election with the sender
-identity a tally must filter. Replication copies the leader's whole log, which is where the consistency
-check and conflict truncation converge; it over-approximates only how fast a follower catches up.
+`RaftLog` models the rules that govern the log: the Figure 8 commit restriction, the persist-before-reply
+obligation, and the follower's refusal to remove an entry it knows committed. Each is a constant, so the model
+is what says the rule is load-bearing rather than tidy. Elections are collapsed into a single `Elect` action
+that raises the term against the paper's election restriction, because running the votes message by message
+adds only interleavings that reach the same leader states, and `RaftElection` already carries the message-level
+election with the sender identity a tally must filter. Replication gives a follower the leader's whole log in one step on the splice
+rule of `RaftNode.HandleAppendEntries`: a missing or conflicting entry brings the follower to the leader's
+log, and a follower that already extends it is left alone. The same step tells the follower what the leader knows
+committed. The probing for the common prefix and a request delivered late are not modelled. Durability is a
+second log per server rather than a length: `disk[s]` changes only when `Persist` runs and is what a crash restores, so a follower whose entries are overwritten in memory
+does not count as holding the new ones durably. `known[s]` is the prefix a server knows committed. It is as
+volatile as `RaftNode.CommitIndex`, so a crash empties it.
 
 | Configuration | Module | What it models | Expected |
 | --- | --- | --- | --- |
-| `MCRaftLogVolatileReplicas` | RaftLog | negative model: a commit may count a replica holding the entry only in memory, and the crash that follows takes it back | red (required) |
-| `MCRaftLogDurable` | RaftLog | both rules in force with crashes enabled, so no crash takes back what a commit was counted on | green |
+| `MCRaftLogVolatileCommit` | RaftLog | negative model: a commit may count a replica holding the entry only in memory, so a committed entry is on fewer disks than a quorum | red (required) |
+| `MCRaftLogVolatileReplicas` | RaftLog | negative model: a commit may count a replica holding the entry only in memory, a crash takes the entry back, and a server without it wins the next term | red (required) |
+| `MCRaftLogDurable` | RaftLog | every rule in force with crashes enabled, so no crash takes back what a commit was counted on, and no follower ever has cause to refuse | green |
+| `MCRaftLogFollowerOverwrites` | RaftLog | negative model: a follower takes any leader's log whole, and a leader elected without a committed entry removes it from a running server that knows it committed | red (required) |
+| `MCRaftLogFollowerKeeps` | RaftLog | the follower's refusal in force beside volatile replicas: no running server loses an entry it knows committed | green |
+| `MCRaftLogFollowerRefusesWitness` | RaftLog | reachability witness: a follower does refuse a leader's append at those constants | red (required) |
 | `MCRaftLogFigure8Withdrawn` | RaftLog | negative model: the Figure 8 restriction withdrawn, so a leader commits an inherited entry a quorum happens to hold and a server that never held it still wins a later term | red (required) |
 | `MCRaftLogFigure8` | RaftLog | the restriction in force, where an inherited entry commits only as a side effect of one above it | green |
 
-Both pairs run at five servers and differ in exactly one constant, which is what makes each positive mean
-something. Five is not a comfort setting: both hazards need a minority replication that a later term
-revisits, and at three servers the minority is one and neither scenario can be written down at all. The
-Figure 8 pair also needs `MaxTerm = 5`; at three the negative runs green, which is the failure the bounds
-rule above describes.
+Each negative differs from its positive in exactly one constant, which is what makes the positive mean something.
+The follower's pair and its witness run at four servers and three terms, and every other row at five servers. Five
+servers and five terms are the setting of the paper's Figure 8 and not the least that shows the hazards: all four
+negatives are red at three servers too, and the Figure 8 negative is red at `MaxTerm = 4`. At `MaxTerm = 3` that
+one runs green, at three servers and at five, which is the failure the bounds rule above describes.
+
+The two volatile negatives share their constants and differ in the invariant. `MCRaftLogVolatileCommit` breaks
+`CommittedIsDurableAtAQuorum` at the commit itself, before any crash. `MCRaftLogVolatileReplicas` breaks
+`LeaderCompleteness`, which takes a crash and an election more. With crashes off, `LeaderCompleteness` holds
+even though the commit rests on memory, so the first invariant says something the second cannot.
+
+A refused append leaves the follower's log and its commit index as they were. The term rule precedes the
+refusal, so the follower's term, role and observed leader may still move, which the module does not model.
+
+The follower's refusal decides nothing while the other two rules hold: every leader then has every committed
+entry, and `NoFollowerRefuses` is green in `MCRaftLogDurable`. Its pair therefore runs where
+persist-before-reply is withdrawn, the world in which a leader that lacks a committed entry is elected.
+`MCRaftLogFollowerKeeps` claims `CommittedEntriesStay` there and leaves out `LeaderCompleteness` and
+`CommittedIsDurableAtAQuorum`, which are both red at the same constants, broken by the lost durability. What it does not
+say is that the cluster agrees. A server that restarts comes back with a commit index of zero, so it takes the
+diverged leader's log, and two servers can then know different entries committed at one index. The refusal keeps
+what a running server knows and makes the damage visible; it does not repair it. `EntryTermsAdmissible` says that
+no log in the model has terms that decrease or exceed the current term, so the follower's other check, on the
+entry terms, has nothing to refuse here and is the unit suite's.
+
+What a leader does with a refusal is liveness, and the module has no fairness, so no row covers it. A leader
+resends after a prefix mismatch only while the retreat moves the follower's next index, and sends nothing to a
+follower that answered with a divergence until a later reply of it succeeds or the leadership ends.
+`RaftRunnerTests.APrefixMismatchIsAnsweredAtOnceOnlyWhileTheRetreatMoves` and
+`RaftRunnerTests.ADivergedFollowerIsReportedOnBothSidesAndSentNothingMore` own that. The model lets the leader
+try again at any time, which only adds steps.
 
 A crash clears the leadership when the crashed server holds it. The role is volatile by Figure 2 and
-`RaftNode.FromState` restores a follower, so a model that leaves a crashed leader leading reports a
-`LeaderCompleteness` violation for a leader no deployment still has: the counterexample is a leader whose
+`RaftNode.FromState` restores a follower with a commit index of zero, so a model that leaves a crashed leader
+leading reports a `LeaderCompleteness` violation for a leader no deployment still has: the counterexample is a leader whose
 own copy of an entry is still volatile while three followers have made it durable, which is a lawful commit
 the leader is not itself counted in.
 
-All four configurations name `Servers` as model values and declare `SYMMETRY ServerSymmetry`. The module
+Every configuration names `Servers` as model values and declares `SYMMETRY ServerSymmetry`. The module
 carries the argument for why that is sound; the short form is that no action and no invariant reads a server
 except through equality, set membership or a cardinality, and a log entry carries the term that created it
-rather than the server that appended it. The declaration was checked rather than assumed, by running every
-configuration BOTH ways before it was taken, and what that showed is the evidence the quotient rests on: both
-negatives stay red on their own invariants, both positives stay green at the same depth, and the brute-force
-runs reproduce the counts recorded above digit for digit. `MCRaftLogDurable` goes from 4,591,516 distinct
-states to 62,021 and `MCRaftLogFigure8` from 76,878,566 to 846,584, which is 74 and 91 times respectively -
-both below the 120 that five servers permit, as a sound quotient must be, since a factor above `5!` could
-only come from collapsing states no permutation relates. The wall clock falls with the state count on
-whatever machine runs both, which is what makes `Run-Raft.ps1` runnable inside a working session;
-the figure itself is a property of the machine and is not recorded here. Run the brute-force pair again beside the quotient if the module's actions ever start reading a
-server for anything but its identity.
+rather than the server that appended it. The declaration was checked rather than assumed, by running the
+positives at three servers both with it and without it, and with `known` in the state. `MCRaftLogDurable` is green
+at the same depth either way and goes from 85,776 distinct states to 15,293. So is `MCRaftLogFollowerKeeps`, from
+786,809 to 135,412, and `MCRaftLogFigure8` without its view, from 456,019 to 77,886. The factors are 5.6, 5.8 and
+5.9, all below the 6 that three servers permit, as a sound quotient must be, since a factor above `3!` could only
+come from collapsing states no permutation relates. At the pinned bounds none has a brute-force counterpart. The
+wall clock falls with the state count on
+whatever machine runs both, which is what makes `Run-Raft.ps1` runnable inside a working session; the figure itself
+is a property of the machine and is not recorded here. Run the brute-force comparison again if the module's actions
+ever start reading a server for anything but its identity.
+
+`MCRaftLogFigure8` also declares `VIEW WithoutKnown`, which leaves out what each server knows committed. While
+`LeaderCompleteness` holds, that knowledge decides nothing, and the module carries the argument. It was checked at
+`MaxTerm = 4`: without the view the configuration is green on every invariant `MCRaftLogDurable` lists except
+`CommittedIsDurableAtAQuorum`, at 2,006,197 distinct states, and with it green at 846,597. At the pinned
+`MaxTerm = 5` it has 5,105,299 distinct states under the view, and it says nothing about `known` there.
+
+## The runner loop-end matrix
+
+`RunnerLoopEnd` is the end of a runner's loop, which `QuePaxaVersionedRunner` and `RaftRunner` share. Its rows
+are in the matrix of `Run-Raft`. A node is driven by one running loop at a time, and whoever learns that a loop
+has ended may start a fresh runner over the same node at once. The module has one node, three runners and one
+open call on each. An end takes four steps in the order of `EndRun`: the claim on the node is released, the
+status is published, the host is told through its delegate, and the open calls are completed. The task of the
+loop completes after them. Every step is separate, so another runner can act between any two.
+
+`EndOrder` is that order. Three rules stand beside it as constants: a refused runner leaves the owner's claim
+alone, a refused runner tells its host as any other, and a delegate that throws does not stop the end.
+
+| Configuration | Module | What it models | Expected |
+| --- | --- | --- | --- |
+| `MCRunnerLoopEndReleasesLast` | RunnerLoopEnd | negative model: the claim is released after everything else, so a runner whose status reads ended still holds the node | red (required) |
+| `MCRunnerLoopEndTellsBeforeRelease` | RunnerLoopEnd | negative model: the host is told while the runner still holds the node | red (required) |
+| `MCRunnerLoopEndFreshRefused` | RunnerLoopEnd | negative model: the same constants, pinned on what they cost: the told host's fresh runner is refused over the claim of the runner it was told about | red (required) |
+| `MCRunnerLoopEndTellsBeforeStatus` | RunnerLoopEnd | negative model: the host is told before the status reads ended | red (required) |
+| `MCRunnerLoopEndCompletesFirst` | RunnerLoopEnd | negative model: the open call is completed before the host is told | red (required) |
+| `MCRunnerLoopEndReleasesTwice` | RunnerLoopEnd | negative model: one runner releases twice, the second release drops the claim of the runner that followed, and two loops run | red (required) |
+| `MCRunnerLoopEndRefusedReleases` | RunnerLoopEnd | negative model: a refused runner releases the claim of the owner, and two loops run | red (required) |
+| `MCRunnerLoopEndRefusedUntold` | RunnerLoopEnd | negative model: a refused runner ends without telling its host | red (required) |
+| `MCRunnerLoopEndHostFailureStops` | RunnerLoopEnd | negative model: the exception of the host's delegate leaves the open call uncompleted | red (required) |
+| `MCRunnerLoopEndShipped` | RunnerLoopEnd | the shipped order with every rule in force: at most one loop runs, a runner that reads ended or has told its host holds no claim, a call is completed only after the host was told, and every runner that returns told its host once and left no call open | green |
+| `MCRunnerLoopEndWitness` | RunnerLoopEnd | reachability witness: a told host's fresh runner runs while the runner that ran before it still has its call to complete | red (required) |
+
+The code's claim is one flag that names no owner, and a release clears it whoever holds it. That is why a second
+release and a refused runner's release are hazards at all, and three runners are the least that show either: one
+that lets go wrongly, one that loses its claim, and one that takes the node beside it.
+
+Each negative lists the one invariant it is pinned on, and apart from two cases breaks no other. A late release
+breaks three together, `EndedRunnerHoldsNoClaim`, `ToldHostSeesTheEnd` and `FreshRunnerIsNotRefused`, because
+both orders that have one also publish the ended status before it. A refused runner that tells nobody breaks
+`CallsEndAfterTheHost` beside `HostIsToldOnce`, because its call is completed with no host told.
+
+A fresh runner can still be refused lawfully, when another runner took the node first. `FreshRunnerIsNotRefused`
+says only that the refusal is never over the runner whose end the host was told of. A run started without the
+delegate that is told of the end, and a second call of `RunAsync`, are outside the module, and so is the content of
+the status and of a completed call's fault. `HostIsToldOnce` also says that no host is told twice, and no row breaks
+that half. The positive has 529,376 distinct states. No progress is claimed: that an end
+finishes once it has begun is not a property here, and `NoCallIsLeftOpen` speaks of a runner whose task completed.
 
 ## Scope notes (what a green run does not certify)
 
-- The fail-closed rejection layer (misordered frames, wrong-role frames, the completion
-  transfer-count check) is structurally unreachable here: the honest FIFO exactly-once transport
-  the protocol contracts for never produces the inputs those guards reject. Rejection behavior is
-  owned by the unit suite.
-- The liveness property in the session matrix is the recurrence form (always-eventually): a
+- The session's fail-closed rejection layer is reached in two ways only: by the stray continue frame
+  of `MCSessionPairStrayContinue`, and in negative models. Every other input those guards reject (a
+  misordered or wrong-role frame of another kind, a lost or repeated transfer) is one the FIFO
+  exactly-once transport between honest ends never produces, which `NoHonestFrameRejected` checks.
+  Rejection behavior is owned by the unit suite.
+- The liveness property of the seal rows is the recurrence form (always-eventually): a
   once-ever form would stay satisfied by any single early convergence and go blind to a
   converge-then-wedge regression.
+- The seal matrix takes its fairness per kind of action rather than on the next-state relation, because a
+  member that partitions and reconnects forever satisfies weak fairness on the whole relation while nothing
+  else happens. Applies and seals are weakly fair, gossip is strongly fair, and the whole group is reachable
+  infinitely often. A green liveness row therefore says nothing about a partition that never heals.
+- No seal row is red because of a partition, and at the shipped guards none can be. A partition step changes
+  who can gossip and nothing else, so with the partition steps left out of a behaviour what remains is a
+  behaviour of the model without partitions. For safety that settles it: `MCSealSafety` has exactly eight times
+  the distinct states it has with `AllowPartition` off, one copy for each set of partitioned members. For
+  liveness it holds while `AllowAdopt` is off, because every other step then happens finitely often, so
+  what was fair stays fair. The red of `MCSealIsland` therefore certifies that healing every
+  partition does not undo the wedge `MCSealRace` already has, and `MCSealIslandGuarded` certifies that the full
+  gate converges although gossip is interrupted. A gate that attests only the members it can reach is not in
+  the code, and no configuration says anything about one.
 - The session model treats sends into a closed channel as silent loss (the socket transport's
   view); the in-process transport's sender-side throw is covered by the separately-enabled crash
-  action.
+  action. A cut connection is a wind-down of both ends that may also lose the last frames under way.
 - QuePaxa liveness is not checked at all. Per-round decision probability (Lemmas B.9 and C.11) is
   not a temporal property; the authors argue it rather than check it, and Appendix D records that
   SPIN could not check it either. Deadlock freedom is checked in the positive configurations
   instead, and it carries meaning there: it asserts that no reachable state has run out of outcomes
-  the tcast properties admit, or of replies a proposer can act on. The negative configurations set
-  `CHECK_DEADLOCK FALSE`, because a model that stops at its first violation says nothing about
-  whether the rest of its state space had successors.
-- `MCConcreteDeclaredScheduleBinds` is the one positive configuration that does not check deadlock,
-  and the reason is the defence rather than the model. A recorder that has bound one declared leader
+  the tcast properties admit, or of replies a proposer can act on. The positives that check it are those
+  of the abstract, concrete, durability, torn-write, instance-change, incarnation, restart, registers and
+  succession matrices, with one exception, which the next note gives. The positives of the membership,
+  membership-restart, write-call and learn matrices do not, because a run there ends where its bound does:
+  the versions are spent, the call has returned or every learn is done. Negatives and witnesses set `CHECK_DEADLOCK FALSE`, because a model that stops at its first
+  violation says nothing about whether the rest of its state space had successors. The incarnation
+  configurations are the exception there: they leave the setting out, and TLC then checks deadlock in all
+  four.
+- `MCConcreteDeclaredScheduleBinds` is the one positive configuration of the concrete matrix that does not
+  check deadlock, and the reason is the defence rather than the model. A recorder that has bound one declared leader
   refuses every request naming another, so the proposer that is wrong about the schedule is left one
   reply short of a quorum and can never act again. Those terminal states are the defence working.
   What the configuration therefore certifies is agreement, and nothing about progress.
 - Code coverage is a gate here, as it was for the paper's own Promela models, and it is a gate on
-  the module rather than on any single configuration. No action of either module is unreachable.
+  the module rather than on any single configuration. No action of either protocol module is unreachable.
   `MCConcreteTwoLeadersGuarded` covers every phase branch, the catch-up branch, the
   demote-the-reserved-priority path and the defence conjuncts it enables. It does not cover
   `QuePaxaConcrete` on its own: the `Refuse` action and the recorder's declared-schedule binding are
@@ -597,13 +1119,12 @@ server for anything but its identity.
   *corruption* cause to the divergence consequence and needs reserved priorities in the alphabet;
   this module supplies a *configuration-divergence* cause instead, which is the adjacent gap. The
   restore rules that would carry the corruption side stay with the unit suite, on the same
-  precedent the durability matrix records, and no configuration here models durability or tearing:
-  `QuePaxaTornWrite` extends `QuePaxaDurable`, which has no record, no version and no leader, so
-  teaching it a configuration means teaching it all three first.
+  precedent the durability matrix records. `QuePaxaMembershipRestart` adds a crash to this module and no
+  tearing: a stored record there is one some host wrote whole.
 - No configuration in the membership matrix checks deadlock. The chain is bounded by `MaxVersion`,
   so every run reaches a state with nothing left to decide, and that terminal state is the bound
-  rather than a defect. Both Raft matrices set `CHECK_DEADLOCK FALSE` throughout for the same
-  reason, though neither writes the reason down; this is where it is written down.
+  rather than a defect. Both Raft matrices and the loop-end matrix set `CHECK_DEADLOCK FALSE` throughout
+  for the same reason. A run of the last ends once every runner has returned.
 - `QuePaxaMembership` needs no union either, and that is a result rather than a convenience. It has
   three actions (`Decide`, `Learn` and `Decommission`, written as separate `Next` disjuncts so a
   coverage run can tell them apart), and every one of the four greens fires all three a nonzero
@@ -621,9 +1142,8 @@ server for anything but its identity.
   comparison says is that the third version is not more of the same: `Decide` grows from 11,544
   invocations to 403,848 while the state space around it grows by a smaller multiple, so the
   deeper chain reaches a proposer regime the two-version bound does not, and the same shape
-  appears in `MCMembershipDisjointChange`. The gate stated above is now satisfied for every module
-  in this directory. What none of it says is whether an action's guards were pinned - coverage
-  says only that the action fired.
+  appears in `MCMembershipDisjointChange`. What none of it says is whether an action's guards were
+  pinned - coverage says only that the action fired.
 - `QuePaxaTornWrite`'s tear alphabet has edges that are scope notes rather than claims. The mix runs
   against the current volatile tuple only, because the reply waits for the persist and the host's
   runner is single-consumer, so one write is in flight at a time and reordering across concurrent
@@ -661,21 +1181,20 @@ server for anything but its identity.
   proposal sets from the register summaries needs ghost state that the interval summary register
   exists in order not to keep. The argument is tabulated in the ground-truth map; the concrete
   module checks its own invariants and the hazard directly.
-- Every green QuePaxa configuration listed above explored its state space to exhaustion, the
-  membership greens included, and every one of them drained its queue to zero; nothing
+- Every green QuePaxa configuration listed above explored its state space to exhaustion
+  and drained its queue to zero; nothing
   here used bitstate-equivalent techniques, and nothing may be reported as verified that did. A red
   configuration stops at its first violation and is not exhaustive by design - what it certifies is
   that the defect is reachable, which is all a negative model is for.
 - Exhaustion is itself probabilistic and TLC reports by how much. Every completed run of any size
   prints an estimate of the chance it skipped a reachable state because two distinct states shared a
-  fingerprint, calculated from the state count, and every run but the two smallest prints a second
+  fingerprint, calculated from the state count, and every run but the smallest prints a second
   one taken from the fingerprints it actually saw. They are not uniformly negligible, and which
-  configuration is worst is not the one size alone suggests. Brute-force `MCRaftLogFigure8`, at
-  76,878,566 distinct states, reported 0.0042 calculated and 0.0015 from the actual fingerprints,
-  which is about one chance in 667 and is not a figure to report a verification against. The same
-  configuration quotiented by `ServerSymmetry` reports 5.4e-7 and 1.0e-6 at 846,584 distinct
-  states, so the symmetry declaration buys confidence as well as time. The QuePaxa greens were then read rather than assumed, and the
-  largest of them is `MCAbstractSweep` and not the concrete configuration this note used to name.
+  configuration is worst is not the one size alone suggests. Under `ServerSymmetry`, `MCRaftLogDurable`
+  reports 2.8e-7 calculated and 1.7e-7 from the actual fingerprints at 614,679 distinct states, and
+  `MCRaftLogFollowerKeeps` 2.4e-7 and 5.6e-8 at 713,078. `MCRaftLogFigure8`, the largest
+  Raft row, reports 1.7e-5 and 2.3e-7 at its 5,105,299. The QuePaxa greens follow, and the
+  largest of them is `MCAbstractSweep`.
 
   | Configuration | Distinct states | Calculated | From the actual fingerprints |
   |---|---|---|---|
@@ -684,40 +1203,52 @@ server for anything but its identity.
   | `MCAbstractCrash` | 19,703,792 | 1.1e-4 | 3.3e-5 |
   | `MCAbstractSafety` | 8,739,712 | 3.0e-5 | 6.5e-6 |
   | `MCConcreteTwoLeadersGuarded` | 7,038,491 | 1.8e-5 | 1.2e-6 |
+  | `MCSuccessionEpochLeads` | 4,903,637 | 1.2e-5 | 5.6e-6 |
+  | `MCRestartFreshIdentity` | 4,835,847 | 1.2e-5 | 9.2e-7 |
   | `MCMembershipShipped` | 2,838,113 | 1.3e-6 | 2.1e-5 |
+  | `MCRegistersLiveFresh` | 2,408,634 | 2.3e-6 | 1.3e-5 |
+  | `MCInstanceChangeDurable` | 2,013,978 | 1.7e-6 | 1.2e-8 |
+  | `MCMembershipRestartGuardedStore` | 1,238,472 | 5.3e-7 | 3.5e-7 |
   | `MCMembershipDisjointChange` | 1,082,351 | 2.0e-7 | 3.7e-8 |
+  | `MCRegistersTwiceFresh` | 839,231 | 2.7e-7 | 1.1e-8 |
   | `MCTornStepZeroPremise` | 641,422 | 3.5e-7 | 1.9e-10 |
+  | `MCMembershipRestartDurable` | 523,512 | 7.7e-8 | 1.5e-8 |
+  | `MCMembershipRestartProbed` | 282,372 | 2.9e-8 | 1.1e-8 |
   | `MCMembershipRemovedProposer` | 245,515 | 9.3e-9 | 3.7e-9 |
+  | `MCWriteCallOnce` | 140,205 | 1.5e-9 | 6.0e-10 |
+  | `MCLearnCompareExchange` | 100,321 | 7.3e-10 | 5.5e-11 |
   | `MCDurableRecorder` | 27,555 | 1.7e-10 | 1.0e-11 |
 
-  The calculated column is a function of the state count and reproduces run to run; the actual
-  column follows the fingerprints a run happens to draw, so it is one matrix run's snapshot and the
-  whole column is refreshed together rather than row by row.
+  The calculated column is a function of the state counts and reproduces run to run where they do. The
+  actual column follows the fingerprints a run happens to draw, so each figure in it is one run's
+  snapshot. The counts of the restart, registers and succession rows are taken under recorder symmetry
+  and a view and move a little between runs, for the reason the restart matrix gives.
   `MCConcreteSingleLeaderDeclaredSchedule` matches `MCConcreteSingleLeader` on both counts and on
   the calculated estimate, as it must, and reports 3.9e-5 from its own fingerprints, the one column
   where two runs of the same state graph are entitled to differ. `MCAbstractSweep` is the only
   QuePaxa configuration whose calculated estimate reaches a thousandth, and its actual figure of
-  about one in 10,000 is fifteen times better than the brute-force Raft log run's, which still
-  leaves it the weakest line in the table on both columns. `MCMembershipShipped` is the one row
-  where the actual estimate is the worse of the two rather than the better; everywhere else the
-  fingerprints TLC saw were kinder than the state count predicted. That row reported the same
-  ordering at its old bound, so it is a property of the row and not of a seed: the two estimates
+  about one in 10,000 still leaves it the weakest line in the table on both columns. In `MCMembershipShipped` and
+  `MCRegistersLiveFresh` the actual estimate is
+  the worse of the two rather than the better. The two estimates
   come from different formulas, and "optimistic" names the assumptions the first one makes rather
   than a promise to bound the second. Read both lines on any configuration past a few million
   distinct states rather than assuming they stay small. Below a few thousand distinct states there
-  is only one line to read: the two smallest greens in the matrix, `MCMembershipGuardedGenesis` at
-  2,044 distinct states and calculated 2.0e-13 and `MCConcreteDeclaredScheduleBinds` at 292, print
-  the calculated estimate and no second one, because the state space is too small to support one.
+  is only one line to read: the three smallest greens in the matrix, `MCMembershipGuardedGenesis` at
+  2,044 distinct states and calculated 2.0e-13, `MCIncarnationGuarded` at 328 and 9.4e-15, and
+  `MCConcreteDeclaredScheduleBinds` at 292, print the calculated estimate and no second one, because the state space is too small to support one.
 - Value symmetry is declared in the abstract QuePaxa configurations and is sound there: nothing in
   the module reads a value except to compare it with another value, and the single CHOOSE picks by
   a predicate that ignores values. Where the proposal key leaves that choice open, which is the
   tie-detection configuration, the proposal CHOOSE returns is consumed only under a guard that the
   maxima are unique, so an arbitrary choice never reaches a state. Replica symmetry is not
   available in either QuePaxa module, because the tiebreak reads replica and proposer identities.
-- Server symmetry is declared in all four `RaftLog` configurations, and it is available there for
+  Recorders are a separate role in `QuePaxaConcrete` and enter no tiebreak, so `QuePaxaRestart`,
+  `QuePaxaRegisters` and `QuePaxaSuccession` declare symmetry over them, which holds only while every
+  recorder honours the same leader.
+- Server symmetry is declared in every `RaftLog` configuration, and it is available there for
   exactly the reason it is unavailable in QuePaxa: no action and no invariant reads a server except
   through equality, set membership or a cardinality over a set comprehension, and a log entry carries
   the term that created it rather than the server that appended it, so nothing tiebreaks on an
   identity. The declaration covers the invariants those configurations check and no temporal
   property, because the quotient can hide a temporal counterexample rather than report it. The Raft
-  log matrix section above records the both-ways run that licensed it.
+  log matrix section above records the both-ways runs that licensed it.

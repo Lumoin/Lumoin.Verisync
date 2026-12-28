@@ -35,13 +35,23 @@ namespace Lumoin.Verisync.Core;
 /// <c>[u8; 16]</c> directly.
 /// </para>
 /// </remarks>
-[InlineArray(Size)]
 public struct StoreIncarnation: IEquatable<StoreIncarnation>
 {
     /// <summary>The fixed width of a store incarnation in bytes.</summary>
     public const int Size = 16;
 
-    private byte element0;
+    //Every byte of the identity is a declared field.
+    private ulong word0;
+    private ulong word1;
+
+
+    /// <summary>Takes the words from <paramref name="source"/> in memory order, so the bytes of this incarnation are those of the source.</summary>
+    /// <param name="source">The incarnation bytes; must be at least <see cref="Size"/> bytes long.</param>
+    private StoreIncarnation(ReadOnlySpan<byte> source)
+    {
+        word0 = MemoryMarshal.Read<ulong>(source);
+        word1 = MemoryMarshal.Read<ulong>(source[sizeof(ulong)..]);
+    }
 
 
     /// <summary>
@@ -58,10 +68,7 @@ public struct StoreIncarnation: IEquatable<StoreIncarnation>
             throw new ArgumentException($"StoreIncarnation requires exactly {Size} bytes; got {source.Length}.", nameof(source));
         }
 
-        StoreIncarnation result = default;
-        source.CopyTo(result);
-
-        return result;
+        return new StoreIncarnation(source);
     }
 
 
@@ -78,7 +85,7 @@ public struct StoreIncarnation: IEquatable<StoreIncarnation>
         ArgumentNullException.ThrowIfNull(fillEntropy);
 
         StoreIncarnation result = default;
-        fillEntropy(MemoryMarshal.CreateSpan(ref result.element0, Size));
+        fillEntropy(MemoryMarshal.AsBytes(MemoryMarshal.CreateSpan(ref result.word0, Size / sizeof(ulong))));
 
         return result;
     }
@@ -99,7 +106,7 @@ public struct StoreIncarnation: IEquatable<StoreIncarnation>
     /// <returns>The incarnation bytes.</returns>
     public readonly ReadOnlySpan<byte> AsSpan()
     {
-        return MemoryMarshal.CreateReadOnlySpan(ref Unsafe.AsRef(in element0), Size);
+        return MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref Unsafe.AsRef(in word0), Size / sizeof(ulong)));
     }
 
 
@@ -125,7 +132,7 @@ public struct StoreIncarnation: IEquatable<StoreIncarnation>
     /// <inheritdoc/>
     public readonly bool Equals(StoreIncarnation other)
     {
-        return AsSpan().SequenceEqual(other.AsSpan());
+        return word0 == other.word0 && word1 == other.word1;
     }
 
 

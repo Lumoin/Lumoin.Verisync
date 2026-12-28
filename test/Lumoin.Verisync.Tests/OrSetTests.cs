@@ -151,6 +151,22 @@ internal sealed class OrSetTests
     }
 
 
+    /// <summary>
+    /// Two sets naming different elements under one add dot are refused in either operand order, and two sets
+    /// that agree on the dot's element merge.
+    /// </summary>
+    [TestMethod]
+    public void MergeRefusesOneDotWithTwoElementsInEitherOrder()
+    {
+        OrSet<string> held = OrSet<string>.Empty.Add("x", R1);
+        OrSet<string> conflicting = OrSet<string>.Empty.Add("y", R1);
+
+        Assert.ThrowsExactly<InvalidOperationException>(() => held.Merge(conflicting));
+        Assert.ThrowsExactly<InvalidOperationException>(() => conflicting.Merge(held));
+        Assert.AreEqual(held, held.Merge(OrSet<string>.Empty.Add("x", R1)));
+    }
+
+
     /// <summary>Pins that <see cref="OrSet{T}.Equals(OrSet{T}?)"/> returns true when compared against the same reference.</summary>
     [TestMethod]
     public void EqualsIsReflexiveForSameReference()

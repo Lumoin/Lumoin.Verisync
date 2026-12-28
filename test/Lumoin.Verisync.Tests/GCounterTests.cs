@@ -118,12 +118,22 @@ internal sealed class GCounterTests
     [TestMethod]
     public void IncrementThrowsOnOverflowAndLeavesOriginalUnchanged()
     {
-        GCounter atMax = GCounter.Empty.Increment(R1, int.MaxValue);
+        GCounter atMax = GCounter.Empty.Increment(R1, long.MaxValue);
 
         Assert.ThrowsExactly<OverflowException>(() => atMax.Increment(R1, 1));
 
         //Immutability means the throw cannot have altered the receiver; assert it explicitly.
-        Assert.AreEqual(int.MaxValue, atMax.Value);
+        Assert.AreEqual(long.MaxValue, atMax.Value);
+    }
+
+
+    /// <summary>A total above long.MaxValue throws, although every sub-counter is in range.</summary>
+    [TestMethod]
+    public void ValueThrowsWhenTheTotalOverflows()
+    {
+        GCounter overflowing = GCounter.Empty.Increment(R1, long.MaxValue).Increment(R2, 1);
+
+        Assert.ThrowsExactly<OverflowException>(() => overflowing.Value);
     }
 
 
@@ -133,6 +143,57 @@ internal sealed class GCounterTests
         var state = new GCounterState([new ReplicaCounterEntry(Bytes(R1), -1)]);
 
         Assert.ThrowsExactly<ArgumentException>(() => GCounter.FromState(state));
+    }
+
+
+    /// <summary>A state naming one replica twice is refused, and the same entries under two replicas restore.</summary>
+    [TestMethod]
+    public void FromStateRejectsARepeatedReplica()
+    {
+        var accepted = new GCounterState([new ReplicaCounterEntry(Bytes(R1), 2), new ReplicaCounterEntry(Bytes(R2), 3)]);
+        var repeated = new GCounterState([new ReplicaCounterEntry(Bytes(R1), 2), new ReplicaCounterEntry(Bytes(R1), 3)]);
+
+        Assert.AreEqual(5, GCounter.FromState(accepted).Value);
+        Assert.ThrowsExactly<ArgumentException>(() => GCounter.FromState(repeated));
+    }
+
+
+    /// <summary>A repeated replica is refused when the second entry's count is zero and would be filtered out.</summary>
+    [TestMethod]
+    public void FromStateRejectsAReplicaRepeatedWithAZeroCount()
+    {
+        var accepted = new GCounterState([new ReplicaCounterEntry(Bytes(R1), 2), new ReplicaCounterEntry(Bytes(R2), 0)]);
+        var repeated = new GCounterState([new ReplicaCounterEntry(Bytes(R1), 2), new ReplicaCounterEntry(Bytes(R1), 0)]);
+
+        Assert.AreEqual(2, GCounter.FromState(accepted).Value);
+        Assert.ThrowsExactly<ArgumentException>(() => GCounter.FromState(repeated));
+    }
+
+
+    /// <summary>A default entries array is refused, and an empty one restores the empty counter.</summary>
+    [TestMethod]
+    public void FromStateRejectsADefaultEntriesArray()
+    {
+        Assert.AreEqual(GCounter.Empty, GCounter.FromState(new GCounterState([])));
+        Assert.ThrowsExactly<ArgumentException>(() => GCounter.FromState(new GCounterState(default)));
+    }
+
+
+    /// <summary>
+    /// A null entry is refused as an argument, in the counter and in either half of a two-way one, and the state
+    /// without it restores.
+    /// </summary>
+    [TestMethod]
+    public void FromStateRejectsANullEntry()
+    {
+        var accepted = new GCounterState([new ReplicaCounterEntry(Bytes(R1), 2)]);
+        var holed = new GCounterState([new ReplicaCounterEntry(Bytes(R1), 2), null!]);
+
+        Assert.AreEqual("state", Assert.ThrowsExactly<ArgumentException>(() => GCounter.FromState(holed)).ParamName);
+        Assert.ThrowsExactly<ArgumentException>(() => PNCounter.FromState(new PNCounterState(holed, accepted)));
+        Assert.ThrowsExactly<ArgumentException>(() => PNCounter.FromState(new PNCounterState(accepted, holed)));
+        Assert.AreEqual(2, GCounter.FromState(accepted).Value);
+        Assert.AreEqual(0, PNCounter.FromState(new PNCounterState(accepted, accepted)).Value);
     }
 
 
@@ -176,6 +237,27 @@ internal sealed class GCounterTests
         GCounter counter = GCounter.Empty.Increment(R1, 2).Increment(R2, 3);
 
         Assert.AreNotEqual(0, counter.GetHashCode());
+    }
+
+
+    /// <summary>
+    /// Two counters over many replicas, differing in one sub-counter, hash differently, so every sub-counter
+    /// stays visible in the hash however many others there are.
+    /// </summary>
+    [TestMethod]
+    public void GetHashCodeReflectsAChangedCountAmongManyReplicas()
+    {
+        const byte count = 64;
+        GCounter baseline = GCounter.Empty;
+        GCounter altered = GCounter.Empty;
+        for(byte i = 1; i <= count; i++)
+        {
+            baseline = baseline.Increment(Replica(i));
+            altered = altered.Increment(Replica(i), i == count ? 2 : 1);
+        }
+
+        Assert.AreNotEqual(baseline, altered);
+        Assert.AreNotEqual(baseline.GetHashCode(), altered.GetHashCode());
     }
 
 

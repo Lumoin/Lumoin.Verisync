@@ -113,6 +113,31 @@ internal sealed class CasPaxosRegisterTests
     }
 
 
+    /// <summary>The zero ballot is refused before the change function runs, and round one is chosen.</summary>
+    [TestMethod]
+    public void ChangeRejectsTheZeroBallot()
+    {
+        CasPaxosRegister<string> register = CasPaxosRegister<string>.WithAcceptors(3);
+        int runs = 0;
+        ChangeRegisterValueDelegate<string> update = _ =>
+        {
+            runs++;
+
+            return "a";
+        };
+
+        ArgumentException refused = Assert.ThrowsExactly<ArgumentException>(() => register.Change(default, update));
+
+        Assert.AreEqual("ballot", refused.ParamName);
+        Assert.AreEqual(0, runs);
+
+        (_, ChangeOutcome<string> outcome) = register.Change(new Ballot(1, default), update);
+
+        Assert.IsTrue(outcome.IsChosen);
+        Assert.AreEqual(1, runs);
+    }
+
+
     private static ReplicaId Replica(byte id)
     {
         Span<byte> buffer = stackalloc byte[ReplicaId.Size];

@@ -35,6 +35,12 @@ public readonly record struct FollowerProgress(LogIndex NextIndex, LogIndex Matc
     /// <exception cref="ArgumentOutOfRangeException">Thrown if the value is below <see cref="LogIndex.First"/>.</exception>
     public LogIndex NextIndex { get; init { field = ValidateNext(value); } } = ValidateNext(NextIndex);
 
+    /// <summary>
+    /// Whether the follower's last word was a refusal that no other run of entries answers, so that nothing is
+    /// due to it. A confirmation clears it, and so does a new leadership, which starts every follower over.
+    /// </summary>
+    public bool HasDiverged { get; init; }
+
 
     /// <summary>The position a leader starts a follower at, which is one past <paramref name="lastLogIndex"/> with nothing known replicated.</summary>
     /// <param name="lastLogIndex">The leader's last log index, or <see cref="LogIndex.BeforeFirst"/> when its log is empty.</param>
@@ -61,9 +67,15 @@ public readonly record struct FollowerProgress(LogIndex NextIndex, LogIndex Matc
     /// <returns>The retreated progress.</returns>
     /// <remarks>
     /// The retreat stops at <see cref="LogIndex.First"/>, because the empty prefix below it is the position
-    /// every log matches.
+    /// every log matches. A caller that resends compares the two next indices, because the retreat that did not
+    /// move names a request the follower has already refused.
     /// </remarks>
-    public FollowerProgress Retreated() => new(LogIndex.Max(LogIndex.First, NextIndex.Previous()), MatchIndex);
+    public FollowerProgress Retreated() => this with { NextIndex = LogIndex.Max(LogIndex.First, NextIndex.Previous()) };
+
+
+    /// <summary>This progress after the follower refused with a divergence, at the position it already had.</summary>
+    /// <returns>The marked progress.</returns>
+    public FollowerProgress Diverged() => this with { HasDiverged = true };
 
 
     private static LogIndex ValidateNext(LogIndex value)
@@ -76,5 +88,5 @@ public readonly record struct FollowerProgress(LogIndex NextIndex, LogIndex Matc
     }
 
 
-    private string DebuggerDisplay => $"FollowerProgress: next={NextIndex.Value}, match={MatchIndex.Value}";
+    private string DebuggerDisplay => $"FollowerProgress: next={NextIndex.Value}, match={MatchIndex.Value}{(HasDiverged ? ", diverged" : "")}";
 }

@@ -5,7 +5,10 @@ namespace Lumoin.Verisync.Core;
 /// without a preceding prepare, because acceptors are pre-promised to the fast ballot.
 /// </summary>
 /// <typeparam name="TValue">The register value type.</typeparam>
-/// <param name="Ballot">The proposing ballot.</param>
+/// <param name="Ballot">
+/// The proposing ballot, never <see cref="FastBallot.Zero"/>. A classic ballot carries one value in every
+/// request that names it, restarts of its proposer included, as <see cref="FastBallot.Classic"/> describes.
+/// </param>
 /// <param name="Value">The value to accept.</param>
 /// <param name="Next">
 /// An optional fast ballot to piggyback: a successful accept also raises the acceptor's promise to it, so a

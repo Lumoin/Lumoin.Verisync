@@ -7,7 +7,7 @@ using System.Diagnostics.CodeAnalysis;
 namespace Lumoin.Verisync.Tests;
 
 /// <summary>
-/// Registers the <see cref="WellKnownSequenceStrategies.RgaRleV2"/> strategy with the shared law
+/// Registers the <see cref="WellKnownSequenceStrategies.RgaRleV3"/> strategy with the shared law
 /// harness, exercising the four compaction laws on top of the join-semilattice and intention laws. The
 /// generated operands share one multi-replica prefix built on an empty <see cref="Rga{TValue}"/> and
 /// diverge by suffixes that both insert and remove: under the certified projection an above-frontier
@@ -40,6 +40,9 @@ internal sealed class RgaRleStrategyLawTests: SequenceStrategyLawTests<Rga<int>,
 
 
     protected override ReplicaId Replica(int replicaIndex) => Replicas[replicaIndex];
+
+
+    protected override Rga<int> CheckRestorable(Rga<int> merged) => RestorableMerge.Check(merged);
 
 
     protected override Dot AnchorOfVisibleElement(Rga<int> sequence, int index)
@@ -119,8 +122,8 @@ internal sealed class RgaRleStrategyLawTests: SequenceStrategyLawTests<Rga<int>,
         VectorClock uncertifiedFrontier,
         VectorClock certifiedFrontier)
     {
-        Assert.AreEqual(removedAnchor, uncertifiedCompacted.TranslateAnchor(removedAnchor));
-        Assert.AreEqual(survivorAnchor, certifiedCompacted.TranslateAnchor(removedAnchor));
+        Assert.AreEqual(Translated.Exact(removedAnchor), uncertifiedCompacted.TranslateAnchor(removedAnchor));
+        Assert.AreEqual(Translated.Nearest(survivorAnchor), certifiedCompacted.TranslateAnchor(removedAnchor));
     }
 
 
@@ -309,8 +312,7 @@ internal sealed class RgaRleStrategyLawTests: SequenceStrategyLawTests<Rga<int>,
         foreach(RgaVertexEntry<int> vertex in merged.ToState().Vertices)
         {
             var dot = new Dot(ReplicaId.FromSpan(vertex.Id.Replica.AsSpan()), vertex.Id.Counter);
-            Dot? translated = compacted.TranslateAnchor(dot);
-            if(translated is not null && !translated.Equals(dot))
+            if(compacted.TranslateAnchor(dot) is { IsExact: false })
             {
                 return true;
             }

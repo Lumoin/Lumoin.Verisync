@@ -41,7 +41,8 @@ public sealed class PNCounter: IEquatable<PNCounter>
 
 
     /// <summary>Gets the counter value: total increments minus total decrements. May be negative.</summary>
-    public int Value => Increments.Value - Decrements.Value;
+    /// <exception cref="OverflowException">Thrown when either half's total exceeds <see cref="long.MaxValue"/>, propagated from <see cref="GCounter.Value"/>. The difference of two totals in range is in range.</exception>
+    public long Value => Increments.Value - Decrements.Value;
 
 
     /// <summary>
@@ -60,7 +61,7 @@ public sealed class PNCounter: IEquatable<PNCounter>
     /// <param name="amount">The positive amount to add.</param>
     /// <returns>A new <see cref="PNCounter"/>; this counter is not modified.</returns>
     /// <exception cref="ArgumentOutOfRangeException">Thrown if <paramref name="amount"/> is less than or equal to zero.</exception>
-    public PNCounter Increment(ReplicaId replica, int amount)
+    public PNCounter Increment(ReplicaId replica, long amount)
     {
         return new PNCounter(Increments.Increment(replica, amount), Decrements);
     }
@@ -82,7 +83,7 @@ public sealed class PNCounter: IEquatable<PNCounter>
     /// <param name="amount">The positive amount to subtract from the value.</param>
     /// <returns>A new <see cref="PNCounter"/>; this counter is not modified.</returns>
     /// <exception cref="ArgumentOutOfRangeException">Thrown if <paramref name="amount"/> is less than or equal to zero.</exception>
-    public PNCounter Decrement(ReplicaId replica, int amount)
+    public PNCounter Decrement(ReplicaId replica, long amount)
     {
         return new PNCounter(Increments, Decrements.Increment(replica, amount));
     }

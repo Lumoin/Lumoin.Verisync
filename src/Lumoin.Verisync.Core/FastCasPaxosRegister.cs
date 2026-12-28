@@ -80,7 +80,7 @@ public sealed class FastCasPaxosRegister<TValue>
     /// <param name="fastBallot">The fast-round ballot. Must be a fast ballot.</param>
     /// <param name="value">The value to propose.</param>
     /// <returns>The register after the proposal and the number of acceptors that accepted.</returns>
-    /// <exception cref="ArgumentException">Thrown if <paramref name="fastBallot"/> is not a fast ballot.</exception>
+    /// <exception cref="ArgumentException">Thrown if <paramref name="fastBallot"/> is not a fast ballot or is <see cref="FastBallot.Zero"/>.</exception>
     public (FastCasPaxosRegister<TValue> Register, int AcceptedCount) ProposeFast(FastBallot fastBallot, TValue value)
     {
         return ProposeFastReaching(fastBallot, value, Enumerable.Range(0, Acceptors.Length).ToImmutableHashSet());
@@ -95,7 +95,7 @@ public sealed class FastCasPaxosRegister<TValue>
     /// <param name="value">The value to propose.</param>
     /// <param name="acceptorIndices">The indices of the acceptors the proposal reaches. A set, because reaching one acceptor twice is not a thing a proposal can do.</param>
     /// <returns>The register after the proposal and the number of acceptors that accepted.</returns>
-    /// <exception cref="ArgumentException">Thrown if <paramref name="fastBallot"/> is not a fast ballot, or if an index is out of range.</exception>
+    /// <exception cref="ArgumentException">Thrown if <paramref name="fastBallot"/> is not a fast ballot or is <see cref="FastBallot.Zero"/>, or if an index is out of range.</exception>
     /// <remarks>
     /// The parameter is a set rather than a sequence so that a repeated index is unrepresentable rather than
     /// refused. The returned count is what a caller compares against <see cref="FastQuorum"/>, and an
@@ -108,6 +108,11 @@ public sealed class FastCasPaxosRegister<TValue>
         if(!fastBallot.IsFast)
         {
             throw new ArgumentException("A fast proposal requires a fast ballot.", nameof(fastBallot));
+        }
+
+        if(fastBallot.IsZero)
+        {
+            throw new ArgumentException("A fast proposal requires a ballot of a real round, and the zero ballot records that nothing was accepted.", nameof(fastBallot));
         }
 
         ArgumentNullException.ThrowIfNull(acceptorIndices);
@@ -141,10 +146,13 @@ public sealed class FastCasPaxosRegister<TValue>
     /// current value (tallying the fast-round winner when the highest accepted ballot is a fast ballot), applies
     /// <paramref name="update"/> to it, and commits the result.
     /// </summary>
-    /// <param name="classicBallot">The classic recovery ballot. Must be a proposer-owned (non-fast) ballot.</param>
+    /// <param name="classicBallot">
+    /// The classic recovery ballot. Must be a proposer-owned (non-fast) ballot that no other recovery has used,
+    /// one made before the proposing process restarted included, as <see cref="FastBallot.Classic"/> describes.
+    /// </param>
     /// <param name="update">The change function applied to the recovered value.</param>
     /// <returns>The register after recovery and the outcome.</returns>
-    /// <exception cref="ArgumentException">Thrown if <paramref name="classicBallot"/> is a fast ballot.</exception>
+    /// <exception cref="ArgumentException">Thrown if <paramref name="classicBallot"/> is a fast ballot or <see cref="FastBallot.Zero"/>.</exception>
     /// <exception cref="ArgumentNullException">Thrown if <paramref name="update"/> is <see langword="null"/>.</exception>
     public (FastCasPaxosRegister<TValue> Register, ChangeOutcome<TValue> Outcome) Recover(FastBallot classicBallot, ChangeRegisterValueDelegate<TValue> update)
     {

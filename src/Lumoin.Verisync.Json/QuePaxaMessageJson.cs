@@ -37,6 +37,15 @@ namespace Lumoin.Verisync.Json;
 /// codec is not one.
 /// </para>
 /// <para>
+/// A proposer lane's <c>epoch</c> and a decided record's <c>writerEpoch</c> are bare numbers over the same whole
+/// range, and a double-parsing consumer does worse to them. <see cref="ProposerEpoch.Generate()"/> mints from all
+/// sixty-four bits, so rounding one changes whose proposal it is and can make two register instances one
+/// identity. Both fields are required, and a payload that omits one is refused rather than read as
+/// <see cref="ProposerEpoch.First"/>, which would attribute the proposal to a register that did not make it.
+/// A record's <c>writerLane</c> is required for the same reason one step further in: the lane is what tells two
+/// attempts of one register apart, and a record read without it could be taken for an attempt it is not.
+/// </para>
+/// <para>
 /// The message pair is not self-correlating, and no encoding here can make it so. A reply carries the
 /// recorder's own step rather than the step of the request it answers, and
 /// <see cref="RecorderEndpointDelegate{TValue}"/> states that calls for consecutive steps overlap, so a
@@ -139,7 +148,7 @@ public static class QuePaxaMessageJson
 
         return JsonMessageGuard.FailClosed<RecordRequest<TValue>>(payload =>
         {
-            using JsonDocument document = JsonDocument.Parse(payload);
+            using JsonDocument document = JsonDocument.Parse(payload, JsonMessageGuard.DocumentOptions);
 
             return ReadRequest(document.RootElement, readValue);
         });
@@ -174,7 +183,7 @@ public static class QuePaxaMessageJson
 
         return JsonMessageGuard.FailClosed<RecordReply<TValue>>(payload =>
         {
-            using JsonDocument document = JsonDocument.Parse(payload);
+            using JsonDocument document = JsonDocument.Parse(payload, JsonMessageGuard.DocumentOptions);
 
             return ReadReply(document.RootElement, readValue);
         });
@@ -213,7 +222,7 @@ public static class QuePaxaMessageJson
 
         return JsonMessageGuard.FailClosed<VersionedRecordRequest<TValue>>(payload =>
         {
-            using JsonDocument document = JsonDocument.Parse(payload);
+            using JsonDocument document = JsonDocument.Parse(payload, JsonMessageGuard.DocumentOptions);
             JsonElement root = document.RootElement;
             ulong version = RequireProperty(root, "version", VersionedRequestLabel).GetUInt64();
             RecordRequest<TValue> request = ReadRequest(RequireProperty(root, "request", VersionedRequestLabel), readValue);
@@ -256,7 +265,7 @@ public static class QuePaxaMessageJson
 
         return JsonMessageGuard.FailClosed<VersionedRecordReply<TValue>>(payload =>
         {
-            using JsonDocument document = JsonDocument.Parse(payload);
+            using JsonDocument document = JsonDocument.Parse(payload, JsonMessageGuard.DocumentOptions);
             JsonElement root = document.RootElement;
             ulong version = RequireProperty(root, "version", VersionedReplyLabel).GetUInt64();
             JsonElement recorder = RequireProperty(root, "recorder", VersionedReplyLabel);
@@ -304,7 +313,7 @@ public static class QuePaxaMessageJson
 
         return JsonMessageGuard.FailClosed<QuePaxaRecorderState<TValue>>(payload =>
         {
-            using JsonDocument document = JsonDocument.Parse(payload);
+            using JsonDocument document = JsonDocument.Parse(payload, JsonMessageGuard.DocumentOptions);
 
             return ReadRecorderState(document.RootElement, readValue);
         });
@@ -364,7 +373,7 @@ public static class QuePaxaMessageJson
 
         return JsonMessageGuard.FailClosed<QuePaxaVersionedNodeState<TValue>>(payload =>
         {
-            using JsonDocument document = JsonDocument.Parse(payload);
+            using JsonDocument document = JsonDocument.Parse(payload, JsonMessageGuard.DocumentOptions);
             JsonElement root = document.RootElement;
             JsonElement host = RequireProperty(root, "host", VersionedNodeStateLabel);
             VersionedValue<TValue>? committed = ReadRecordOrNull(root, "committed", VersionedNodeStateLabel, readValue);
@@ -387,8 +396,8 @@ public static class QuePaxaMessageJson
     /// <returns>A writer for the record wrapping that value.</returns>
     /// <exception cref="ArgumentNullException">Thrown if <paramref name="writeValue"/> is <see langword="null"/>.</exception>
     /// <remarks>
-    /// The record is a Verisync type and its writer field is what the next instance's leader is derived from,
-    /// so its encoding lives here. Only the application value inside it stays caller-supplied.
+    /// The record is a Verisync type and its writer and writer epoch fields are what the next instance's leader is
+    /// derived from, so its encoding lives here. Only the application value inside it stays caller-supplied.
     /// </remarks>
     public static WriteValueDelegate<Utf8JsonWriter, VersionedValue<TValue>> CreateVersionedValueWriter<TValue>(WriteValueDelegate<Utf8JsonWriter, TValue> writeValue)
     {
@@ -418,6 +427,8 @@ public static class QuePaxaMessageJson
         writer.WriteStartObject();
         writer.WriteNumber("version", record.Version.Value);
         writer.WriteString("writer", Convert.ToHexStringLower(record.Writer.AsSpan()));
+        writer.WriteNumber("writerEpoch", record.WriterEpoch.Value);
+        writer.WriteNumber("writerLane", record.WriterLane);
         WriteConfiguration(writer, "configuration", record.NextConfiguration);
         writer.WritePropertyName("value");
         writeValue(writer, record.Value);
@@ -429,10 +440,12 @@ public static class QuePaxaMessageJson
     {
         ulong version = RequireProperty(element, "version", RecordLabel).GetUInt64();
         string writer = RequireProperty(element, "writer", RecordLabel).GetString()!;
+        ulong writerEpoch = RequireProperty(element, "writerEpoch", RecordLabel).GetUInt64();
+        int writerLane = RequireProperty(element, "writerLane", RecordLabel).GetInt32();
         QuePaxaConfiguration configuration = ReadConfiguration(RequireProperty(element, "configuration", RecordLabel));
         TValue value = readValue(RequireProperty(element, "value", RecordLabel));
 
-        return Construct(() => new VersionedValue<TValue>(new RegisterVersion(version), ReplicaId.FromSpan(Convert.FromHexString(writer)), configuration, value));
+        return Construct(() => new VersionedValue<TValue>(new RegisterVersion(version), ReplicaId.FromSpan(Convert.FromHexString(writer)), new ProposerEpoch(writerEpoch), writerLane, configuration, value));
     }
 
 
@@ -678,6 +691,7 @@ public static class QuePaxaMessageJson
         writer.WritePropertyName(name);
         writer.WriteStartObject();
         writer.WriteString("replica", Convert.ToHexStringLower(lane.Replica.AsSpan()));
+        writer.WriteNumber("epoch", lane.Epoch.Value);
         writer.WriteNumber("lane", lane.Lane);
         writer.WriteEndObject();
     }
@@ -709,10 +723,11 @@ public static class QuePaxaMessageJson
     private static ProposerLane ReadLane(JsonElement element)
     {
         string replica = RequireProperty(element, "replica", LaneLabel).GetString()!;
+        ulong epoch = RequireProperty(element, "epoch", LaneLabel).GetUInt64();
         int lane = RequireProperty(element, "lane", LaneLabel).GetInt32();
 
-        //The all-zero identity at lane zero is degenerate rather than illegal, so nothing here refuses it; the
+        //The all-zero identity at lane zero of the first epoch is degenerate rather than illegal, so nothing here refuses it; the
         //identity width is the only rule, and it lives in the domain factory.
-        return Construct(() => new ProposerLane(ReplicaId.FromSpan(Convert.FromHexString(replica)), lane));
+        return Construct(() => new ProposerLane(ReplicaId.FromSpan(Convert.FromHexString(replica)), new ProposerEpoch(epoch), lane));
     }
 }

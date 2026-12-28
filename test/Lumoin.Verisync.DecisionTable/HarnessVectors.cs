@@ -19,10 +19,8 @@ namespace Lumoin.Verisync.DecisionTable;
 /// at, on both protocols and at every replica count.
 /// </para>
 /// <para>
-/// The third family is also where the shipped gather's cost stops being an argument and becomes a
-/// measurement: the fast write's shipped instant is pinned to the FARTHEST replica's round trip while its
-/// quorum instant is pinned to the fast-quorum radius, and the two are different numbers on every spread
-/// placement.
+/// The third family also pins that the shipped proposer settles on its quorum: an uncontended fast write returns
+/// at the fast-quorum radius, which is nearer than the farthest replica on every spread placement.
 /// </para>
 /// </remarks>
 internal static class HarnessVectors
@@ -159,11 +157,6 @@ internal static class HarnessVectors
                 failures.Require(VirtualTimePump.ToMilliseconds(cost.QuePaxaLeaderRoundTrip) == published[site][2], $"{placement.Name} site {site} QuePaxa leader round trip is {VirtualTimePump.ToMilliseconds(cost.QuePaxaLeaderRoundTrip)}ms against the published {published[site][2]}ms.");
             }
         }
-
-        //The shipped gather is paced by the farthest replica rather than by the fast quorum, which the note's
-        //own matrix prices at 220ms against 180ms at spread site zero.
-        ComputedSiteCost spreadOrigin = QuorumDistance.For(Topologies.ProbeSpread())[0];
-        failures.Require(VirtualTimePump.ToMilliseconds(spreadOrigin.FastShippedRoundTrip) == 220, $"The shipped gather at spread site 0 costs {VirtualTimePump.ToMilliseconds(spreadOrigin.FastShippedRoundTrip)}ms rather than the farthest replica's 220ms.");
     }
 
 
@@ -267,8 +260,7 @@ internal static class HarnessVectors
         //majority region inverts as well, because a six-of-seven supermajority must reach the SECOND-FARTHEST
         //replica while its four-of-seven majority stays inside the near cluster. A quorum of six of seven
         //omits exactly one replica and omits the most distant one, so the farthest replica is never what the
-        //supermajority waits for; the farthest is what the shipped gather waits for, and FastShippedRoundTrip
-        //prices that separately in the same row.
+        //supermajority waits for.
         Topology seven = Topologies.ClusteredMajority(7);
         string sevenMajorityRegion = seven.SiteRegions[0];
         int remoteInverted = QuorumDistance.For(seven).Count(cost => cost.Region != sevenMajorityRegion && cost.FastQuorumRoundTrip > cost.ClassicRoundTrip);
@@ -393,9 +385,9 @@ internal static class HarnessVectors
 
 
     /// <summary>
-    /// The shipped proposer gathers all acceptors, so an uncontended fast write returns at the FARTHEST
-    /// replica's round trip while its fast quorum was complete at the fast radius. Both are pinned, and on
-    /// every spread placement they are different numbers.
+    /// The shipped proposer settles on its quorum, so an uncontended fast write returns at the instant the
+    /// transport saw the fast quorum complete, and both are the fast radius. A spread placement whose farthest
+    /// replica is beyond that radius tells such a proposer from one that waits for every acceptor.
     /// </summary>
     /// <param name="failures">The vector's failure collector.</param>
     private static void ComputedEqualsSimulatedFastCasPaxos(VectorFailures failures)
@@ -410,15 +402,17 @@ internal static class HarnessVectors
             failures.Require(measurement.ReachedFastQuorum, $"{placement.Name} at {replicaCount}: a lone writer has nobody to split the round with and must reach its fast quorum.");
             failures.Require(measurement.PhasesExecuted == 1, $"{placement.Name} at {replicaCount}: the uncontended fast write executed {measurement.PhasesExecuted} phases rather than one.");
             failures.Require(!measurement.RecoveryEntered, $"{placement.Name} at {replicaCount}: the uncontended fast write entered recovery.");
-            failures.Require(measurement.FastWriteReturnedMicroseconds == computed.FastShippedRoundTrip, $"{placement.Name} at {replicaCount}: the shipped fast write returned at {measurement.FastWriteReturnedMicroseconds}us against the computed farthest round trip of {computed.FastShippedRoundTrip}us.");
+            failures.Require(measurement.FastWriteReturnedMicroseconds == computed.FastQuorumRoundTrip, $"{placement.Name} at {replicaCount}: the shipped fast write returned at {measurement.FastWriteReturnedMicroseconds}us against the computed fast radius of {computed.FastQuorumRoundTrip}us.");
             failures.Require(measurement.FastQuorumReachedMicroseconds == computed.FastQuorumRoundTrip, $"{placement.Name} at {replicaCount}: the fast quorum completed at {measurement.FastQuorumReachedMicroseconds}us against the computed fast radius of {computed.FastQuorumRoundTrip}us.");
         }
 
-        //The gather's cost over a first-quorum proposer is a real number rather than a rounding difference on
-        //a placement whose farthest replica is beyond its fast quorum.
-        ComputedSiteCost spread = QuorumDistance.For(Topologies.ProbeSpread())[0];
-        failures.Require(spread.FastShippedRoundTrip > spread.FastQuorumRoundTrip,
-            $"The shipped gather and the fast quorum cost the same {spread.FastShippedRoundTrip}us at spread site 0, so this placement cannot price the gather at all.");
+        //The equality above tells a quorum-paced proposer from one that waits for every acceptor only where the
+        //farthest replica is beyond the fast quorum.
+        Topology spread = Topologies.ProbeSpread();
+        long farthest = QuorumDistance.QuorumRoundTrip(spread, 0, spread.SiteCount);
+        long quorumRadius = QuorumDistance.For(spread)[0].FastQuorumRoundTrip;
+        failures.Require(farthest > quorumRadius,
+            $"The farthest replica and the fast quorum cost the same {farthest}us at spread site 0, so this placement cannot tell the two proposers apart.");
     }
 
 
@@ -444,11 +438,15 @@ internal static class HarnessVectors
         ImmutableArray<ComputedSiteCost> costs = QuorumDistance.For(placement);
         failures.Require(measurements[0].AddedWaitMicroseconds == 0, $"The first writer in the schedule waited {measurements[0].AddedWaitMicroseconds}us rather than sending at once.");
         failures.Require(measurements[1].AddedWaitMicroseconds == baseDelay, $"The second writer in the schedule waited {measurements[1].AddedWaitMicroseconds}us rather than the schedule's {baseDelay}us.");
-        failures.Require(measurements[0].FastWriteReturnedMicroseconds == costs[0].FastShippedRoundTrip, $"The unstaggered writer's fast write returned at {measurements[0].FastWriteReturnedMicroseconds}us against the computed {costs[0].FastShippedRoundTrip}us.");
+        failures.Require(measurements[0].FastWriteReturnedMicroseconds == costs[0].FastQuorumRoundTrip, $"The unstaggered writer's fast write returned at {measurements[0].FastWriteReturnedMicroseconds}us against the computed {costs[0].FastQuorumRoundTrip}us.");
 
-        long staggeredInstant = measurements[1].ArrivalMicroseconds + measurements[1].AddedWaitMicroseconds + measurements[1].FastWriteReturnedMicroseconds;
-        failures.Require(staggeredInstant == baseDelay + costs[1].FastShippedRoundTrip, $"The staggered writer's fast write returned at the instant {staggeredInstant}us against its delay plus the computed {costs[1].FastShippedRoundTrip}us, so the delay never reached the clock.");
-        failures.Require(measurements[1].FastWriteReturnedMicroseconds == costs[1].FastShippedRoundTrip, $"The staggered writer's fast write reads {measurements[1].FastWriteReturnedMicroseconds}us against the computed {costs[1].FastShippedRoundTrip}us, so its own delay is inside a reading measured from its activation.");
+        //The staggered writer runs alone here. Beside the first writer it loses the round, and a write whose
+        //quorum is out of reach returns at the instant that became known rather than at the fast radius.
+        FastWriterMeasurement staggered = FastCasPaxosArm.RunTrial(new FastTrialRequest(
+            placement, 2, [5_000_000, 0], VirtualTimePump.ToTimeSpan(baseDelay), SeedMixer.TrialSeed(61, 0), JitterModel.None, FastCasPaxosArm.DefaultMaxRecoveryAttempts, FastCasPaxosArm.DefaultEventBudget))[1];
+        long staggeredInstant = staggered.ArrivalMicroseconds + staggered.AddedWaitMicroseconds + staggered.FastWriteReturnedMicroseconds;
+        failures.Require(staggeredInstant == baseDelay + costs[1].FastQuorumRoundTrip, $"The staggered writer's fast write returned at the instant {staggeredInstant}us against its delay plus the computed {costs[1].FastQuorumRoundTrip}us, so the delay never reached the clock.");
+        failures.Require(staggered.FastWriteReturnedMicroseconds == costs[1].FastQuorumRoundTrip, $"The staggered writer's fast write reads {staggered.FastWriteReturnedMicroseconds}us against the computed {costs[1].FastQuorumRoundTrip}us, so its own delay is inside a reading measured from its activation.");
 
         //A zero base delay reproduces the unhedged behaviour exactly, which is the shipped schedule's own
         //documented contract and the degenerate case every unhedged row of the grid rests on.
@@ -470,10 +468,10 @@ internal static class HarnessVectors
 
             long fineInstant = fine[1].ArrivalMicroseconds + fine[1].AddedWaitMicroseconds + fine[1].FastWriteReturnedMicroseconds;
             failures.Require(fine[1].AddedWaitMicroseconds == subMillisecond, $"A {subMillisecond}us stagger was reported as {fine[1].AddedWaitMicroseconds}us of added wait.");
-            failures.Require(fineInstant == subMillisecond + coLocatedCosts[1].FastShippedRoundTrip,
-                $"A {subMillisecond}us stagger left the second writer's fast write returning at the instant {fineInstant}us against its delay plus the computed {coLocatedCosts[1].FastShippedRoundTrip}us, so the delay never reached the clock.");
-            failures.Require(fine[1].FastWriteReturnedMicroseconds == coLocatedCosts[1].FastShippedRoundTrip,
-                $"A {subMillisecond}us stagger left the second writer's reading at {fine[1].FastWriteReturnedMicroseconds}us against the computed {coLocatedCosts[1].FastShippedRoundTrip}us, so its own delay is inside a reading measured from its activation.");
+            failures.Require(fineInstant == subMillisecond + coLocatedCosts[1].FastQuorumRoundTrip,
+                $"A {subMillisecond}us stagger left the second writer's fast write returning at the instant {fineInstant}us against its delay plus the computed {coLocatedCosts[1].FastQuorumRoundTrip}us, so the delay never reached the clock.");
+            failures.Require(fine[1].FastWriteReturnedMicroseconds == coLocatedCosts[1].FastQuorumRoundTrip,
+                $"A {subMillisecond}us stagger left the second writer's reading at {fine[1].FastWriteReturnedMicroseconds}us against the computed {coLocatedCosts[1].FastQuorumRoundTrip}us, so its own delay is inside a reading measured from its activation.");
         }
     }
 
@@ -1398,7 +1396,7 @@ internal static class HarnessVectors
             failures.Require(lone.PhasesExecuted == 1, $"{placement.Name} at {replicaCount}: the uncontended Fast CASPaxos read-modify-write executed {lone.PhasesExecuted} phases rather than one.");
             failures.Require(lone.ConflictRounds == 0, $"{placement.Name} at {replicaCount}: a lone Fast CASPaxos writer reported {lone.ConflictRounds} conflict rounds.");
             failures.Require(lone.CommittedValue == "a", $"{placement.Name} at {replicaCount}: the lone Fast CASPaxos writer committed '{lone.CommittedValue}' rather than its own token alone, so its blind round carried something other than its change.");
-            failures.Require(lone.CommitMicroseconds == computed.FastShippedRoundTrip, $"{placement.Name} at {replicaCount}: the simulated Fast CASPaxos read-modify-write took {lone.CommitMicroseconds}us against the computed farthest round trip of {computed.FastShippedRoundTrip}us.");
+            failures.Require(lone.CommitMicroseconds == computed.FastQuorumRoundTrip, $"{placement.Name} at {replicaCount}: the simulated Fast CASPaxos read-modify-write took {lone.CommitMicroseconds}us against the computed fast radius of {computed.FastQuorumRoundTrip}us.");
             failures.Require(fast.FinalValue == "a", $"{placement.Name} at {replicaCount}: the acceptors hold '{fast.FinalValue ?? "nothing"}' after the lone Fast CASPaxos write committed 'a'.");
             failures.Require(fast.Fold.Holds, $"{placement.Name} at {replicaCount}: the uncontended Fast CASPaxos fold broke: {fast.Fold.Reason}");
         }

@@ -29,6 +29,14 @@ internal sealed class ReconciliationLawTests
             GenBucket(2_000_001L),
             static (shared, leftOnly, rightOnly) => (shared, leftOnly, rightOnly));
 
+    /// <summary>Contracts over the eight-byte items of every production checksum width, under any checksum key.</summary>
+    private static Gen<ReconciliationContract> GenContract { get; } =
+        Gen.Select(
+            Gen.Int[ReconciliationContract.MinimumProductionChecksumWidth, 8],
+            Gen.ULong,
+            Gen.ULong,
+            static (checksumWidth, keyLow, keyHigh) => new ReconciliationContract(ReconciliationItemDomain.Structural, 8, checksumWidth, keyLow, keyHigh));
+
 
     [TestMethod]
     public void CombineOfEncodersEqualsEncoderOfTheDifference()
@@ -43,6 +51,58 @@ internal sealed class ReconciliationLawTests
             {
                 Assert.AreEqual(symmetric.ProduceNext(), left.ProduceNext().Combine(right.ProduceNext()));
             }
+        });
+    }
+
+
+    /// <summary>The symbol-wise combination of the streams of two sets that share no item is the stream of their union.</summary>
+    [TestMethod]
+    public void CombineOfDisjointStreamsEqualsTheStreamOfTheUnion()
+    {
+        GenDifference.Sample(sets =>
+        {
+            using ReconciliationEncoder left = Encoder(sets.LeftOnly);
+            using ReconciliationEncoder right = Encoder(sets.RightOnly);
+            using ReconciliationEncoder union = Encoder([.. sets.LeftOnly, .. sets.RightOnly]);
+
+            for(int n = 0; n < K; n++)
+            {
+                ReconciliationSymbol combined = left.ProduceNext().Combine(right.ProduceNext());
+                ReconciliationSymbol expected = union.ProduceNext();
+
+                Assert.AreSequenceEqual(expected.Sum.ToArray(), combined.Sum.ToArray(), $"The sum of symbol {n} is not the union's.");
+                Assert.AreSequenceEqual(expected.Checksum.ToArray(), combined.Checksum.ToArray(), $"The checksum of symbol {n} is not the union's.");
+            }
+        });
+    }
+
+
+    /// <summary>
+    /// Cells a host keeps with the public walk, checksum and fold are the symbols of an encoder over the same set
+    /// at every index below the prefix, and stay so when the host folds a removed and an added item into them.
+    /// </summary>
+    [TestMethod]
+    public void CellsKeptByHandAreTheSymbolsOfAnEncoder()
+    {
+        Gen.Select(GenContract, GenBucket(1L), Gen.Int[0, 999], Gen.Int[1, 64], static (contract, others, offset, prefix) => (contract, others, offset, prefix)).Sample(input =>
+        {
+            byte[] removed = ItemOf(1_000_001L + input.offset);
+            byte[] added = ItemOf(2_000_001L + input.offset);
+            byte[] sums = new byte[input.prefix * input.contract.ItemWidth];
+            byte[] checksums = new byte[input.prefix * input.contract.ChecksumWidth];
+
+            byte[][] before = [.. input.others, removed];
+            foreach(byte[] item in before)
+            {
+                FoldByHand(input.contract, input.prefix, sums, checksums, item);
+            }
+
+            AssertCellsAreTheSymbolsOf(input.contract, input.prefix, before, sums, checksums, "before the update");
+
+            FoldByHand(input.contract, input.prefix, sums, checksums, removed);
+            FoldByHand(input.contract, input.prefix, sums, checksums, added);
+
+            AssertCellsAreTheSymbolsOf(input.contract, input.prefix, [.. input.others, added], sums, checksums, "after the update");
         });
     }
 
@@ -107,7 +167,7 @@ internal sealed class ReconciliationLawTests
             int d = difference.LeftOnly.Length + difference.RightOnly.Length;
             int cap = 100 + (20 * d);
 
-            ReconciliationDecoder decoder = new(Contract, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+            ReconciliationDecoder decoder = new(Contract, ReconciliationTestLimits.MaxAbsorbedSymbols, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
             int absorbed = 0;
             while(!decoder.IsComplete && absorbed < cap)
             {
@@ -141,7 +201,7 @@ internal sealed class ReconciliationLawTests
             ReconciliationEncoder left = Encoder(items);
             ReconciliationEncoder right = Encoder(items);
 
-            ReconciliationDecoder decoder = new(Contract, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+            ReconciliationDecoder decoder = new(Contract, ReconciliationTestLimits.MaxAbsorbedSymbols, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
             decoder.Absorb(left.ProduceNext().Combine(right.ProduceNext()));
 
             Assert.IsTrue(decoder.IsComplete);
@@ -162,7 +222,7 @@ internal sealed class ReconciliationLawTests
             int d = difference.LeftOnly.Length + difference.RightOnly.Length;
             int cap = 100 + (20 * d);
 
-            ReconciliationDecoder decoder = new(Contract, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+            ReconciliationDecoder decoder = new(Contract, ReconciliationTestLimits.MaxAbsorbedSymbols, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
             int absorbed = 0;
             while(!decoder.IsComplete && absorbed < cap)
             {
@@ -206,7 +266,7 @@ internal sealed class ReconciliationLawTests
             int corruptByte = (input.position / cap) % fieldWidth;
             int corruptBit = input.position % 8;
 
-            ReconciliationDecoder decoder = new(Contract, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+            ReconciliationDecoder decoder = new(Contract, ReconciliationTestLimits.MaxAbsorbedSymbols, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
             int absorbed = 0;
             while(!decoder.IsComplete && absorbed < cap)
             {
@@ -292,10 +352,59 @@ internal sealed class ReconciliationLawTests
     }
 
 
-    /// <summary>Creates an encoder seeded with the supplied items.</summary>
-    private static ReconciliationEncoder Encoder(byte[][] items)
+    /// <summary>Folds one item's contribution into the cells below a prefix length, through public members only.</summary>
+    /// <param name="contract">The contract the cells are kept under.</param>
+    /// <param name="prefix">The number of cells.</param>
+    /// <param name="sums">The sum fields of the cells, one after another.</param>
+    /// <param name="checksums">The checksum fields of the cells, one after another.</param>
+    /// <param name="item">The item to add when the set lacks it and to remove when the set holds it.</param>
+    private static void FoldByHand(ReconciliationContract contract, int prefix, Span<byte> sums, Span<byte> checksums, ReadOnlySpan<byte> item)
     {
-        ReconciliationEncoder encoder = new(Contract, ReconciliationInjectivityEnforcement.None, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+        Span<byte> checksum = stackalloc byte[contract.ChecksumWidth];
+        ReconciliationChecksum.Write(ReconciliationChecksum.Compute(contract.ChecksumKeyLow, contract.ChecksumKeyHigh, item), checksum);
+
+        for(ReconciliationWalkPosition position = ReconciliationIndexWalk.Start(item); position.Index < prefix; position = ReconciliationIndexWalk.Next(position))
+        {
+            int index = (int)position.Index;
+            ReconciliationXor.Fold(sums.Slice(index * contract.ItemWidth, contract.ItemWidth), item);
+            ReconciliationXor.Fold(checksums.Slice(index * contract.ChecksumWidth, contract.ChecksumWidth), checksum);
+        }
+    }
+
+
+    /// <summary>Asserts that every cell holds the fields of the symbol a fresh encoder has at its index.</summary>
+    /// <param name="contract">The contract the cells are kept under.</param>
+    /// <param name="prefix">The number of cells.</param>
+    /// <param name="items">The set the encoder is over.</param>
+    /// <param name="sums">The sum fields of the cells, one after another.</param>
+    /// <param name="checksums">The checksum fields of the cells, one after another.</param>
+    /// <param name="moment">When the cells are compared, for the message.</param>
+    private static void AssertCellsAreTheSymbolsOf(ReconciliationContract contract, int prefix, byte[][] items, byte[] sums, byte[] checksums, string moment)
+    {
+        using ReconciliationEncoder encoder = Encoder(items, contract);
+        for(int n = 0; n < prefix; n++)
+        {
+            _ = encoder.ProduceNext();
+        }
+
+        for(int n = 0; n < prefix; n++)
+        {
+            ReconciliationSymbol expected = encoder.SymbolAt(n);
+
+            Assert.AreSequenceEqual(expected.Sum.ToArray(), sums.AsSpan(n * contract.ItemWidth, contract.ItemWidth).ToArray(), $"The sum of cell {n} is not the encoder's {moment}.");
+            Assert.AreSequenceEqual(expected.Checksum.ToArray(), checksums.AsSpan(n * contract.ChecksumWidth, contract.ChecksumWidth).ToArray(), $"The checksum of cell {n} is not the encoder's {moment}.");
+        }
+    }
+
+
+    /// <summary>Creates an encoder under the default contract seeded with the supplied items.</summary>
+    private static ReconciliationEncoder Encoder(byte[][] items) => Encoder(items, Contract);
+
+
+    /// <summary>Creates an encoder under the supplied contract seeded with the supplied items.</summary>
+    private static ReconciliationEncoder Encoder(byte[][] items, ReconciliationContract contract)
+    {
+        ReconciliationEncoder encoder = new(contract, ReconciliationInjectivityEnforcement.None, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
         foreach(byte[] item in items)
         {
             encoder.Add(item);

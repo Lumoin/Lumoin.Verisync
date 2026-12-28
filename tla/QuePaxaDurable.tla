@@ -32,12 +32,10 @@ summary a crash then takes back.
 
 RestoresFromDurableState is the restore itself. A crashed recorder comes back
 at its durable state rather than as a fresh unwritten register. Withdrawing it
-is the library before the recorder had a restore at all: a host persisting
-faithfully and restarting at step zero regardless.
+is a host that persists faithfully and restarts at step zero regardless.
 
 PersistsWholeRegister is what must be durable. The durable state is all four
-register fields rather than the step and the first proposal alone, which is
-what the persistence prose used to name. Withdrawing it keeps the first
+register fields rather than the step and the first proposal alone. Withdrawing it keeps the first
 proposal and loses both aggregates, and the prior aggregate is the one a reply
 carries and a proposer's phase two and phase three decisions read.
 

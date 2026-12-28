@@ -45,8 +45,9 @@ namespace Lumoin.Verisync.Core;
 /// <para>
 /// Sealing REQUIRES a certifying strategy. Consensus-anchored checkpointing is tied to certification-capable
 /// strategies: a container over a non-compacting or not-yet-certifying strategy — one whose context leaves
-/// <see cref="SequenceCrdtContext{TSequence, TValue, TAnchor}.CertifyProjection"/> or
-/// <see cref="SequenceCrdtContext{TSequence, TValue, TAnchor}.Compact"/> null — cannot be sealed at all, and
+/// <see cref="SequenceCrdtContext{TSequence, TValue, TAnchor}.CertifyProjection"/>,
+/// <see cref="SequenceCrdtContext{TSequence, TValue, TAnchor}.Compact"/>, or
+/// <see cref="SequenceCrdtContext{TSequence, TValue, TAnchor}.CausalContext"/> null — cannot be sealed at all, and
 /// <see cref="Seal(CasPaxosRegister{CheckpointCommitment}, Ballot, VectorClock)"/> throws. That is intended: a
 /// consensus anchor that certifies nothing was a footgun (a frontier-less full-snapshot commitment cannot
 /// participate in the monotone refusal rule), so the register carries seal commitments only. A host that wants
@@ -218,6 +219,10 @@ public sealed class CheckpointedSequence<TSequence, TValue, TAnchor>: IEquatable
     /// <param name="live">The donor's full sequence state to adopt wholesale.</param>
     /// <returns>A new container around <paramref name="live"/>.</returns>
     /// <exception cref="ArgumentNullException">Thrown if any argument is <see langword="null"/>.</exception>
+    /// <remarks>
+    /// The container continues from the donor's counters, whatever they are, so the donor has to be one the host
+    /// trusts: a counter near the top of its range leaves no room for further inserts.
+    /// </remarks>
     public static CheckpointedSequence<TSequence, TValue, TAnchor> Adopt(
         SequenceCrdtContext<TSequence, TValue, TAnchor> context,
         CanonicalizeCheckpointDelegate<TValue> canonicalizeCheckpoint,
@@ -250,6 +255,10 @@ public sealed class CheckpointedSequence<TSequence, TValue, TAnchor>: IEquatable
     /// <param name="value">The value to insert.</param>
     /// <param name="replica">The replica performing the edit.</param>
     /// <returns>The new container and the anchor assigned to the inserted element.</returns>
+    /// <remarks>
+    /// The strategy decides an anchor it cannot insert after. The shipped strategies refuse one whose element
+    /// compaction dropped; <see cref="TranslateAnchor"/> gives the nearest retained position to use instead.
+    /// </remarks>
     public (CheckpointedSequence<TSequence, TValue, TAnchor> Sequence, TAnchor InsertedId) InsertAfter(TAnchor after, TValue value, ReplicaId replica)
     {
         (TSequence live, TAnchor id) = Context.InsertAfter(Live, after, value, replica);
@@ -261,10 +270,54 @@ public sealed class CheckpointedSequence<TSequence, TValue, TAnchor>: IEquatable
     /// <summary>Removes the element anchored by <paramref name="anchor"/> from the live sequence.</summary>
     /// <param name="anchor">The anchor of the element to remove.</param>
     /// <param name="replica">The replica performing the edit.</param>
-    /// <returns>The new container.</returns>
+    /// <returns>The new container, whose live sequence is unchanged, causal context included, when the element is already removed.</returns>
+    /// <remarks>
+    /// An anchor read before a seal stays usable after it: the shipped strategies remove an element compaction
+    /// converted into the checkpoint base there, and leave the sequence unchanged for one compaction dropped
+    /// with its remove. They refuse an anchor on <paramref name="replica"/>'s own axis above everything it has
+    /// minted, with an <see cref="ArgumentException"/>, because the remove would hide an insert
+    /// <paramref name="replica"/> has yet to make.
+    /// </remarks>
     public CheckpointedSequence<TSequence, TValue, TAnchor> Remove(TAnchor anchor, ReplicaId replica)
     {
         return WithLive(Context.Remove(Live, anchor, replica));
+    }
+
+
+    /// <summary>
+    /// Removes the element <paramref name="translation"/> names, which is an element only when the translation
+    /// is exact.
+    /// </summary>
+    /// <param name="translation">The answer of <see cref="TranslateAnchor"/> on this container.</param>
+    /// <param name="replica">The replica performing the edit.</param>
+    /// <returns>The new container, or this container when the translation is nearest: the element is gone, so there is nothing to remove.</returns>
+    /// <exception cref="ArgumentNullException">Thrown if <paramref name="translation"/> is <see langword="null"/>.</exception>
+    public CheckpointedSequence<TSequence, TValue, TAnchor> Remove(AnchorTranslation<TAnchor> translation, ReplicaId replica)
+    {
+        ArgumentNullException.ThrowIfNull(translation);
+
+        return translation.IsExact ? Remove(translation.Anchor, replica) : this;
+    }
+
+
+    /// <summary>
+    /// Translates an anchor that may refer to state a seal compacted into its current equivalent in the live
+    /// sequence, saying whether the result names the same element or the nearest retained position.
+    /// </summary>
+    /// <param name="anchor">The possibly stale anchor.</param>
+    /// <returns>
+    /// The translation, or <see langword="null"/> when the anchor is unservable. A strategy that wires no
+    /// <see cref="SequenceCrdtContext{TSequence, TValue, TAnchor}.TranslateAnchor"/> states that its anchors
+    /// survive unchanged, so the anchor itself is the exact answer.
+    /// </returns>
+    /// <exception cref="ArgumentNullException">Thrown if <paramref name="anchor"/> is <see langword="null"/>.</exception>
+    public AnchorTranslation<TAnchor>? TranslateAnchor(TAnchor anchor)
+    {
+        ArgumentNullException.ThrowIfNull(anchor);
+
+        return Context.TranslateAnchor is { } translate
+            ? translate(Live, anchor)
+            : new AnchorTranslation<TAnchor>(anchor, AnchorTranslationKind.Exact);
     }
 
 
@@ -274,13 +327,53 @@ public sealed class CheckpointedSequence<TSequence, TValue, TAnchor>: IEquatable
     /// <param name="other">The container to merge with.</param>
     /// <returns>A new container; neither operand is modified.</returns>
     /// <exception cref="ArgumentNullException">Thrown if <paramref name="other"/> is <see langword="null"/>.</exception>
-    /// <exception cref="InvalidOperationException">Thrown if <paramref name="other"/> operates under a different <see cref="StrategyId"/> — replicas running different strategies silently diverge, so the mismatch fails closed.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// Thrown if <paramref name="other"/> operates under a different <see cref="StrategyId"/> — replicas running
+    /// different strategies silently diverge, so the mismatch fails closed. Also thrown, in either operand order,
+    /// when the operands record different commitments at one ballot: a ballot of the seal register chooses one
+    /// commitment, so an operand is forged or corrupt, and keeping either checkpoint would let merge order choose
+    /// silently. Also thrown, in either operand order, when the operands record commitments at different ballots
+    /// and the frontier at the higher ballot does not dominate or equal the one at the lower ballot.
+    /// </exception>
+    /// <remarks>
+    /// <para>
+    /// The seal register replaces a commitment only with one whose frontier strictly dominates it, so the
+    /// commitments of one register form a chain that ascends with the ballot. The operands' frontiers are held to
+    /// that chain, the rule <see cref="ApplyCommittedSeal(CheckpointCommitment, Ballot)"/> applies, before the live
+    /// sequences merge. An operand that breaks it is forged or corrupt, or its host recorded a commitment of
+    /// another register or at a ballot it was not learned at.
+    /// </para>
+    /// <para>
+    /// Commitments at one ballot are compared whole, frontier and digest. The digest certifies the
+    /// <see cref="Checkpoint"/> content, which is not compared separately: with a canonical encoder that gives
+    /// different checkpoints different bytes, operands with an equal commitment hold the same checkpoint.
+    /// </para>
+    /// <para>
+    /// The strategy's merge accepts every counter in the other live sequence. A host that takes the container from a
+    /// peer first holds that sequence's causal context to a limit with
+    /// <see cref="VectorClock.EnsureAdvanceWithin(VectorClock, long)"/>.
+    /// </para>
+    /// </remarks>
     public CheckpointedSequence<TSequence, TValue, TAnchor> Merge(CheckpointedSequence<TSequence, TValue, TAnchor> other)
     {
         ArgumentNullException.ThrowIfNull(other);
         if(!string.Equals(StrategyId, other.StrategyId, StringComparison.Ordinal))
         {
             throw new InvalidOperationException($"Cannot merge sequences of different strategies: '{StrategyId}' and '{other.StrategyId}'. The strategy is part of the document's replication contract.");
+        }
+
+        if(CheckpointBallot is { } ballot && ballot == other.CheckpointBallot && !Equals(Commitment, other.Commitment))
+        {
+            throw new InvalidOperationException("The operands record different commitments at one ballot; a ballot of the seal register chooses exactly one commitment, so an operand is forged or corrupt.");
+        }
+
+        if(CheckpointBallot is { } mineAt && other.CheckpointBallot is { } theirsAt && mineAt != theirsAt)
+        {
+            (CheckpointedSequence<TSequence, TValue, TAnchor> earlier, CheckpointedSequence<TSequence, TValue, TAnchor> later) = mineAt < theirsAt ? (this, other) : (other, this);
+            if(earlier.DescribeChainBreak(later.Commitment!, later.CheckpointBallot!.Value) is not null)
+            {
+                throw new InvalidOperationException("The operand recorded at the higher ballot has a frontier behind or concurrent to the one recorded at the lower ballot; the commitments of the seal register form a chain, so an operand is forged or corrupt.");
+            }
         }
 
         TSequence mergedLive = Context.Merge(Live, other.Live);
@@ -306,12 +399,15 @@ public sealed class CheckpointedSequence<TSequence, TValue, TAnchor>: IEquatable
     /// <returns>
     /// The container after the seal (compacted and recording the checkpoint when <c>Sealed</c>, otherwise
     /// <c>this</c> unchanged), the register after the change, the change outcome, and whether this sealer's own
-    /// proposal won.
+    /// proposal won and extends the recorded commitment.
     /// </returns>
     /// <exception cref="ArgumentNullException">Thrown if <paramref name="register"/> or <paramref name="stabilityFrontier"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException">Thrown if <paramref name="ballot"/> is the zero ballot, propagated from <see cref="CasPaxosRegister{TValue}.Change(Ballot, ChangeRegisterValueDelegate{TValue})"/>.</exception>
     /// <exception cref="InvalidOperationException">
-    /// Thrown when the strategy does not certify a projection or does not compact, so the container cannot be
-    /// sealed; or, for a strategy that wires an insert-quiescence probe, when THIS member holds inserts
+    /// Thrown when the strategy does not certify a projection, does not compact, or exposes no causal context,
+    /// so the container cannot be sealed; when this member has not observed everything below <paramref name="stabilityFrontier"/> (its causal
+    /// context does not dominate the frontier), so it must catch up before sealing; or, for a strategy that wires
+    /// an insert-quiescence probe, when THIS member holds inserts
     /// <paramref name="stabilityFrontier"/> does not cover — a sufficient local witness that the group is not
     /// insert-quiescent — in which case the seal fails closed before any consensus round. The check is a local
     /// witness only: it cannot see other members' inserts, so group quiescence remains the host's probe-fold
@@ -335,8 +431,15 @@ public sealed class CheckpointedSequence<TSequence, TValue, TAnchor>: IEquatable
     /// each committed frontier strictly dominating its predecessor or repeating it byte-identically.
     /// </para>
     /// <para>
-    /// <c>Sealed</c> is true only when the change was chosen AND the chosen value equals this sealer's own
-    /// proposal. When it is false — a quorum failure or a competing commitment won — the container is returned
+    /// <c>Sealed</c> is true only when the change was chosen, the chosen value equals this sealer's own
+    /// proposal, and it extends the commitment this container has recorded: its frontier is not behind or
+    /// concurrent to the recorded one, and a later frontier comes with a higher ballot, the rule
+    /// <see cref="ApplyCommittedSeal(CheckpointCommitment, Ballot)"/> applies. A <c>Sealed</c> that is false
+    /// although <c>Outcome</c> chose this sealer's proposal says that <paramref name="register"/> has not held
+    /// this document's commitments, so the host supplies the register that has.
+    /// </para>
+    /// <para>
+    /// When it is false — a quorum failure or a competing commitment won — the container is returned
     /// UNCHANGED (the abort-on-lose): the host merges digests, recomputes at a frontier that dominates the chosen
     /// one (readable off <c>Outcome.Value.Frontier</c> when chosen), and retries. Every successful commit
     /// strictly ascends the chain, so competing sealers ON THE COMMITTED GENERATION with fresh group-wide digests
@@ -362,9 +465,16 @@ public sealed class CheckpointedSequence<TSequence, TValue, TAnchor>: IEquatable
     {
         ArgumentNullException.ThrowIfNull(register);
         ArgumentNullException.ThrowIfNull(stabilityFrontier);
-        if(Context.CertifyProjection is null || Context.Compact is null)
+        if(Context.CertifyProjection is null || Context.Compact is null || Context.CausalContext is not { } causalContext)
         {
-            throw new InvalidOperationException("The strategy does not certify a projection, so it cannot seal.");
+            throw new InvalidOperationException("The strategy does not certify a projection, does not compact, or exposes no causal context, so it cannot seal.");
+        }
+
+        //A projection over a state that has not observed the whole frontier omits elements the frontier
+        //names, so its digest must never be proposed.
+        if(causalContext(Live).Compare(stabilityFrontier) is Causality.Before or Causality.Concurrent)
+        {
+            throw new InvalidOperationException("A sealer must have observed everything below the frontier it seals: this member's causal context does not dominate the frontier, so it must catch up before sealing.");
         }
 
         //Insert-quiescence probe, before any projection, compaction, or consensus round: a probe-wiring
@@ -412,8 +522,10 @@ public sealed class CheckpointedSequence<TSequence, TValue, TAnchor>: IEquatable
                 return recovered;
             });
 
+        //The register alone keeps the committed line a chain, and it is the caller's to supply: one that never held
+        //this document's commitments chooses whatever it is given.
         bool isSealed = outcome.IsChosen && proposal.Equals(outcome.Value);
-        if(!isSealed)
+        if(!isSealed || DescribeChainBreak(proposal, ballot) is not null)
         {
             return (this, nextRegister, outcome, false);
         }
@@ -425,9 +537,55 @@ public sealed class CheckpointedSequence<TSequence, TValue, TAnchor>: IEquatable
             compactedLive,
             projection,
             proposal,
-            ballot);
+            HighestBallot(ballot));
 
         return (compacted, nextRegister, outcome, true);
+    }
+
+
+    /// <summary>
+    /// Says why recording a commitment learned at a ballot would break the chain this container has recorded, or
+    /// returns <see langword="null"/> when it extends or repeats the recorded one.
+    /// </summary>
+    /// <param name="learned">The commitment the register chose.</param>
+    /// <param name="ballot">The ballot it was learned at.</param>
+    /// <returns>The reason, or <see langword="null"/>.</returns>
+    private string? DescribeChainBreak(CheckpointCommitment learned, Ballot ballot)
+    {
+        if(Commitment is not { } prior || CheckpointBallot is not { } priorBallot)
+        {
+            return null;
+        }
+
+        //A stale commitment's digest can coincide with this member's projection at the earlier frontier, so the
+        //frontier order decides, not the digest.
+        Causality chainOrder = learned.Frontier.Compare(prior.Frontier);
+        if(chainOrder is Causality.Before or Causality.Concurrent)
+        {
+            return "The committed seal sits behind or concurrent to the commitment this container already recorded; committed seals apply in chain order.";
+        }
+
+        //A register chooses a later commitment only above every ballot that carried the earlier one, and Merge
+        //keeps the checkpoint of the higher ballot, so a later commitment under a ballot that does not rise would
+        //let a merge restore the earlier checkpoint.
+        if(chainOrder == Causality.After && ballot <= priorBallot)
+        {
+            return "The committed seal's frontier is above the recorded commitment's, but the ballot it was learned at is not; the pair is misaligned.";
+        }
+
+        return null;
+    }
+
+
+    /// <summary>
+    /// The higher of a ballot and the recorded checkpoint's, which a repeat of the recorded commitment learned at
+    /// an earlier ballot leaves standing.
+    /// </summary>
+    /// <param name="ballot">The ballot a commitment was learned at.</param>
+    /// <returns>The ballot to record.</returns>
+    private Ballot HighestBallot(Ballot ballot)
+    {
+        return CheckpointBallot is { } prior && prior > ballot ? prior : ballot;
     }
 
 
@@ -441,8 +599,10 @@ public sealed class CheckpointedSequence<TSequence, TValue, TAnchor>: IEquatable
     /// <param name="ballot">The ballot the commitment was learned at, kept so <see cref="Merge(CheckpointedSequence{TSequence, TValue, TAnchor})"/>'s higher-ballot checkpoint retention stays meaningful.</param>
     /// <returns>The container compacted at the committed frontier, recording the checkpoint and commitment.</returns>
     /// <exception cref="ArgumentNullException">Thrown if <paramref name="committed"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException">Thrown if <paramref name="ballot"/> is the zero ballot, which names no round a commitment could have been learned at.</exception>
     /// <exception cref="InvalidOperationException">
-    /// Thrown when the strategy does not certify a projection or does not compact; when this member has not yet
+    /// Thrown when the strategy does not certify a projection, does not compact, or exposes no causal context;
+    /// when a commitment above the recorded one comes with a ballot that is not; when this member has not yet
     /// observed everything below the committed frontier and must catch up before applying (its causal context
     /// does not dominate the committed frontier); when <paramref name="committed"/> sits behind or concurrent to
     /// a commitment this container already recorded (committed seals apply in chain order, so a stale earlier
@@ -470,26 +630,24 @@ public sealed class CheckpointedSequence<TSequence, TValue, TAnchor>: IEquatable
     public CheckpointedSequence<TSequence, TValue, TAnchor> ApplyCommittedSeal(CheckpointCommitment committed, Ballot ballot)
     {
         ArgumentNullException.ThrowIfNull(committed);
-        if(Context.CertifyProjection is null || Context.Compact is null)
+        if(ballot.IsZero)
         {
-            throw new InvalidOperationException("The strategy does not certify a projection, so it cannot seal.");
+            throw new ArgumentException("A commitment is learned at a ballot of a real round, and the zero ballot names none.", nameof(ballot));
         }
 
-        if(Context.CausalContext is { } causalContext)
+        if(Context.CertifyProjection is null || Context.Compact is null || Context.CausalContext is not { } causalContext)
         {
-            Causality order = causalContext(Live).Compare(committed.Frontier);
-            if(order is Causality.Before or Causality.Concurrent)
-            {
-                throw new InvalidOperationException("This member has not yet observed everything below the committed frontier and must catch up before applying the committed seal.");
-            }
+            throw new InvalidOperationException("The strategy does not certify a projection, does not compact, or exposes no causal context, so it cannot apply a seal.");
         }
 
-        //Chain order: a commitment behind or concurrent to the one already recorded is a stale seal. Its
-        //digest can coincide with this member's projection at that earlier frontier, so the digest check
-        //alone would silently regress the recorded commitment — reject it by frontier order instead.
-        if(Commitment is { } prior && committed.Frontier.Compare(prior.Frontier) is Causality.Before or Causality.Concurrent)
+        if(causalContext(Live).Compare(committed.Frontier) is Causality.Before or Causality.Concurrent)
         {
-            throw new InvalidOperationException("The committed seal sits behind or concurrent to the commitment this container already recorded; committed seals apply in chain order.");
+            throw new InvalidOperationException("This member has not yet observed everything below the committed frontier and must catch up before applying the committed seal.");
+        }
+
+        if(DescribeChainBreak(committed, ballot) is { } chainBreak)
+        {
+            throw new InvalidOperationException(chainBreak);
         }
 
         ImmutableArray<SequenceCheckpointEntry<TValue>> projection = Context.CertifyProjection(Live, committed.Frontier);
@@ -516,7 +674,7 @@ public sealed class CheckpointedSequence<TSequence, TValue, TAnchor>: IEquatable
             Context.Compact(Live, committed.Frontier, projection),
             projection,
             committed,
-            ballot);
+            HighestBallot(ballot));
     }
 
 

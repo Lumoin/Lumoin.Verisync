@@ -91,7 +91,7 @@ public sealed class HedgedFastWriter<TValue>
     /// <param name="cancellationToken">The cancellation token.</param>
     /// <param name="next">An optional fast ballot to piggyback on the accept, establishing the next fast round.</param>
     /// <returns>Whether the writer activated, the delay it waited, and the fast-write result when it did.</returns>
-    /// <exception cref="ArgumentException">Thrown if <paramref name="fastBallot"/> is not a fast ballot.</exception>
+    /// <exception cref="ArgumentException">Thrown, before the delay starts, if <paramref name="fastBallot"/> is not a fast ballot or is <see cref="FastBallot.Zero"/>.</exception>
     /// <remarks>
     /// The replica first in the schedule has a zero delay and never stands down: it sends immediately and is
     /// the writer the others are hedging behind. A writer whose outcome reports it did not activate has sent
@@ -102,6 +102,11 @@ public sealed class HedgedFastWriter<TValue>
         if(!fastBallot.IsFast)
         {
             throw new ArgumentException("A fast write requires a fast ballot.", nameof(fastBallot));
+        }
+
+        if(fastBallot.IsZero)
+        {
+            throw new ArgumentException("A fast write requires a ballot of a real round, and the zero ballot records that nothing was accepted.", nameof(fastBallot));
         }
 
         TimeSpan delay = Delay;

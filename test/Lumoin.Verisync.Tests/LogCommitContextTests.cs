@@ -6,6 +6,10 @@ namespace Lumoin.Verisync.Tests;
 [TestClass]
 internal sealed class LogCommitContextTests
 {
+    /// <summary>The test context supplying cancellation.</summary>
+    public TestContext TestContext { get; set; } = null!;
+
+
     [TestMethod]
     public async Task DelegatesDriveAOneStepCommit()
     {
@@ -35,18 +39,18 @@ internal sealed class LogCommitContextTests
         LogEntryClassification classification = context.Classify(entry);
         Assert.AreEqual(LogEntryClassification.Update, classification);
 
-        string? integrityError = await context.VerifyChainIntegrity(entry, null, CancellationToken.None).ConfigureAwait(false);
+        string? integrityError = await context.VerifyChainIntegrity(entry, null, TestContext.CancellationToken).ConfigureAwait(false);
         Assert.IsNull(integrityError);
 
-        string? proofError = await context.ValidateProof(entry, state, context.ValidationContext, CancellationToken.None).ConfigureAwait(false);
+        string? proofError = await context.ValidateProof(entry, state, context.ValidationContext, TestContext.CancellationToken).ConfigureAwait(false);
         Assert.IsNull(proofError);
 
-        (LogState<string> newState, string? applyError) = await context.Apply(classification, state, entry, CancellationToken.None).ConfigureAwait(false);
+        (LogState<string> newState, string? applyError) = await context.Apply(classification, state, entry, TestContext.CancellationToken).ConfigureAwait(false);
         Assert.IsNull(applyError);
         Assert.IsInstanceOfType<ActiveLogState<string>>(newState);
         Assert.AreEqual("write-a", ((ActiveLogState<string>)newState).Value);
 
-        string accumulator = await context.FoldStep(entry, "genesis", CancellationToken.None).ConfigureAwait(false);
+        string accumulator = await context.FoldStep(entry, "genesis", TestContext.CancellationToken).ConfigureAwait(false);
         Assert.AreEqual("genesis:write-a", accumulator);
 
         Assert.AreSame(clock, context.TimeProvider);
@@ -79,7 +83,7 @@ internal sealed class LogCommitContextTests
             Proofs = ["bad-signature"]
         };
 
-        string? proofError = await context.ValidateProof(entry, new EmptyLogState<string>(), context.ValidationContext, CancellationToken.None).ConfigureAwait(false);
+        string? proofError = await context.ValidateProof(entry, new EmptyLogState<string>(), context.ValidationContext, TestContext.CancellationToken).ConfigureAwait(false);
 
         Assert.AreEqual("invalid signature", proofError);
     }

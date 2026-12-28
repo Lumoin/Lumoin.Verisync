@@ -11,7 +11,8 @@ namespace Lumoin.Verisync.Core;
 /// <remarks>
 /// The two mean nothing apart. A lane number without the version it counts within cannot say whether it is
 /// still unused, which is what keeps one proposal key to one value: a second proposal at one version needs a
-/// second lane, and a version nothing has proposed at starts again at zero.
+/// second lane, and a version nothing has proposed at starts again at zero. The count is held in memory by one
+/// register instance, so it is unique only within that instance's <see cref="ProposerEpoch"/>.
 /// </remarks>
 [DebuggerDisplay("{DebuggerDisplay,nq}")]
 public readonly record struct LaneAllocation(RegisterVersion Version, int NextLane)

@@ -41,6 +41,13 @@ public sealed class OrSet<T>: IEquatable<OrSet<T>>
     public IReadOnlyCollection<T> Elements => Entries.Values;
 
 
+    /// <summary>
+    /// The causal context: every event this set has observed. A host measures a peer's set against it with
+    /// <see cref="VectorClock.EnsureAdvanceWithin(VectorClock, long)"/> before merging the two.
+    /// </summary>
+    public VectorClock CausalContext => Entries.Context;
+
+
     /// <summary>Whether <paramref name="element"/> is currently in the set.</summary>
     /// <param name="element">The element to test for.</param>
     /// <returns><see langword="true"/> if the element is present; otherwise <see langword="false"/>.</returns>
@@ -77,6 +84,16 @@ public sealed class OrSet<T>: IEquatable<OrSet<T>>
     /// <param name="other">The set to merge with.</param>
     /// <returns>A new <see cref="OrSet{T}"/>; neither operand is modified.</returns>
     /// <exception cref="ArgumentNullException">Thrown if <paramref name="other"/> is <see langword="null"/>.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// Thrown, in either operand order, when the operands carry different elements under one dot, which is forged
+    /// state or one replica identity minted from two diverged states.
+    /// </exception>
+    /// <remarks>
+    /// The merge accepts every counter in <paramref name="other"/>. A host that takes the set from a peer first
+    /// holds its <see cref="CausalContext"/> to a limit with
+    /// <see cref="VectorClock.EnsureAdvanceWithin(VectorClock, long)"/>. Elements are compared with
+    /// <see cref="EqualityComparer{T}.Default"/>, so <typeparamref name="T"/> must carry value equality.
+    /// </remarks>
     public OrSet<T> Merge(OrSet<T> other)
     {
         ArgumentNullException.ThrowIfNull(other);

@@ -13,8 +13,9 @@ namespace Lumoin.Verisync.Tests;
 /// <see cref="DottedVersionVectorSet{T}"/> projected once into the reconciliation items, with the classifier
 /// and the apply, drop, and merge hooks the session drives. It reproduces
 /// <see cref="DottedVersionVectorSet{T}.Merge(DottedVersionVectorSet{T})"/> by manipulating the set's state
-/// directly and rebuilding with <see cref="DottedVersionVectorSet{T}.FromState"/>, folding the peer context
-/// together with every insert so the merged context dominates every retained dot. It is shared by the
+/// directly and rebuilding with <see cref="DottedVersionVectorSet{T}.FromState"/>, folding with every insert
+/// exactly the context the session hands over, so a context that did not dominate an inserted dot would be
+/// rejected there. It is shared by the
 /// in-process law tests (<see cref="RemoveAwareReconciliationLawTests"/>) and the serialized-socket
 /// integration test (<see cref="RemoveAwareReconciliationSocketTests"/>): the host logic is identical, only
 /// the transport differs.
@@ -25,21 +26,10 @@ internal sealed class RemoveAwareReconciliationHost
 
     private DottedReconciliationProjection<string> Projection { get; }
 
-    /// <summary>
-    /// The replica's causal context at session start, the baseline the apply rule classifies a received dot
-    /// against: a fetched dot the pinned context already covers is a local tombstone, not a fresh add.
-    /// </summary>
-    /// <remarks>
-    /// The running Current.Context cannot serve this — the applies fold the peer context as the session runs,
-    /// so a read of Current.Context would classify against a moving baseline instead of the exchange-start one.
-    /// </remarks>
-    private VectorClock PinnedContext { get; }
-
 
     public RemoveAwareReconciliationHost(DottedVersionVectorSet<string> start)
     {
         Current = start;
-        PinnedContext = start.Context;
         Projection = new DottedReconciliationProjection<string>(start.ToState(), Contract, Digest, Canonicalize, BaseMemoryPool.Shared);
     }
 
@@ -66,14 +56,14 @@ internal sealed class RemoveAwareReconciliationHost
     /// <remarks>
     /// A decoded item held here is a present-here, absent-there dot: covered by the peer context means the peer
     /// observed and removed it, so it is a local drop; otherwise it is pushed for the peer to add. A decoded
-    /// item not held here is fetched; the fetch answer carries the dot.
+    /// item not held here is fetched; the fetch answer carries the dot. No value is read here.
     /// </remarks>
-    public ReconciliationDifferenceResolution<DottedEntry<string>> ResolveDifference(IReadOnlyList<ReadOnlyMemory<byte>> decodedItems, VectorClockState peerContext)
+    public ReconciliationDifferenceResolution ResolveDifference(IReadOnlyList<ReadOnlyMemory<byte>> decodedItems, VectorClockState peerContext)
     {
         VectorClock peer = VectorClock.FromState(peerContext);
 
         ImmutableArray<ReadOnlyMemory<byte>>.Builder fetch = ImmutableArray.CreateBuilder<ReadOnlyMemory<byte>>();
-        ImmutableArray<ReconciliationElementEntry<DottedEntry<string>>>.Builder push = ImmutableArray.CreateBuilder<ReconciliationElementEntry<DottedEntry<string>>>();
+        ImmutableArray<ReadOnlyMemory<byte>>.Builder push = ImmutableArray.CreateBuilder<ReadOnlyMemory<byte>>();
         ImmutableArray<DotState>.Builder localDrops = ImmutableArray.CreateBuilder<DotState>();
 
         foreach(ReadOnlyMemory<byte> item in decodedItems)
@@ -86,7 +76,7 @@ internal sealed class RemoveAwareReconciliationHost
                 }
                 else
                 {
-                    push.Add(new ReconciliationElementEntry<DottedEntry<string>>(item, entry));
+                    push.Add(item);
                 }
             }
             else
@@ -95,23 +85,23 @@ internal sealed class RemoveAwareReconciliationHost
             }
         }
 
-        return new ReconciliationDifferenceResolution<DottedEntry<string>>(fetch.ToImmutable(), push.ToImmutable(), localDrops.ToImmutable());
+        return new ReconciliationDifferenceResolution(fetch.ToImmutable(), push.ToImmutable(), localDrops.ToImmutable());
     }
 
 
     /// <summary>
-    /// The responder serves a fetch with elements only: it holds every requested item, so each resolves to its
-    /// dotted entry and no drop arises.
+    /// Reads the entries of one part of an answer or a push. The session asks only for items this side holds, so each
+    /// resolves to its dotted entry.
     /// </summary>
-    [SuppressMessage("Performance", "CA1859", Justification = "ServeFetch is a ServeReconciliationFetchDelegate target, so its return type must be the delegate's IReadOnlyList rather than the concrete List.")]
-    public IReadOnlyList<ReconciliationElementEntry<DottedEntry<string>>> ServeFetch(IReadOnlyList<ReadOnlyMemory<byte>> items)
+    [SuppressMessage("Performance", "CA1859", Justification = "ReadEntries is a ReadReconciliationEntriesDelegate target, so its return type must be the delegate's IReadOnlyList rather than the concrete List.")]
+    public IReadOnlyList<ReconciliationElementEntry<DottedEntry<string>>> ReadEntries(IReadOnlyList<ReadOnlyMemory<byte>> items)
     {
         var entries = new List<ReconciliationElementEntry<DottedEntry<string>>>(items.Count);
         foreach(ReadOnlyMemory<byte> item in items)
         {
             if(!Projection.TryResolve(item, out DottedEntry<string>? entry))
             {
-                throw new InvalidOperationException("The responder was asked to serve an item it does not hold.");
+                throw new InvalidOperationException("The host was asked to read an item it does not hold.");
             }
 
             entries.Add(new ReconciliationElementEntry<DottedEntry<string>>(item, entry));
@@ -121,47 +111,42 @@ internal sealed class RemoveAwareReconciliationHost
     }
 
 
-    /// <summary>
-    /// The uniform apply rule.
-    /// </summary>
-    /// <remarks>
-    /// Each received entry the local pre-fold context already covers is a local tombstone returned as a
-    /// push-drop and not added; the rest are added under their exact dots. The peer context is folded together
-    /// with the inserts so the merged context dominates every retained dot.
-    /// </remarks>
-    public ValueTask<ImmutableArray<DotState>> ApplyElements(IReadOnlyList<ReconciliationElementEntry<DottedEntry<string>>> entries, VectorClockState peerContext, CancellationToken cancellationToken)
+    /// <summary>Reads the dot of a held item, or null when the projection does not hold it.</summary>
+    /// <param name="item">The item.</param>
+    /// <returns>The dot of the item's entry, or <see langword="null"/>.</returns>
+    public DotState? ReadItemDot(ReadOnlyMemory<byte> item)
     {
-        VectorClock peer = VectorClock.FromState(peerContext);
+        return Projection.TryResolve(item, out DottedEntry<string>? entry) ? ReadDot(entry) : null;
+    }
 
-        ImmutableArray<DotState>.Builder pushDrops = ImmutableArray.CreateBuilder<DotState>();
-        var additions = new List<DottedEntry<string>>(entries.Count);
-        foreach(ReconciliationElementEntry<DottedEntry<string>> entry in entries)
-        {
-            DottedEntry<string> dotted = entry.Element;
-            if(ContextCovers(PinnedContext, dotted))
-            {
-                pushDrops.Add(new DotState(dotted.Replica, dotted.Counter));
-            }
-            else
-            {
-                additions.Add(dotted);
-            }
-        }
 
-        Current = RebuildWithAdditions(additions, peer);
-
-        return new ValueTask<ImmutableArray<DotState>>(pushDrops.ToImmutable());
+    /// <summary>Reads the dot of an entry.</summary>
+    /// <param name="entry">The entry.</param>
+    /// <returns>The entry's replica and counter.</returns>
+    public static DotState ReadDot(DottedEntry<string> entry)
+    {
+        return new DotState(entry.Replica, entry.Counter);
     }
 
 
     /// <summary>
-    /// Drops each present entry a dot names, keeps the rest, and folds the peer context so the merged context
-    /// dominates the dropped dot — the removed entry never resurrects.
+    /// Adds every entry under its exact dot and folds the context the session computed for them in the same step.
     /// </summary>
-    public ValueTask ApplyDrops(IReadOnlyList<DotState> dots, VectorClockState peerContext, CancellationToken cancellationToken)
+    public ValueTask ApplyElements(IReadOnlyList<ReconciliationElementEntry<DottedEntry<string>>> entries, VectorClockState foldContext, CancellationToken cancellationToken)
     {
-        VectorClock peer = VectorClock.FromState(peerContext);
-        var toDrop = new HashSet<(string Replica, int Counter)>();
+        Current = RebuildWithAdditions([.. entries.Select(entry => entry.Element)], VectorClock.FromState(foldContext));
+
+        return ValueTask.CompletedTask;
+    }
+
+
+    /// <summary>
+    /// Drops each present entry a dot names and keeps the rest. The context stays, and it already covers every dropped
+    /// dot, so the removed entry never resurrects.
+    /// </summary>
+    public ValueTask ApplyDrops(IReadOnlyList<DotState> dots, CancellationToken cancellationToken)
+    {
+        var toDrop = new HashSet<(string Replica, long Counter)>();
         foreach(DotState dot in dots)
         {
             toDrop.Add((Convert.ToHexString(dot.Replica.AsSpan()), dot.Counter));
@@ -177,16 +162,14 @@ internal sealed class RemoveAwareReconciliationHost
             }
         }
 
-        VectorClock mergedContext = Current.Context.Merge(peer);
-        Current = DottedVersionVectorSet<string>.FromState(new DottedVersionVectorSetState<string>(mergedContext.ToState(), retained.ToImmutable()));
+        Current = DottedVersionVectorSet<string>.FromState(new DottedVersionVectorSetState<string>(state.Context, retained.ToImmutable()));
 
         return ValueTask.CompletedTask;
     }
 
 
     /// <summary>
-    /// The terminal fold for the paths where no apply ran: the context advances to the merged context while the
-    /// entries stay as they are.
+    /// Folds the peer's whole context: the context advances to the merged context while the entries stay as they are.
     /// </summary>
     public ValueTask MergeContext(VectorClockState peerContext, CancellationToken cancellationToken)
     {
@@ -204,9 +187,8 @@ internal sealed class RemoveAwareReconciliationHost
     /// merged context.
     /// </summary>
     /// <remarks>
-    /// The added dots come from the peer whose context dominates them and the retained dots are dominated by
-    /// the local context, so the merged context dominates every retained dot — the reconstruction invariant
-    /// FromState enforces.
+    /// The folded context dominates the added dots and the local context the retained ones, so the merged context
+    /// dominates every dot — the reconstruction invariant FromState enforces.
     /// </remarks>
     private DottedVersionVectorSet<string> RebuildWithAdditions(List<DottedEntry<string>> additions, VectorClock peer)
     {

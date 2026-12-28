@@ -36,6 +36,32 @@ internal sealed class ReconciliationDropTests
 
 
     [TestMethod]
+    public void ADuplicateDotThatIsNeitherFirstNorAdjacentIsRejected()
+    {
+        //The repeated dot sits over its own buffer, so only the replica bytes identify it.
+        ImmutableArray<DotState> dots =
+        [
+            new DotState(ReplicaBytes(1), 1),
+            new DotState(ReplicaBytes(2), 2),
+            new DotState(ReplicaBytes(3), 3),
+            new DotState(ReplicaBytes(2), 2),
+            new DotState(ReplicaBytes(4), 4)
+        ];
+
+        Assert.ThrowsExactly<ArgumentException>(() => new ReconciliationDrop(dots));
+    }
+
+
+    [TestMethod]
+    public void FiftyThousandDistinctDotsAreAccepted()
+    {
+        ReconciliationDrop drop = new([.. Enumerable.Range(1, 50_000).Select(counter => new DotState(ReplicaBytes(1), counter))]);
+
+        Assert.HasCount(50_000, drop.Dots);
+    }
+
+
+    [TestMethod]
     public void ValidDropExposesItsDots()
     {
         DotState first = new(ReplicaBytes(1), 1);

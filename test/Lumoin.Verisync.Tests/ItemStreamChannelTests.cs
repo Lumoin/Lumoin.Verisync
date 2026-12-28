@@ -58,7 +58,7 @@ internal sealed class ItemStreamChannelTests
         using BaseMemoryPool pool = new();
 
         Pipe pipe = new();
-        MessageChannelWriter<IReadOnlyList<byte[]>> writer = new(pipe.Writer, SerializeBlobs);
+        MessageChannelWriter<IReadOnlyList<byte[]>> writer = new(pipe.Writer, SerializeBlobs, BaseMemoryPool.Shared);
         ItemStreamChannelReader<Blob> reader = new(pipe.Reader, DecodeBlob, pool, MinimumItemByteLength);
 
         await writer.WriteAsync(items, TestContext.CancellationToken).ConfigureAwait(false);
@@ -81,7 +81,7 @@ internal sealed class ItemStreamChannelTests
         using BaseMemoryPool pool = new();
 
         Pipe pipe = new();
-        MessageChannelWriter<IReadOnlyList<byte[]>> writer = new(pipe.Writer, SerializeBlobs);
+        MessageChannelWriter<IReadOnlyList<byte[]>> writer = new(pipe.Writer, SerializeBlobs, BaseMemoryPool.Shared);
         ItemStreamChannelReader<Blob> reader = new(pipe.Reader, DecodeBlob, pool, MinimumItemByteLength);
 
         await writer.WriteAsync(first, TestContext.CancellationToken).ConfigureAwait(false);
@@ -102,7 +102,7 @@ internal sealed class ItemStreamChannelTests
         using BaseMemoryPool pool = new();
 
         Pipe pipe = new();
-        MessageChannelWriter<IReadOnlyList<byte[]>> writer = new(pipe.Writer, SerializeBlobs);
+        MessageChannelWriter<IReadOnlyList<byte[]>> writer = new(pipe.Writer, SerializeBlobs, BaseMemoryPool.Shared);
         ItemStreamChannelReader<Blob> reader = new(pipe.Reader, DecodeBlob, pool, MinimumItemByteLength);
 
         await writer.WriteAsync([], TestContext.CancellationToken).ConfigureAwait(false);
@@ -143,6 +143,7 @@ internal sealed class ItemStreamChannelTests
         using BaseMemoryPool pool = new();
         Pipe pipe = new();
         ItemStreamChannelReader<Blob> reader = new(pipe.Reader, DecodeBlob, pool, MinimumItemByteLength);
+        await pipe.Writer.CompleteAsync().ConfigureAwait(false);
 
         await Assert.ThrowsExactlyAsync<ArgumentNullException>(() => reader.ReadAllAsync(null!, TestContext.CancellationToken).AsTask()).ConfigureAwait(false);
     }
@@ -161,7 +162,8 @@ internal sealed class ItemStreamChannelTests
         await WriteRawFrame(pipe.Writer, [0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00]).ConfigureAwait(false);
         await pipe.Writer.CompleteAsync().ConfigureAwait(false);
 
-        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => ReadAllItems(reader)).ConfigureAwait(false);
+        PeerProtocolException exception = await Assert.ThrowsExactlyAsync<PeerProtocolException>(() => ReadAllItems(reader)).ConfigureAwait(false);
+        Assert.AreEqual(PeerProtocolViolation.MalformedItemStreamFrame, exception.Violation);
     }
 
 
@@ -178,7 +180,8 @@ internal sealed class ItemStreamChannelTests
         await WriteRawFrame(pipe.Writer, [0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0xAB]).ConfigureAwait(false);
         await pipe.Writer.CompleteAsync().ConfigureAwait(false);
 
-        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => ReadAllItems(reader)).ConfigureAwait(false);
+        PeerProtocolException exception = await Assert.ThrowsExactlyAsync<PeerProtocolException>(() => ReadAllItems(reader)).ConfigureAwait(false);
+        Assert.AreEqual(PeerProtocolViolation.MalformedItemStreamFrame, exception.Violation);
     }
 
 
@@ -196,7 +199,8 @@ internal sealed class ItemStreamChannelTests
         await WriteRawFrame(pipe.Writer, payload).ConfigureAwait(false);
         await pipe.Writer.CompleteAsync().ConfigureAwait(false);
 
-        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => ReadAllItems(reader)).ConfigureAwait(false);
+        PeerProtocolException exception = await Assert.ThrowsExactlyAsync<PeerProtocolException>(() => ReadAllItems(reader)).ConfigureAwait(false);
+        Assert.AreEqual(PeerProtocolViolation.MalformedItemStreamFrame, exception.Violation);
     }
 
 
@@ -216,7 +220,8 @@ internal sealed class ItemStreamChannelTests
         await pipe.Writer.FlushAsync(TestContext.CancellationToken).ConfigureAwait(false);
         await pipe.Writer.CompleteAsync().ConfigureAwait(false);
 
-        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => ReadAllItems(reader)).ConfigureAwait(false);
+        PeerProtocolException exception = await Assert.ThrowsExactlyAsync<PeerProtocolException>(() => ReadAllItems(reader)).ConfigureAwait(false);
+        Assert.AreEqual(PeerProtocolViolation.TornFrame, exception.Violation);
     }
 
 
@@ -235,7 +240,7 @@ internal sealed class ItemStreamChannelTests
         using BaseMemoryPool pool = new();
 
         Pipe pipe = new();
-        MessageChannelWriter<IReadOnlyList<byte[]>> writer = new(pipe.Writer, SerializeBlobs, padding: padding);
+        MessageChannelWriter<IReadOnlyList<byte[]>> writer = new(pipe.Writer, SerializeBlobs, BaseMemoryPool.Shared, padding: padding);
         ItemStreamChannelReader<Blob> reader = new(pipe.Reader, DecodeBlob, pool, MinimumItemByteLength, padding: padding);
 
         await writer.WriteAsync(items, TestContext.CancellationToken).ConfigureAwait(false);
@@ -269,7 +274,7 @@ internal sealed class ItemStreamChannelTests
             using BaseMemoryPool pool = new();
 
             Pipe pipe = new();
-            MessageChannelWriter<IReadOnlyList<byte[]>> writer = new(pipe.Writer, SerializeBlobs);
+            MessageChannelWriter<IReadOnlyList<byte[]>> writer = new(pipe.Writer, SerializeBlobs, BaseMemoryPool.Shared);
             ItemStreamChannelReader<Blob> reader = new(pipe.Reader, DecodeBlob, pool, MinimumItemByteLength);
 
             await writer.WriteAsync(items, TestContext.CancellationToken).ConfigureAwait(false);
@@ -304,7 +309,7 @@ internal sealed class ItemStreamChannelTests
             using BaseMemoryPool pool = new();
 
             Pipe pipe = new();
-            MessageChannelWriter<IReadOnlyList<byte[]>> writer = new(pipe.Writer, SerializeBlobs);
+            MessageChannelWriter<IReadOnlyList<byte[]>> writer = new(pipe.Writer, SerializeBlobs, BaseMemoryPool.Shared);
             ItemStreamChannelReader<Blob> reader = new(pipe.Reader, DecodeBlob, pool, MinimumItemByteLength);
 
             await writer.WriteAsync(items, TestContext.CancellationToken).ConfigureAwait(false);
@@ -347,7 +352,7 @@ internal sealed class ItemStreamChannelTests
         using BaseMemoryPool pool = new();
 
         Pipe pipe = new();
-        MessageChannelWriter<IReadOnlyList<byte[]>> writer = new(pipe.Writer, SerializeBlobs);
+        MessageChannelWriter<IReadOnlyList<byte[]>> writer = new(pipe.Writer, SerializeBlobs, BaseMemoryPool.Shared);
         ItemStreamChannelReader<Blob> reader = new(pipe.Reader, DecodeBlob, pool, MinimumItemByteLength);
 
         await writer.WriteAsync(items, TestContext.CancellationToken).ConfigureAwait(false);
@@ -364,7 +369,10 @@ internal sealed class ItemStreamChannelTests
             },
             TestContext.CancellationToken).AsTask();
 
-        await read.WaitAsync(TimeSpan.FromSeconds(10), TestContext.CancellationToken).ConfigureAwait(false);
+        //A further frame and the end of the stream follow, so a read that ignored the cancel would deliver one item more.
+        await writer.WriteAsync([[0x05]], TestContext.CancellationToken).ConfigureAwait(false);
+        await writer.CompleteAsync().ConfigureAwait(false);
+        await read.WaitAsync(TestContext.CancellationToken).ConfigureAwait(false);
 
         string[] expected = [.. items.Select(Convert.ToHexString)];
         string[] actual = [.. received.Select(Convert.ToHexString)];
@@ -390,7 +398,8 @@ internal sealed class ItemStreamChannelTests
         //observes afterward must have come from the reader's own finally block.
         await WriteRawFrame(pipe.Writer, [0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00]).ConfigureAwait(false);
 
-        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => ReadAllItems(reader)).ConfigureAwait(false);
+        PeerProtocolException exception = await Assert.ThrowsExactlyAsync<PeerProtocolException>(() => ReadAllItems(reader)).ConfigureAwait(false);
+        Assert.AreEqual(PeerProtocolViolation.MalformedItemStreamFrame, exception.Violation);
 
         FlushResult flushResult = await pipe.Writer.WriteAsync(new byte[] { 0x00 }, TestContext.CancellationToken).ConfigureAwait(false);
         Assert.IsTrue(flushResult.IsCompleted, "The reader must be completed once ReadAllAsync ends, even on the throwing path.");
@@ -413,7 +422,8 @@ internal sealed class ItemStreamChannelTests
         await WriteRawFrame(pipe.Writer, [0x00, 0x00]).ConfigureAwait(false);
         await pipe.Writer.CompleteAsync().ConfigureAwait(false);
 
-        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => ReadAllItems(reader)).ConfigureAwait(false);
+        PeerProtocolException exception = await Assert.ThrowsExactlyAsync<PeerProtocolException>(() => ReadAllItems(reader)).ConfigureAwait(false);
+        Assert.AreEqual(PeerProtocolViolation.MalformedItemStreamFrame, exception.Violation);
     }
 
 
@@ -439,7 +449,8 @@ internal sealed class ItemStreamChannelTests
         await WriteRawFrame(pipe.Writer, [0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]).ConfigureAwait(false);
         await pipe.Writer.CompleteAsync().ConfigureAwait(false);
 
-        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => ReadAllItems(reader)).ConfigureAwait(false);
+        PeerProtocolException exception = await Assert.ThrowsExactlyAsync<PeerProtocolException>(() => ReadAllItems(reader)).ConfigureAwait(false);
+        Assert.AreEqual(PeerProtocolViolation.MalformedItemStreamFrame, exception.Violation);
     }
 
 
@@ -454,7 +465,7 @@ internal sealed class ItemStreamChannelTests
         using BaseMemoryPool pool = new();
 
         Pipe pipe = new();
-        MessageChannelWriter<IReadOnlyList<byte[]>> writer = new(pipe.Writer, SerializeBlobs);
+        MessageChannelWriter<IReadOnlyList<byte[]>> writer = new(pipe.Writer, SerializeBlobs, BaseMemoryPool.Shared);
         ItemStreamChannelReader<Blob> reader = new(pipe.Reader, DecodeBlob, pool, MinimumItemByteLength);
 
         PostCountingSynchronizationContext context = new();
@@ -476,6 +487,91 @@ internal sealed class ItemStreamChannelTests
     }
 
 
+    /// <summary>A canceled read is answered with an advance, as the pipe reader's contract asks of every read.</summary>
+    [TestMethod]
+    public async Task ACancelledReadIsAnsweredWithAnAdvance()
+    {
+        using BaseMemoryPool pool = new();
+
+        Pipe pipe = new();
+        ObservingPipeReader observed = new(pipe.Reader);
+        ItemStreamChannelReader<Blob> reader = new(observed, DecodeBlob, pool, MinimumItemByteLength);
+        reader.CancelPendingRead();
+
+        List<byte[]> received = await ReadAllItems(reader).ConfigureAwait(false);
+
+        Assert.IsEmpty(received);
+        Assert.AreEqual(1, observed.Reads);
+        Assert.AreEqual(1, observed.Advances);
+    }
+
+
+    /// <summary>The read task stays pending after the frames in hand while the writer keeps the channel open.</summary>
+    [TestMethod]
+    public async Task TheReadStaysPendingWhileTheChannelIsOpen()
+    {
+        using BaseMemoryPool pool = new();
+
+        Pipe pipe = new();
+        MessageChannelWriter<IReadOnlyList<byte[]>> writer = new(pipe.Writer, SerializeBlobs, BaseMemoryPool.Shared);
+        ItemStreamChannelReader<Blob> reader = new(pipe.Reader, DecodeBlob, pool, MinimumItemByteLength);
+        await writer.WriteAsync([[0x01]], TestContext.CancellationToken).ConfigureAwait(false);
+
+        var received = new List<byte[]>();
+        Task read = reader.ReadAllAsync((in Blob item) => received.Add(item.Bytes.ToArray()), TestContext.CancellationToken).AsTask();
+
+        Assert.HasCount(1, received);
+        Assert.IsFalse(read.IsCompleted, "The read ended although the channel is still open.");
+
+        await writer.CompleteAsync().ConfigureAwait(false);
+        await read.WaitAsync(TestContext.CancellationToken).ConfigureAwait(false);
+    }
+
+
+    /// <summary>The result that carries the end of the channel is the last one read.</summary>
+    [TestMethod]
+    public async Task NoReadFollowsTheEndOfTheChannel()
+    {
+        using BaseMemoryPool pool = new();
+
+        Pipe pipe = new();
+        MessageChannelWriter<IReadOnlyList<byte[]>> writer = new(pipe.Writer, SerializeBlobs, BaseMemoryPool.Shared);
+        ObservingPipeReader observed = new(pipe.Reader);
+        ItemStreamChannelReader<Blob> reader = new(observed, DecodeBlob, pool, MinimumItemByteLength);
+        await writer.WriteAsync([[0x01]], TestContext.CancellationToken).ConfigureAwait(false);
+        await writer.CompleteAsync().ConfigureAwait(false);
+
+        List<byte[]> received = await ReadAllItems(reader).ConfigureAwait(false);
+
+        Assert.HasCount(1, received);
+        Assert.AreEqual(1, observed.Reads);
+    }
+
+
+    /// <summary>A completion of the pipe reader that is still pending resumes off the caller's captured context.</summary>
+    [TestMethod]
+    public async Task ReadAllAsyncDoesNotResumeOnTheCallersContextAfterAPendingCompletion()
+    {
+        using BaseMemoryPool pool = new();
+
+        Pipe pipe = new();
+        TaskCompletionSource completion = new();
+        ObservingPipeReader observed = new(pipe.Reader) { PendingCompletion = completion };
+        ItemStreamChannelReader<Blob> reader = new(observed, DecodeBlob, pool, MinimumItemByteLength);
+        await pipe.Writer.CompleteAsync().ConfigureAwait(false);
+        PostCountingSynchronizationContext context = new();
+
+        Task read = context.Start(() => reader.ReadAllAsync((in Blob _) => { }, TestContext.CancellationToken).AsTask());
+
+        Assert.IsFalse(read.IsCompleted, "The read had to park on the completion of the pipe reader.");
+
+        completion.SetResult();
+        await read.WaitAsync(TestContext.CancellationToken).ConfigureAwait(false);
+
+        Assert.AreEqual(0, context.Posts);
+    }
+
+
     /// <summary>
     /// Decodes one length-prefixed blob, copying its bytes into a pooled rental returned as the lease so the item
     /// outlives the borrowed frame buffer.
@@ -489,7 +585,7 @@ internal sealed class ItemStreamChannelTests
         Span<byte> lengthBytes = stackalloc byte[4];
         if(!reader.TryCopyTo(lengthBytes))
         {
-            throw new InvalidOperationException("A blob item is shorter than its four-byte length prefix.");
+            throw new PeerProtocolException(PeerProtocolViolation.MalformedItemStreamFrame, "A blob item is shorter than its four-byte length prefix.");
         }
 
         reader.Advance(4);
@@ -497,7 +593,7 @@ internal sealed class ItemStreamChannelTests
 
         if(length > reader.Remaining)
         {
-            throw new InvalidOperationException("A blob item declares more bytes than the frame holds.");
+            throw new PeerProtocolException(PeerProtocolViolation.MalformedItemStreamFrame, "A blob item declares more bytes than the frame holds.");
         }
 
         if(length == 0)
@@ -515,7 +611,7 @@ internal sealed class ItemStreamChannelTests
             //leak-free on every path, which is the contract the reader relies on.
             owner.Dispose();
 
-            throw new InvalidOperationException("A blob item is truncated within the frame.");
+            throw new PeerProtocolException(PeerProtocolViolation.MalformedItemStreamFrame, "A blob item is truncated within the frame.");
         }
 
         reader.Advance(length);

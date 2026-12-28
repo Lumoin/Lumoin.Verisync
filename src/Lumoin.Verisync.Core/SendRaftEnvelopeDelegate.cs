@@ -15,8 +15,9 @@ namespace Lumoin.Verisync.Core;
 /// <param name="cancellationToken">The cancellation token.</param>
 /// <returns>A task that completes once the envelope has been handed to the transport.</returns>
 /// <remarks>
-/// The runner awaits this sink only after the durability hook (when supplied) has made the node's new state
-/// durable, so an unpersisted vote or appended entry is never observable to a peer. Throwing fails closed:
+/// The runner awaits this sink only after the durability hook has made the node's new state durable, a
+/// heartbeat's request included, so an unpersisted vote or appended entry is never observable to a peer. Under
+/// <see cref="EphemeralPersistence.RaftState{TCommand}"/> nothing is made durable. Throwing fails closed:
 /// the exception propagates out of <see cref="RaftRunner{TCommand}.RunAsync"/> and ends the runner loop,
 /// since a node whose transport has failed cannot keep serving.
 /// </remarks>

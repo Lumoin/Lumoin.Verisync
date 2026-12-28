@@ -249,6 +249,9 @@ internal sealed class InterleavedVersionedQuePaxaCluster<TValue>
     /// <summary>Which hosts lose an offered record at delivery while answering everything else.</summary>
     private bool[] DisseminationHeld { get; }
 
+    /// <summary>The sender and host pairs whose record requests stay in flight.</summary>
+    private HashSet<(ReplicaId Sender, int Host)> RequestsHeld { get; } = [];
+
     /// <summary>How many record requests each host has been delivered.</summary>
     private int[] RecordRequestCounts { get; }
 
@@ -339,6 +342,36 @@ internal sealed class InterleavedVersionedQuePaxaCluster<TValue>
 
 
     /// <summary>
+    /// Keeps every record request <paramref name="sender"/>'s register sends to the host that is
+    /// <paramref name="member"/> in flight, neither delivered nor lost.
+    /// </summary>
+    /// <param name="sender">The replica whose register sends the requests.</param>
+    /// <param name="member">The replica whose host they are addressed to.</param>
+    /// <exception cref="InvalidOperationException">Thrown when no host of this bench is <paramref name="member"/>.</exception>
+    /// <remarks>
+    /// This is what puts one writer's round behind another's exactly: the round stays open while everything
+    /// else runs, and its requests then arrive at whatever state the hosts have reached. A partition cannot do
+    /// that, because it ends the round and it cuts every writer off alike. While nothing is held the delivery
+    /// order a seed produces is unaffected.
+    /// </remarks>
+    public void HoldRecordRequests(ReplicaId sender, ReplicaId member) => _ = RequestsHeld.Add((sender, HostIndexOf(member)));
+
+
+    /// <summary>Lets the requests <see cref="HoldRecordRequests"/> kept in flight be delivered.</summary>
+    /// <param name="sender">The replica whose register sent the requests.</param>
+    /// <param name="member">The replica whose host they are addressed to.</param>
+    /// <exception cref="InvalidOperationException">Thrown when no host of this bench is <paramref name="member"/>.</exception>
+    public void ReleaseRecordRequests(ReplicaId sender, ReplicaId member) => _ = RequestsHeld.Remove((sender, HostIndexOf(member)));
+
+
+    /// <summary>
+    /// Pumps until nothing further can run, which leaves a client waiting on a held request incomplete.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">Thrown if the pump exceeds its event bound.</exception>
+    public void RunUntilStalled() => RunToQuiescence([]);
+
+
+    /// <summary>
     /// Offers <paramref name="committed"/> to the hosts <paramref name="members"/> names, as scheduled
     /// deliveries.
     /// </summary>
@@ -399,6 +432,9 @@ internal sealed class InterleavedVersionedQuePaxaCluster<TValue>
     /// adopts the winner. A writer given only the stand-down never advances past the version it stood down
     /// at. The catch-up is what lets it advance, and it is the same query a deployed replica makes.
     /// </para>
+    /// <para>
+    /// Every register runs under <see cref="ProposerEpoch.First"/>, so a bench creates at most one per replica.
+    /// </para>
     /// </remarks>
     public QuePaxaVersionedRegister<TValue> CreateRegister(ReplicaId self, int attemptsPerRecorder)
     {
@@ -433,6 +469,7 @@ internal sealed class InterleavedVersionedQuePaxaCluster<TValue>
         return new QuePaxaVersionedRegister<TValue>(
             Genesis,
             self,
+            ProposerEpoch.First,
             BaseDelay,
             Resolve,
             SeededPrioritySource.For(Seed, self),
@@ -521,13 +558,14 @@ internal sealed class InterleavedVersionedQuePaxaCluster<TValue>
     /// Runs the next scheduled event: the earliest armed timer when it is due no later than the next
     /// delivery, and otherwise one pseudo-randomly chosen in-flight message.
     /// </summary>
-    /// <returns>Whether an event ran; <see langword="false"/> when the schedule is empty.</returns>
+    /// <returns>Whether an event ran; <see langword="false"/> when the schedule is empty or holds only requests <see cref="HoldRecordRequests"/> keeps in flight.</returns>
     public bool Step()
     {
         AssertOwnerThread();
 
         long? earliestDeadline = EarliestDeadline();
-        if(InFlight.Count == 0)
+        int[] deliverable = [.. Enumerable.Range(0, InFlight.Count).Where(index => !IsHeld(InFlight[index]))];
+        if(deliverable.Length == 0)
         {
             return earliestDeadline is { } deadline && FireAt(deadline);
         }
@@ -539,8 +577,11 @@ internal sealed class InterleavedVersionedQuePaxaCluster<TValue>
             return FireAt(due);
         }
 
-        return Deliver(NextIndex(InFlight.Count));
+        return Deliver(deliverable[NextIndex(deliverable.Length)]);
     }
+
+
+    private bool IsHeld(Message message) => message is RecordCall call && RequestsHeld.Contains((call.Sender, call.Host));
 
 
     private bool FireAt(long deadline)
@@ -811,7 +852,9 @@ internal sealed class InterleavedVersionedQuePaxaCluster<TValue>
     /// </remarks>
     private static void Absorb(Task offer)
     {
+#pragma warning disable RS0030 // A cancelled continuation never reads the fault, which a finalizer would then report against another test.
         _ = offer.ContinueWith(static delivered => _ = delivered.Exception, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+#pragma warning restore RS0030
     }
 
 

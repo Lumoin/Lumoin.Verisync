@@ -1,3 +1,4 @@
+using Lumoin.Base;
 using Lumoin.Verisync.Core;
 using Lumoin.Verisync.Json;
 using System.Diagnostics.CodeAnalysis;
@@ -80,7 +81,7 @@ internal sealed class LogCommitmentSocketTests
         await client.ConnectAsync(IPAddress.Loopback, port, TestContext.CancellationToken).ConfigureAwait(false);
         using TcpClient server = await acceptTask.ConfigureAwait(false);
 
-        MessageChannelWriter<SegmentSeal<string>> writer = new(PipeWriter.Create(client.GetStream(), new StreamPipeWriterOptions(leaveOpen: true)), serialize);
+        MessageChannelWriter<SegmentSeal<string>> writer = new(PipeWriter.Create(client.GetStream(), new StreamPipeWriterOptions(leaveOpen: true)), serialize, BaseMemoryPool.Shared);
         MessageChannelReader<SegmentSeal<string>> reader = new(PipeReader.Create(server.GetStream()), deserialize);
 
         Task writeTask = Task.Run(async () =>

@@ -11,9 +11,9 @@ namespace Lumoin.Verisync.Core;
 /// </param>
 /// <param name="Value">The chosen value when <see cref="IsChosen"/> is <see langword="true"/>; otherwise the default.</param>
 /// <param name="AcceptedCount">
-/// The number of acceptors that accepted the change. It is zero when the attempt failed before any accept
-/// was sent, which is the case when the prepare phase did not reach its quorum, and it reports the true
-/// count when accepts were sent but fell short of one.
+/// The number of acceptors known to have accepted the change when the attempt settled. It is zero when the
+/// attempt failed before any accept was sent, which is the case when the prepare phase did not reach its
+/// quorum. An accept still outstanding when the attempt settled is not counted and may land later.
 /// </param>
 /// <remarks>
 /// <para>
@@ -26,7 +26,7 @@ namespace Lumoin.Verisync.Core;
 /// <para>
 /// <see cref="AcceptedCount"/> is a breadth measurement and never a commitment witness: <see cref="IsChosen"/>
 /// alone reports whether the change was chosen. Its purpose is the arming rule for a piggybacked next fast
-/// ballot, which a host may only reuse when the accept carrying it reached at least the fast quorum. See
+/// ballot: a fast round is known to be armed when the count reaches the fast quorum. See
 /// <see cref="FastProposer{TValue}.RecoverAsync"/>.
 /// </para>
 /// </remarks>

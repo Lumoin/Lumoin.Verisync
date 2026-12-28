@@ -1,6 +1,7 @@
 using Lumoin.Verisync.Core;
 using Lumoin.Verisync.Json;
 using System.Buffers;
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 
@@ -10,8 +11,8 @@ namespace Lumoin.Verisync.Tests;
 /// Round-trips and hostile-input checks for the reconciliation envelope JSON codec, mirroring
 /// <see cref="RaftJsonTests"/> and <see cref="ConsensusMessageJsonTests"/>: every wire kind survives a
 /// serialize/deserialize cycle and every malformed payload the spec enumerates fails closed. The deserializer
-/// is verifying — it pins the local contract and rejects a non-matching offer or a wrongly sized hex field —
-/// so the strictness vectors run against a fixed structural width-8 contract under the well-known key.
+/// pins the local contract's widths and rejects a wrongly sized hex field, and leaves an offer's match to the
+/// session, so the strictness vectors run against a fixed structural width-8 contract under the well-known key.
 /// </summary>
 [TestClass]
 internal sealed class ReconciliationJsonTests
@@ -50,11 +51,11 @@ internal sealed class ReconciliationJsonTests
         ReconciliationEnvelope<string> doneBack = RoundTrip(ReconciliationEnvelope<string>.ForDone(done));
         Assert.AreEqual(done, doneBack.Done);
 
-        ReconciliationFetch fetch = new([ItemOne, ItemTwo]);
+        ReconciliationFetch fetch = new([ItemOne, ItemTwo], isLast: true);
         ReconciliationEnvelope<string> fetchBack = RoundTrip(ReconciliationEnvelope<string>.ForFetch(fetch));
         Assert.AreEqual(fetch, fetchBack.Fetch);
 
-        ReconciliationElements<string> elements = new([new ReconciliationElementEntry<string>(ItemOne, "zeta"), new ReconciliationElementEntry<string>(ItemTwo, "eta")]);
+        ReconciliationElements<string> elements = new([new ReconciliationElementEntry<string>(ItemOne, "zeta"), new ReconciliationElementEntry<string>(ItemTwo, "eta")], isLast: true);
         ReconciliationEnvelope<string> elementsBack = RoundTrip(ReconciliationEnvelope<string>.ForElements(elements));
         Assert.AreEqual(elements, elementsBack.Elements);
 
@@ -64,21 +65,35 @@ internal sealed class ReconciliationJsonTests
     }
 
 
+    /// <summary>
+    /// A well-formed offer that differs from the local contract in one field is delivered, so the session can
+    /// answer the peer with a refusal instead of the channel failing on it.
+    /// </summary>
     [TestMethod]
-    public void OfferStrictnessRejectsEveryContractMismatch()
+    [DataRow("contentHash", 8, 8, "630c7d8175160642")]
+    [DataRow("structural", 32, 8, "630c7d8175160642")]
+    [DataRow("structural", 8, 4, "630c7d8175160642")]
+    [DataRow("structural", 8, 8, "a3248bbf55272e4d")]
+    public void AWellFormedOfferOfAnotherContractIsDelivered(string itemDomain, int itemWidth, int checksumWidth, string keyCheck)
     {
-        //A content-hash offer against the structural local contract is a domain mismatch.
-        Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"offer","payload":{"itemDomain":"contentHash","itemWidth":8,"checksumWidth":8,"keyCheck":"630c7d8175160642"}}"""));
+        string payload = "{\"type\":\"offer\",\"payload\":{\"itemDomain\":\"" + itemDomain
+            + "\",\"itemWidth\":" + itemWidth.ToString(CultureInfo.InvariantCulture)
+            + ",\"checksumWidth\":" + checksumWidth.ToString(CultureInfo.InvariantCulture)
+            + ",\"keyCheck\":\"" + keyCheck + "\"}}";
 
-        //A width-32 offer does not match the width-8 local contract.
-        Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"offer","payload":{"itemDomain":"structural","itemWidth":32,"checksumWidth":8,"keyCheck":"630c7d8175160642"}}"""));
+        ReconciliationOffer? offer = Deserialize(payload).Offer;
 
-        //A checksum-width-4 offer does not match the checksum-width-8 local contract.
-        Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"offer","payload":{"itemDomain":"structural","itemWidth":8,"checksumWidth":4,"keyCheck":"630c7d8175160642"}}"""));
+        Assert.IsNotNull(offer);
+        Assert.AreEqual(itemWidth, offer.ItemWidth);
+        Assert.AreEqual(checksumWidth, offer.ChecksumWidth);
+        Assert.AreEqual(keyCheck, Convert.ToHexStringLower(offer.KeyCheck.Span));
+        Assert.IsFalse(offer.Matches(LocalContract));
+    }
 
-        //The pinned mismatch-vector key check is a different key and so a hard mismatch.
-        Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"offer","payload":{"itemDomain":"structural","itemWidth":8,"checksumWidth":8,"keyCheck":"a3248bbf55272e4d"}}"""));
 
+    [TestMethod]
+    public void OfferStrictnessRejectsMalformedFields()
+    {
         //An unknown domain string is unmappable and fails closed.
         Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"offer","payload":{"itemDomain":"mystery","itemWidth":8,"checksumWidth":8,"keyCheck":"630c7d8175160642"}}"""));
 
@@ -152,20 +167,20 @@ internal sealed class ReconciliationJsonTests
     public void FetchAndElementsStrictnessRejectBadArraysWidthsAndDuplicates()
     {
         //Empty arrays carry nothing to fetch or resolve.
-        Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"fetch","payload":{"items":[]}}"""));
-        Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"elements","payload":{"entries":[]}}"""));
+        Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"fetch","payload":{"items":[],"last":true}}"""));
+        Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"elements","payload":{"entries":[],"last":true}}"""));
 
         //A fetch item of the wrong width violates the contract's item width.
-        Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"fetch","payload":{"items":["11121314"]}}"""));
+        Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"fetch","payload":{"items":["11121314"],"last":true}}"""));
 
         //An element entry's item of the wrong width violates the contract's item width.
-        Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"elements","payload":{"entries":[{"item":"11121314","element":"zeta"}]}}"""));
+        Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"elements","payload":{"entries":[{"item":"11121314","element":"zeta"}],"last":true}}"""));
 
         //Duplicate fetch items are unrepresentable: decoded items are distinct by construction.
-        Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"fetch","payload":{"items":["1112131415161718","1112131415161718"]}}"""));
+        Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"fetch","payload":{"items":["1112131415161718","1112131415161718"],"last":true}}"""));
 
         //Duplicate element items likewise fail closed.
-        Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"elements","payload":{"entries":[{"item":"1112131415161718","element":"zeta"},{"item":"1112131415161718","element":"eta"}]}}"""));
+        Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"elements","payload":{"entries":[{"item":"1112131415161718","element":"zeta"},{"item":"1112131415161718","element":"eta"}],"last":true}}"""));
     }
 
 
@@ -186,8 +201,8 @@ internal sealed class ReconciliationJsonTests
         //A JSON-null hex field must fail closed, not surface a raw ArgumentNullException from the hex decode.
         Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"offer","payload":{"itemDomain":"structural","itemWidth":8,"checksumWidth":8,"keyCheck":null}}"""));
         Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"symbols","payload":{"startIndex":0,"symbols":[{"sum":null,"checksum":"a57a71e920bf57a9"}]}}"""));
-        Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"fetch","payload":{"items":[null]}}"""));
-        Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"elements","payload":{"entries":[{"item":null,"element":"zeta"}]}}"""));
+        Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"fetch","payload":{"items":[null],"last":true}}"""));
+        Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"elements","payload":{"entries":[{"item":null,"element":"zeta"}],"last":true}}"""));
 
         //A wrong-kind value where a string or hex field is expected must fail closed, not surface a raw
         //InvalidOperationException from GetString.
@@ -211,6 +226,57 @@ internal sealed class ReconciliationJsonTests
     }
 
 
+    /// <summary>
+    /// A number, an object, or a null where a string member belongs is refused by the codec as a member of the
+    /// wrong kind. Each frame is well formed apart from that one value.
+    /// </summary>
+    [TestMethod]
+    [DataRow("""{"type":123,"payload":{}}""", "The envelope type")]
+    [DataRow("""{"type":{},"payload":{}}""", "The envelope type")]
+    [DataRow("""{"type":null,"payload":{}}""", "The envelope type")]
+    [DataRow("""{"type":"offer","payload":{"itemDomain":"structural","itemWidth":8,"checksumWidth":8,"keyCheck":12345678}}""", "A key check")]
+    [DataRow("""{"type":"offer","payload":{"itemDomain":"structural","itemWidth":8,"checksumWidth":8,"keyCheck":{}}}""", "A key check")]
+    [DataRow("""{"type":"offer","payload":{"itemDomain":"structural","itemWidth":8,"checksumWidth":8,"keyCheck":null}}""", "A key check")]
+    [DataRow("""{"type":"offer","payload":{"itemDomain":null,"itemWidth":8,"checksumWidth":8,"keyCheck":"630c7d8175160642"}}""", "An item domain")]
+    [DataRow("""{"type":"symbols","payload":{"startIndex":0,"symbols":[{"sum":null,"checksum":"a57a71e920bf57a9"}]}}""", "A symbol sum")]
+    [DataRow("""{"type":"symbols","payload":{"startIndex":0,"symbols":[{"sum":"3132333435363738","checksum":{}}]}}""", "A symbol checksum")]
+    [DataRow("""{"type":"fetch","payload":{"items":[42],"last":true}}""", "A fetch item")]
+    [DataRow("""{"type":"elements","payload":{"entries":[{"item":null,"element":"zeta"}],"last":true}}""", "An element entry item")]
+    [DataRow("""{"type":"context","payload":{"entries":[{"replica":42,"count":1}]}}""", "A context entry replica")]
+    [DataRow("""{"type":"drop","payload":{"dots":[{"replica":null,"counter":1}]}}""", "A drop dot replica")]
+    [DataRow("""{"type":"completionAnswer","payload":{"landed":false,"refusal":null}}""", "A refusal")]
+    public void AStringMemberOfAnotherKindIsRefused(string payload, string label)
+    {
+        AssertCodecRefusal(payload, $"{label} must be a JSON string.");
+    }
+
+
+    /// <summary>A context entry whose replica is one byte short or long of an identifier is refused by the codec.</summary>
+    [TestMethod]
+    [DataRow(ReplicaId.Size - 1)]
+    [DataRow(ReplicaId.Size + 1)]
+    public void AContextReplicaOfAnotherWidthIsRefused(int width)
+    {
+        string payload = $$$"""{"type":"context","payload":{"entries":[{"replica":"{{{new string('1', 2 * width)}}}","count":1}]}}""";
+        string message = string.Create(CultureInfo.InvariantCulture, $"A context entry replica must decode to {ReplicaId.Size} bytes, got {width}.");
+
+        AssertCodecRefusal(payload, message);
+    }
+
+
+    /// <summary>A drop dot whose replica is one byte short or long of an identifier is refused by the codec.</summary>
+    [TestMethod]
+    [DataRow(ReplicaId.Size - 1)]
+    [DataRow(ReplicaId.Size + 1)]
+    public void ADropReplicaOfAnotherWidthIsRefused(int width)
+    {
+        string payload = $$$"""{"type":"drop","payload":{"dots":[{"replica":"{{{new string('1', 2 * width)}}}","counter":1}]}}""";
+        string message = string.Create(CultureInfo.InvariantCulture, $"A drop dot replica must decode to {ReplicaId.Size} bytes, got {width}.");
+
+        AssertCodecRefusal(payload, message);
+    }
+
+
     [TestMethod]
     public void WrongKindContainersFailClosed()
     {
@@ -223,13 +289,13 @@ internal sealed class ReconciliationJsonTests
         //A non-array where an array is expected must fail closed, not surface a raw InvalidOperationException
         //from GetArrayLength.
         Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"symbols","payload":{"startIndex":0,"symbols":null}}"""));
-        Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"fetch","payload":{"items":42}}"""));
-        Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"elements","payload":{"entries":{}}}"""));
+        Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"fetch","payload":{"items":42,"last":true}}"""));
+        Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"elements","payload":{"entries":{},"last":true}}"""));
         Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"completion","payload":42}"""));
 
         //A non-object array element where an object is expected must fail closed.
         Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"symbols","payload":{"startIndex":0,"symbols":[null]}}"""));
-        Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"elements","payload":{"entries":["zeta"]}}"""));
+        Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"elements","payload":{"entries":["zeta"],"last":true}}"""));
     }
 
 
@@ -261,12 +327,12 @@ internal sealed class ReconciliationJsonTests
         Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"done","payload":{}}"""));
 
         //The fetch arm omits its items array.
-        Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"fetch","payload":{}}"""));
+        Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"fetch","payload":{"last":true}}"""));
 
         //The elements arm omits its array, then a field of an entry.
-        Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"elements","payload":{}}"""));
-        Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"elements","payload":{"entries":[{"element":"zeta"}]}}"""));
-        Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"elements","payload":{"entries":[{"item":"1112131415161718"}]}}"""));
+        Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"elements","payload":{"last":true}}"""));
+        Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"elements","payload":{"entries":[{"element":"zeta"}],"last":true}}"""));
+        Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"elements","payload":{"entries":[{"item":"1112131415161718"}],"last":true}}"""));
 
         //The context arm omits its entries array, then a field of an entry (the replica is read before the count).
         Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"context","payload":{}}"""));
@@ -290,20 +356,114 @@ internal sealed class ReconciliationJsonTests
             ReconciliationJson.CreateEnvelopeSerializer<string>((writer, value) => writer.WriteStringValue(value));
 
         //Zero payloads has no wire shape.
-        ReconciliationEnvelope<string> empty = new(null, null, null, null, null, null, null, null);
+        ReconciliationEnvelope<string> empty = new(null, null, null, null, null, null, null, null, null, null);
         Assert.ThrowsExactly<ArgumentException>(() => serialize(empty, new ArrayBufferWriter<byte>()));
 
         //Two payloads is ambiguous on the wire and refused.
-        ReconciliationEnvelope<string> two = new(ReconciliationOffer.FromContract(LocalContract), null, new ReconciliationDone(6), null, null, null, null, null);
+        ReconciliationEnvelope<string> two = new(ReconciliationOffer.FromContract(LocalContract), null, new ReconciliationDone(6), null, null, null, null, null, null, null);
         Assert.ThrowsExactly<ArgumentException>(() => serialize(two, new ArrayBufferWriter<byte>()));
 
         //Two payloads including the completion slot is equally ambiguous and refused, so the serializer's payload
         //count covers the new slot.
-        ReconciliationEnvelope<string> completionAndDone = new(null, null, new ReconciliationDone(6), null, null, null, null, new ReconciliationCompletion(1));
+        ReconciliationEnvelope<string> completionAndDone = new(null, null, new ReconciliationDone(6), null, null, null, null, new ReconciliationCompletion(1), null, null);
         Assert.ThrowsExactly<ArgumentException>(() => serialize(completionAndDone, new ArrayBufferWriter<byte>()));
+
+        //The answer slot counts like the others: an answer beside another payload is two.
+        ReconciliationEnvelope<string> answerAndCompletion = new(null, null, null, null, null, null, null, new ReconciliationCompletion(1), ReconciliationCompletionAnswer.Landed, null);
+        Assert.ThrowsExactly<ArgumentException>(() => serialize(answerAndCompletion, new ArrayBufferWriter<byte>()));
 
         //A null envelope is a programming error surfaced as ArgumentNullException.
         Assert.ThrowsExactly<ArgumentNullException>(() => serialize(null!, new ArrayBufferWriter<byte>()));
+    }
+
+
+    /// <summary>A fetch and an elements frame carry their last-part flag across the wire in both values.</summary>
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public void TheLastMemberRoundTrips(bool isLast)
+    {
+        ReconciliationFetch fetch = new([ItemOne], isLast);
+        Assert.AreEqual(fetch, RoundTrip(ReconciliationEnvelope<string>.ForFetch(fetch)).Fetch);
+
+        ReconciliationElements<string> elements = new([new ReconciliationElementEntry<string>(ItemOne, "zeta")], isLast);
+        Assert.AreEqual(elements, RoundTrip(ReconciliationEnvelope<string>.ForElements(elements)).Elements);
+    }
+
+
+    /// <summary>Pins the exact wire text of the fetch, elements, and continue frames.</summary>
+    [TestMethod]
+    public void PartedFramesHaveThePinnedWireShape()
+    {
+        Assert.AreEqual(
+            """{"type":"fetch","payload":{"items":["1112131415161718"],"last":false}}""",
+            Serialize(ReconciliationEnvelope<string>.ForFetch(new ReconciliationFetch([ItemOne], isLast: false))));
+        Assert.AreEqual(
+            """{"type":"elements","payload":{"entries":[{"item":"1112131415161718","element":"zeta"}],"last":true}}""",
+            Serialize(ReconciliationEnvelope<string>.ForElements(new ReconciliationElements<string>([new ReconciliationElementEntry<string>(ItemOne, "zeta")], isLast: true))));
+        Assert.AreEqual(
+            """{"type":"continue","payload":{}}""",
+            Serialize(ReconciliationEnvelope<string>.ForContinue(new ReconciliationContinue())));
+    }
+
+
+    [TestMethod]
+    public void TheContinueFrameRoundTrips()
+    {
+        ReconciliationEnvelope<string> envelope = ReconciliationEnvelope<string>.ForContinue(new ReconciliationContinue());
+
+        Assert.AreEqual(envelope, RoundTrip(envelope));
+    }
+
+
+    /// <summary>Each frame is well formed apart from the absent last-part flag.</summary>
+    [TestMethod]
+    [DataRow("""{"type":"fetch","payload":{"items":["1112131415161718"]}}""")]
+    [DataRow("""{"type":"elements","payload":{"entries":[{"item":"1112131415161718","element":"zeta"}]}}""")]
+    public void AFrameWithoutTheLastMemberIsRefused(string payload)
+    {
+        Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize(payload));
+    }
+
+
+    /// <summary>Each frame is well formed apart from the kind of its last-part flag.</summary>
+    [TestMethod]
+    [DataRow("""{"type":"fetch","payload":{"items":["1112131415161718"],"last":"true"}}""")]
+    [DataRow("""{"type":"fetch","payload":{"items":["1112131415161718"],"last":null}}""")]
+    [DataRow("""{"type":"elements","payload":{"entries":[{"item":"1112131415161718","element":"zeta"}],"last":1}}""")]
+    [DataRow("""{"type":"elements","payload":{"entries":[{"item":"1112131415161718","element":"zeta"}],"last":null}}""")]
+    public void AFrameWithANonBooleanLastMemberIsRefused(string payload)
+    {
+        Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize(payload));
+    }
+
+
+    /// <summary>Both occurrences carry the same legal value, so only the repetition of the name can refuse the frame.</summary>
+    [TestMethod]
+    [DataRow("""{"type":"fetch","payload":{"items":["1112131415161718"],"last":true,"last":true}}""")]
+    [DataRow("""{"type":"elements","payload":{"entries":[{"item":"1112131415161718","element":"zeta"}],"last":true,"last":true}}""")]
+    public void AFrameWithARepeatedLastMemberIsRefused(string payload)
+    {
+        Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize(payload));
+    }
+
+
+    /// <summary>A continue payload beside another payload is two, and the serializer refuses it.</summary>
+    [TestMethod]
+    public void SerializerRefusesAContinueBesideAnotherPayload()
+    {
+        ReconciliationEnvelope<string> two = ReconciliationEnvelope<string>.ForDone(new ReconciliationDone(6)) with { Continue = new ReconciliationContinue() };
+
+        Assert.ThrowsExactly<ArgumentException>(() => Serialize(two));
+    }
+
+
+    private static string Serialize(ReconciliationEnvelope<string> envelope)
+    {
+        var buffer = new ArrayBufferWriter<byte>();
+        ReconciliationJson.CreateEnvelopeSerializer<string>((writer, value) => writer.WriteStringValue(value))(envelope, buffer);
+
+        return Encoding.UTF8.GetString(buffer.WrittenSpan);
     }
 
 
@@ -316,9 +476,65 @@ internal sealed class ReconciliationJsonTests
     }
 
 
+    [TestMethod]
+    public void AnEnvelopeWithADuplicatedTypePropertyIsRefused()
+    {
+        //Both values are the same legal one, so only the repetition of the name can refuse the envelope.
+        MessageDeserializationException refusal = Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("""{"type":"completion","type":"completion","payload":{"transferCount":0}}"""));
+        Assert.IsInstanceOfType<System.Text.Json.JsonException>(refusal.InnerException);
+    }
+
+
+    /// <summary>
+    /// Every envelope codec factory refuses a null argument when the codec is built, naming the argument.
+    /// </summary>
+    [TestMethod]
+    public void CodecFactoriesRejectNullArguments()
+    {
+        Assert.AreEqual("writeElement", Assert.ThrowsExactly<ArgumentNullException>(() => ReconciliationJson.CreateEnvelopeSerializer<string>(null!)).ParamName);
+        Assert.AreEqual("contract", Assert.ThrowsExactly<ArgumentNullException>(() => ReconciliationJson.CreateEnvelopeDeserializer<string>(null!, element => element.GetString()!)).ParamName);
+        Assert.AreEqual("readElement", Assert.ThrowsExactly<ArgumentNullException>(() => ReconciliationJson.CreateEnvelopeDeserializer<string>(LocalContract, null!)).ParamName);
+    }
+
+
+    /// <summary>
+    /// A frame the codec refuses carries a message that states what the frame got wrong.
+    /// </summary>
+    /// <param name="payload">The envelope as written on the wire.</param>
+    /// <param name="message">The refusal the codec states.</param>
+    [TestMethod]
+    [DataRow("""{"type":"offer","payload":{"itemDomain":"structural","itemWidth":8,"checksumWidth":8,"keyCheck":"630c7d81751606"}}""", "A key check must decode to eight bytes, got 7.")]
+    [DataRow("""{"type":"offer","payload":{"itemDomain":"structural","itemWidth":8,"checksumWidth":8,"keyCheck":"zzzzzzzzzzzzzzzz"}}""", "A key check must be hex-encoded.")]
+    [DataRow("""{"type":"symbols","payload":{"startIndex":0,"symbols":[]}}""", "A symbol batch must carry at least one symbol.")]
+    [DataRow("""{"type":"done","payload":{"absorbedCount":0}}""", "An absorbed count must be at least one, got 0.")]
+    [DataRow("""{"type":"done","payload":{}}""", "A done must carry a 'absorbedCount' field.")]
+    [DataRow("""{"type":"fetch","payload":{"items":[],"last":true}}""", "A fetch must carry at least one item.")]
+    [DataRow("""{"type":"fetch","payload":{"items":42,"last":true}}""", "An items field must be a JSON array.")]
+    [DataRow("""{"type":"fetch","payload":{"items":["1112131415161718","1112131415161718"],"last":true}}""", "The payload carries values a reconciliation message rejects.")]
+    [DataRow("""{"type":"elements","payload":{"entries":[],"last":true}}""", "An elements message must carry at least one entry.")]
+    [DataRow("""{"type":"drop","payload":{"dots":[]}}""", "A drop must carry at least one dot.")]
+    [DataRow("""{"type":"completion","payload":{"transferCount":-1}}""", "A transfer count cannot be negative, got -1.")]
+    [DataRow("""{"type":"continue","payload":42}""", "The envelope payload must be a JSON object.")]
+    public void ARefusalStatesWhatTheFrameGotWrong(string payload, string message)
+    {
+        AssertCodecRefusal(payload, message);
+    }
+
+
     private static ReconciliationEnvelope<string> Deserialize(string json)
     {
         return ReconciliationJson.CreateEnvelopeDeserializer<string>(LocalContract, element => element.GetString()!)(new ReadOnlySequence<byte>(Encoding.UTF8.GetBytes(json)));
+    }
+
+
+    /// <summary>Asserts that the payload is refused by the codec's own check that states the given message.</summary>
+    private static void AssertCodecRefusal(string payload, string message)
+    {
+        MessageDeserializationException refusal = Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize(payload));
+
+        Assert.IsNotNull(refusal.InnerException);
+        Assert.AreEqual(typeof(JsonException), refusal.InnerException.GetType());
+        Assert.AreEqual(message, refusal.InnerException.Message);
     }
 
 

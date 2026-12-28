@@ -65,7 +65,7 @@ internal sealed class DottedVersionVectorSetTests
         DottedVersionVectorSet<string> a = DottedVersionVectorSet<string>.Empty.Add(R1, "a");
         DottedVersionVectorSet<string> b = DottedVersionVectorSet<string>.Empty.Add(R2, "b");
 
-        DottedVersionVectorSet<string> merged = a.Merge(b);
+        DottedVersionVectorSet<string> merged = RestorableMerge.Check(a.Merge(b));
 
         Assert.AreEqual(2, merged.Count);
         Assert.Contains("a", merged.Values);
@@ -79,7 +79,7 @@ internal sealed class DottedVersionVectorSetTests
         DottedVersionVectorSet<string> a = DottedVersionVectorSet<string>.Empty.Add(R1, "a");
         DottedVersionVectorSet<string> b = a.ClearValues().Add(R1, "b");
 
-        DottedVersionVectorSet<string> merged = a.Merge(b);
+        DottedVersionVectorSet<string> merged = RestorableMerge.Check(a.Merge(b));
 
         Assert.AreEqual(1, merged.Count);
         Assert.Contains("b", merged.Values);
@@ -122,6 +122,16 @@ internal sealed class DottedVersionVectorSetTests
         //A dot is minted by advancing the context past zero, so a zero counter never occurs honestly.
         var context = new VectorClockState([new ReplicaCounterEntry(Bytes(R1), 1)]);
         var state = new DottedVersionVectorSetState<string>(context, [new DottedEntry<string>(Bytes(R1), 0, "a")]);
+
+        Assert.ThrowsExactly<ArgumentException>(() => DottedVersionVectorSet<string>.FromState(state));
+    }
+
+
+    [TestMethod]
+    public void FromStateRejectsADotNamedTwice()
+    {
+        var context = new VectorClockState([new ReplicaCounterEntry(Bytes(R1), 2)]);
+        var state = new DottedVersionVectorSetState<string>(context, [new DottedEntry<string>(Bytes(R1), 1, "a"), new DottedEntry<string>(Bytes(R1), 2, "b"), new DottedEntry<string>(Bytes(R1), 1, "c")]);
 
         Assert.ThrowsExactly<ArgumentException>(() => DottedVersionVectorSet<string>.FromState(state));
     }
@@ -218,6 +228,28 @@ internal sealed class DottedVersionVectorSetTests
 
 
     /// <summary>
+    /// Two sets of many entries under one context, differing in the value of one dot, hash differently, so
+    /// every entry stays visible in the hash however many others there are.
+    /// </summary>
+    [TestMethod]
+    public void GetHashCodeReflectsAChangedValueAmongManyEntries()
+    {
+        const int count = 64;
+        DottedVersionVectorSet<int> baseline = DottedVersionVectorSet<int>.Empty;
+        DottedVersionVectorSet<int> altered = DottedVersionVectorSet<int>.Empty;
+        for(int i = 0; i < count; i++)
+        {
+            baseline = baseline.Add(R1, i);
+            altered = altered.Add(R1, i == count - 1 ? -1 : i);
+        }
+
+        Assert.AreEqual(baseline.Context, altered.Context);
+        Assert.AreNotEqual(baseline, altered);
+        Assert.AreNotEqual(baseline.GetHashCode(), altered.GetHashCode());
+    }
+
+
+    /// <summary>
     /// Pins that <see cref="DottedVersionVectorSet{T}.Merge"/> rejects a null other operand.
     /// </summary>
     [TestMethod]
@@ -226,6 +258,31 @@ internal sealed class DottedVersionVectorSetTests
         DottedVersionVectorSet<string> set = DottedVersionVectorSet<string>.Empty.Add(R1, "a");
 
         Assert.ThrowsExactly<ArgumentNullException>(() => set.Merge(null!));
+    }
+
+
+    /// <summary>
+    /// Two sets holding one dot with different values are refused in either operand order, so no order chooses
+    /// between them. Two sets holding the dot with equal values merge to one result in either order.
+    /// </summary>
+    [TestMethod]
+    public void MergeRefusesOneDotWithTwoValuesInEitherOrder()
+    {
+        DottedVersionVectorSet<string> held = DottedVersionVectorSet<string>.Empty.Add(R1, "a").Add(R2, "b");
+        DottedVersionVectorSet<string> conflicting = DottedVersionVectorSet<string>.Empty.Add(R1, "c");
+
+        foreach((DottedVersionVectorSet<string> left, DottedVersionVectorSet<string> right) in new[] { (held, conflicting), (conflicting, held) })
+        {
+            InvalidOperationException refused = Assert.ThrowsExactly<InvalidOperationException>(() => left.Merge(right));
+
+            Assert.Contains("conflicting values for one dot", refused.Message);
+        }
+
+        //The agreeing value is an equal string and another instance, so the comparison is by value.
+        DottedVersionVectorSet<string> agreeing = DottedVersionVectorSet<string>.Empty.Add(R1, new string('a', 1));
+
+        Assert.AreEqual(held, RestorableMerge.Check(held.Merge(agreeing)));
+        Assert.AreEqual(held, RestorableMerge.Check(agreeing.Merge(held)));
     }
 
 

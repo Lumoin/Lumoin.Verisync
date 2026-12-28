@@ -28,8 +28,6 @@ namespace Lumoin.Verisync.Tests;
 [DoNotParallelize]
 internal sealed class ReconciliationMemoryAccountabilityTests
 {
-    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(30);
-
     private const int DefaultBatchSize = 4;
 
     private static ReconciliationContract StructuralContract { get; } =
@@ -52,6 +50,9 @@ internal sealed class ReconciliationMemoryAccountabilityTests
     private static ReplicaId R2 { get; } = Replica(2);
 
     private static ReplicaId R3 { get; } = Replica(3);
+
+    /// <summary>The release order of a component's sums, checksums and one stored item, numbered as they were rented.</summary>
+    private static int[] SumsChecksumsItems { get; } = [1, 2, 3];
 
     public TestContext TestContext { get; set; } = null!;
 
@@ -166,7 +167,7 @@ internal sealed class ReconciliationMemoryAccountabilityTests
     {
         using BaseMemoryPool inner = new();
         using ThrowingOwnerMemoryPool pool = new(inner, throwingRent: 1);
-        ReconciliationDecoder decoder = new(StructuralContract, pool, new ReconciliationCapacityHint(items: 4, cells: 4));
+        ReconciliationDecoder decoder = new(StructuralContract, ReconciliationTestLimits.MaxAbsorbedSymbols, pool, new ReconciliationCapacityHint(items: 4, cells: 4));
         using(ReconciliationEncoder source = new(StructuralContract, ReconciliationInjectivityEnforcement.None,
             BaseMemoryPool.Shared, ReconciliationCapacityHint.None))
         {
@@ -198,13 +199,107 @@ internal sealed class ReconciliationMemoryAccountabilityTests
     }
 
 
+    /// <summary>
+    /// An encoder disposed again from inside one of its own releases returns from that call at once, so its rentals are
+    /// released in the order sums, checksums, items.
+    /// </summary>
+    [TestMethod]
+    public void AnEncoderDisposedFromInsideItsReleaseKeepsTheReleaseOrder()
+    {
+        using BaseMemoryPool inner = new();
+        using ReleaseOrderMemoryPool pool = new(inner);
+        using ReconciliationEncoder encoder = new(StructuralContract, ReconciliationInjectivityEnforcement.None, pool, ReconciliationCapacityHint.None);
+        encoder.Add(A1);
+
+        //The rentals are the sums, the checksums and the one stored item, in that order.
+        Assert.AreEqual(3, pool.Rented);
+        pool.DisposedByTheFirstRelease = encoder;
+
+        encoder.Dispose();
+
+        Assert.AreSequenceEqual(SumsChecksumsItems, pool.Releases);
+    }
+
+
+    /// <summary>
+    /// A decoder disposed again from inside one of its own releases returns from that call at once, so its rentals are
+    /// released in the order sums, checksums, items.
+    /// </summary>
+    [TestMethod]
+    public void ADecoderDisposedFromInsideItsReleaseKeepsTheReleaseOrder()
+    {
+        using BaseMemoryPool inner = new();
+        using ReleaseOrderMemoryPool pool = new(inner);
+        using ReconciliationDecoder decoder = new(StructuralContract, ReconciliationTestLimits.MaxAbsorbedSymbols, pool, ReconciliationCapacityHint.None);
+        using(ReconciliationEncoder source = new(StructuralContract, ReconciliationInjectivityEnforcement.None,
+            BaseMemoryPool.Shared, ReconciliationCapacityHint.None))
+        {
+            source.Add(A1);
+            decoder.Absorb(source.ProduceNext());
+        }
+
+        //The rentals are the sums, the checksums and the one stored item, in that order.
+        Assert.HasCount(1, decoder.DecodedItems);
+        Assert.AreEqual(3, pool.Rented);
+        pool.DisposedByTheFirstRelease = decoder;
+
+        decoder.Dispose();
+
+        Assert.AreSequenceEqual(SumsChecksumsItems, pool.Releases);
+    }
+
+
+    /// <summary>When the cell release and the item release of an encoder both fail, the first failure propagates.</summary>
+    [TestMethod]
+    public void TheFirstOfTwoFailedEncoderReleasesPropagates()
+    {
+        using BaseMemoryPool inner = new();
+
+        //The first rental backs the sums and the third the items.
+        using NumberedThrowingMemoryPool pool = new(inner, 1, 3);
+        using ReconciliationEncoder encoder = new(StructuralContract, ReconciliationInjectivityEnforcement.None, pool, new ReconciliationCapacityHint(items: 4, cells: 4));
+        encoder.Add(A1);
+        Assert.AreEqual(3, pool.Rented);
+
+        InvalidOperationException failure = Assert.ThrowsExactly<InvalidOperationException>(() => encoder.Dispose());
+
+        Assert.AreEqual("Rental 1 cannot be released.", failure.Message);
+        Assert.AreEqual(2, pool.FaultedReleases);
+    }
+
+
+    /// <summary>When the cell release and the item release of a decoder both fail, the first failure propagates.</summary>
+    [TestMethod]
+    public void TheFirstOfTwoFailedDecoderReleasesPropagates()
+    {
+        using BaseMemoryPool inner = new();
+
+        //The first rental backs the sums and the third the items.
+        using NumberedThrowingMemoryPool pool = new(inner, 1, 3);
+        using ReconciliationDecoder decoder = new(StructuralContract, ReconciliationTestLimits.MaxAbsorbedSymbols, pool, new ReconciliationCapacityHint(items: 4, cells: 4));
+        using(ReconciliationEncoder source = new(StructuralContract, ReconciliationInjectivityEnforcement.None,
+            BaseMemoryPool.Shared, ReconciliationCapacityHint.None))
+        {
+            source.Add(A1);
+            decoder.Absorb(source.ProduceNext());
+        }
+
+        Assert.AreEqual(3, pool.Rented);
+
+        InvalidOperationException failure = Assert.ThrowsExactly<InvalidOperationException>(() => decoder.Dispose());
+
+        Assert.AreEqual("Rental 1 cannot be released.", failure.Message);
+        Assert.AreEqual(2, pool.FaultedReleases);
+    }
+
+
     /// <summary>A faulting encoder release still releases the session decoder and a retried disposal does nothing.</summary>
     [TestMethod]
     public void AFaultingEncoderReleaseStillReleasesTheSessionsDecoder()
     {
         using BaseMemoryPool inner = new();
         using ThrowingOwnerMemoryPool pool = new(inner, throwingRent: 1);
-        AntiEntropySession<string> session = new(AntiEntropyRole.Initiator, StructuralContract, [A1, A2], DefaultBatchSize, pool);
+        AntiEntropySession<string> session = new(AntiEntropyRole.Initiator, StructuralContract, [A1, A2], DefaultBatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, pool);
         TestContext.WriteLine($"Rentals before disposal: {pool.Rented}.");
         Assert.AreEqual(5, pool.Rented);
 
@@ -242,7 +337,7 @@ internal sealed class ReconciliationMemoryAccountabilityTests
         using(RentalAccountant accountant = new())
         {
             using BaseMemoryPool pool = new();
-            using(new AntiEntropySession<string>(AntiEntropyRole.Initiator, StructuralContract, enumerate, DefaultBatchSize, pool))
+            using(new AntiEntropySession<string>(AntiEntropyRole.Initiator, StructuralContract, enumerate, DefaultBatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, pool))
             {
             }
 
@@ -253,7 +348,7 @@ internal sealed class ReconciliationMemoryAccountabilityTests
         using(RentalAccountant accountant = new())
         {
             using BaseMemoryPool pool = new();
-            using(new AntiEntropySession<string>(AntiEntropyRole.Responder, StructuralContract, enumerate, DefaultBatchSize, pool))
+            using(new AntiEntropySession<string>(AntiEntropyRole.Responder, StructuralContract, enumerate, DefaultBatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, pool))
             {
             }
 
@@ -273,7 +368,7 @@ internal sealed class ReconciliationMemoryAccountabilityTests
         using RentalAccountant accountant = new();
         using BaseMemoryPool pool = new();
         EnumerateReconciliationItemsDelegate enumerate = (visit, _) => visit(A1);
-        AntiEntropySession<string> session = new(AntiEntropyRole.Responder, StructuralContract, enumerate, DefaultBatchSize, pool);
+        AntiEntropySession<string> session = new(AntiEntropyRole.Responder, StructuralContract, enumerate, DefaultBatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, pool);
         TestContext.WriteLine($"Active rentals before disposal: {accountant.NetActive}.");
         Assert.IsGreaterThan(0L, accountant.NetActive);
 
@@ -376,7 +471,7 @@ internal sealed class ReconciliationMemoryAccountabilityTests
         using RefusingRentMemoryPool pool = new(inner, refusedRent: 4);
 
         InvalidOperationException failure = Assert.ThrowsExactly<InvalidOperationException>(() =>
-            new AntiEntropySession<string>(AntiEntropyRole.Initiator, StructuralContract, [A1, A2], DefaultBatchSize, pool));
+            new AntiEntropySession<string>(AntiEntropyRole.Initiator, StructuralContract, [A1, A2], DefaultBatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, pool));
 
         Assert.AreEqual("The rental cannot be made.", failure.Message);
         Assert.AreEqual(1, pool.RefusedRents);
@@ -394,7 +489,7 @@ internal sealed class ReconciliationMemoryAccountabilityTests
         EnumerateReconciliationItemsDelegate enumerate = (visit, _) => visit(A1);
 
         InvalidOperationException failure = Assert.ThrowsExactly<InvalidOperationException>(() =>
-            new AntiEntropySession<string>(AntiEntropyRole.Initiator, StructuralContract, enumerate, DefaultBatchSize, pool));
+            new AntiEntropySession<string>(AntiEntropyRole.Initiator, StructuralContract, enumerate, DefaultBatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, pool));
 
         Assert.AreEqual("The rental cannot be made.", failure.Message);
         Assert.AreEqual(1, pool.RefusedRents);
@@ -412,7 +507,7 @@ internal sealed class ReconciliationMemoryAccountabilityTests
         using ThrowingOwnerMemoryPool pool = new(refusing, throwingRent: 1);
 
         AggregateException failure = Assert.ThrowsExactly<AggregateException>(() =>
-            new AntiEntropySession<string>(AntiEntropyRole.Initiator, StructuralContract, [A1, A2], DefaultBatchSize, pool));
+            new AntiEntropySession<string>(AntiEntropyRole.Initiator, StructuralContract, [A1, A2], DefaultBatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, pool));
 
         Assert.HasCount(2, failure.InnerExceptions);
         InvalidOperationException constructionFailure = Assert.IsInstanceOfType<InvalidOperationException>(failure.InnerExceptions[0]);
@@ -496,7 +591,7 @@ internal sealed class ReconciliationMemoryAccountabilityTests
             right.Add(A2);
             right.Add(A3);
 
-            using ReconciliationDecoder decoder = new(StructuralContract, pool, ReconciliationCapacityHint.None);
+            using ReconciliationDecoder decoder = new(StructuralContract, ReconciliationTestLimits.MaxAbsorbedSymbols, pool, ReconciliationCapacityHint.None);
 
             //Absorb the symbol-wise difference until the peel completes; the cap is generous for a difference of
             //two and the loop stops the moment cell zero clears.
@@ -589,7 +684,7 @@ internal sealed class ReconciliationMemoryAccountabilityTests
                 right.Add(BuildArenaItem(Stride, 2, n));
             }
 
-            using ReconciliationDecoder decoder = new(StructuralContract, pool, ReconciliationCapacityHint.None);
+            using ReconciliationDecoder decoder = new(StructuralContract, ReconciliationTestLimits.MaxAbsorbedSymbols, pool, ReconciliationCapacityHint.None);
 
             //The symbol cap bounds the exchange; the whole difference peels within it.
             const int Cap = 400_000;
@@ -615,9 +710,7 @@ internal sealed class ReconciliationMemoryAccountabilityTests
     [TestMethod]
     public async Task TwoSessionReconcileLeavesNoActiveRentalsAfterDisposal()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         RentalAccountant accountant = new();
         using(accountant)
@@ -634,25 +727,25 @@ internal sealed class ReconciliationMemoryAccountabilityTests
             //Inject the pool into both sessions through the pool-bearing constructor; each session builds its
             //encoder (both roles) and decoder (initiator) over the pool and disposes them when the session is
             //disposed at the end of this scope.
-            using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, ContentHashContract, initiatorItems, DefaultBatchSize, pool);
-            using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, ContentHashContract, responderItems, DefaultBatchSize, pool);
+            using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, ContentHashContract, initiatorItems, DefaultBatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, pool);
+            using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, ContentHashContract, responderItems, DefaultBatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, pool);
 
             Dictionary<string, string> initiatorDirectory = BuildHashDirectory(initiatorSet);
             Dictionary<string, string> responderDirectory = BuildHashDirectory(responderSet);
             HashSet<string> initiatorHexes = [.. initiatorItems.Select(item => Convert.ToHexString(item.Span))];
 
             //The initiator partitions the decoded difference into a fetch for digests it lacks and a push for
-            //digests it holds in surplus; the responder serves fetches and both sides apply received elements.
-            ResolveReconciliationDifferenceDelegate<string> resolve = (decoded, _) =>
+            //digests it holds in surplus; each side reads what it sends and both sides apply received elements.
+            ResolveReconciliationDifferenceDelegate resolve = (decoded, _) =>
             {
                 ImmutableArray<ReadOnlyMemory<byte>>.Builder fetch = ImmutableArray.CreateBuilder<ReadOnlyMemory<byte>>();
-                ImmutableArray<ReconciliationElementEntry<string>>.Builder push = ImmutableArray.CreateBuilder<ReconciliationElementEntry<string>>();
+                ImmutableArray<ReadOnlyMemory<byte>>.Builder push = ImmutableArray.CreateBuilder<ReadOnlyMemory<byte>>();
                 foreach(ReadOnlyMemory<byte> item in decoded)
                 {
                     string hex = Convert.ToHexString(item.Span);
                     if(initiatorHexes.Contains(hex))
                     {
-                        push.Add(new ReconciliationElementEntry<string>(item, initiatorDirectory[hex]));
+                        push.Add(item);
                     }
                     else
                     {
@@ -660,11 +753,14 @@ internal sealed class ReconciliationMemoryAccountabilityTests
                     }
                 }
 
-                return new ReconciliationDifferenceResolution<string>(fetch.ToImmutable(), push.ToImmutable());
+                return new ReconciliationDifferenceResolution(fetch.ToImmutable(), push.ToImmutable());
             };
 
-            ServeReconciliationFetchDelegate<string> serve = items =>
-                [.. items.Select(item => new ReconciliationElementEntry<string>(item, responderDirectory[Convert.ToHexString(item.Span)]))];
+            ReadReconciliationEntriesDelegate<string> readPush = items =>
+                [.. items.Select(item => new ReconciliationElementEntry<string>(item, initiatorDirectory[Convert.ToHexString(item.Span)]))];
+
+            ReadReconciliationEntriesDelegate<string> serve = items =>
+                [.. items.Select(item => responderDirectory.TryGetValue(Convert.ToHexString(item.Span), out string? value) ? new ReconciliationElementEntry<string>(item, value) : null)];
 
             OrSet<string> initiatorResult = initiatorSet;
             ApplyReconciliationElementsDelegate<string> applyToInitiator = (entries, _, ct) =>
@@ -674,7 +770,7 @@ internal sealed class ReconciliationMemoryAccountabilityTests
                     initiatorResult = initiatorResult.Add(entry.Element, R2);
                 }
 
-                return new ValueTask<ImmutableArray<DotState>>(ImmutableArray<DotState>.Empty);
+                return ValueTask.CompletedTask;
             };
 
             OrSet<string> responderResult = responderSet;
@@ -685,13 +781,13 @@ internal sealed class ReconciliationMemoryAccountabilityTests
                     responderResult = responderResult.Add(entry.Element, R3);
                 }
 
-                return new ValueTask<ImmutableArray<DotState>>(ImmutableArray<DotState>.Empty);
+                return ValueTask.CompletedTask;
             };
 
-            Task initiatorRun = initiator.RunAsync(Forward(responder), resolve, null, applyToInitiator, cancellationToken: cancellationToken);
-            Task responderRun = responder.RunAsync(Forward(initiator), null, serve, applyToResponder, cancellationToken: cancellationToken);
+            Task initiatorRun = initiator.RunAsync(Forward(responder), resolve, readPush, null, null, applyToInitiator, cancellationToken: cancellationToken);
+            Task responderRun = responder.RunAsync(Forward(initiator), null, serve, null, null, applyToResponder, cancellationToken: cancellationToken);
 
-            await DriveInitiatorToCompletionAsync(initiatorRun, responder, ContentHashContract, initiatorItems, responderItems, cancellationToken).ConfigureAwait(false);
+            await DriveInitiatorToCompletionAsync(initiator, initiatorRun, responder, responderRun, ContentHashContract, initiatorItems, responderItems, cancellationToken).ConfigureAwait(false);
 
             responder.Complete();
             await Task.WhenAll(initiatorRun, responderRun).ConfigureAwait(false);
@@ -718,8 +814,10 @@ internal sealed class ReconciliationMemoryAccountabilityTests
     /// answer round-trip through to the initiator's completion with no further trigger.
     /// </summary>
     private static async Task DriveInitiatorToCompletionAsync(
+        AntiEntropySession<string> initiator,
         Task initiatorRun,
         AntiEntropySession<string> responder,
+        Task responderRun,
         ReconciliationContract contract,
         IReadOnlyList<ReadOnlyMemory<byte>> initiatorItems,
         IReadOnlyList<ReadOnlyMemory<byte>> responderItems,
@@ -737,7 +835,7 @@ internal sealed class ReconciliationMemoryAccountabilityTests
             remote.Add(item.Span);
         }
 
-        using ReconciliationDecoder mirror = new(contract, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+        using ReconciliationDecoder mirror = new(contract, ReconciliationTestLimits.MaxAbsorbedSymbols, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
         int symbols = 0;
         while(!mirror.IsComplete)
         {
@@ -745,13 +843,13 @@ internal sealed class ReconciliationMemoryAccountabilityTests
             symbols++;
         }
 
-        int batches = (symbols + responder.BatchSize - 1) / responder.BatchSize;
+        int batches = (symbols + DefaultBatchSize - 1) / DefaultBatchSize;
         for(int batch = 0; batch < batches; batch++)
         {
-            await responder.TriggerBatchAsync(cancellationToken).ConfigureAwait(false);
+            await responder.TriggerBatchAsync(DefaultBatchSize, cancellationToken).ConfigureAwait(false);
         }
 
-        await initiatorRun.ConfigureAwait(false);
+        await ReconciliationPacing.EndInitiatorAsync(initiator, initiatorRun, responderRun).ConfigureAwait(false);
     }
 
 
@@ -854,7 +952,7 @@ internal sealed class ReconciliationMemoryAccountabilityTests
         using(RentalAccountant initiatorAccountant = new())
         {
             using BaseMemoryPool initiatorPool = new();
-            using(new AntiEntropySession<string>(AntiEntropyRole.Initiator, StructuralContract, items, initiatorPool))
+            using(new AntiEntropySession<string>(AntiEntropyRole.Initiator, StructuralContract, items, DefaultBatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, initiatorPool))
             {
             }
 
@@ -865,7 +963,7 @@ internal sealed class ReconciliationMemoryAccountabilityTests
         using(RentalAccountant responderAccountant = new())
         {
             using BaseMemoryPool responderPool = new();
-            using(new AntiEntropySession<string>(AntiEntropyRole.Responder, StructuralContract, items, responderPool))
+            using(new AntiEntropySession<string>(AntiEntropyRole.Responder, StructuralContract, items, DefaultBatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, responderPool))
             {
             }
 

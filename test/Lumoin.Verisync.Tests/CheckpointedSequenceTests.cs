@@ -20,7 +20,7 @@ internal sealed class CheckpointedSequenceTests
         Assert.IsEmpty(sequence.Values);
         Assert.IsEmpty(sequence.Checkpoint);
         Assert.IsNull(sequence.CheckpointBallot);
-        Assert.AreEqual(WellKnownSequenceStrategies.RgaV2, sequence.StrategyId);
+        Assert.AreEqual(WellKnownSequenceStrategies.RgaV3, sequence.StrategyId);
     }
 
 
@@ -40,16 +40,23 @@ internal sealed class CheckpointedSequenceTests
     {
         //The identifier is part of the replication contract: changing it is a protocol break, so it is
         //pinned literally here, not referenced through the constant it must equal.
-        Assert.AreEqual("verisync.sequence.rga.v2", WellKnownSequenceStrategies.CreateRga<string>().StrategyId);
+        Assert.AreEqual("verisync.sequence.rga.v3", WellKnownSequenceStrategies.CreateRga<string>().StrategyId);
+    }
+
+
+    /// <summary>The run-length strategy's identifier is pinned literally, as the other two are.</summary>
+    [TestMethod]
+    public void TheCompactableRgaStrategyIdentifierIsPinned()
+    {
+        Assert.AreEqual("verisync.sequence.rga-rle.v3", WellKnownSequenceStrategies.CreateRgaRle<string>().StrategyId);
     }
 
 
     [TestMethod]
     public void TheOffsetStrategyIdentifierIsPinned()
     {
-        //offset.v2 certifies both removal kinds; the v1 identifier's semantics no longer exist in code,
-        //and published identifiers never change meaning.
-        Assert.AreEqual("verisync.sequence.offset.v2", WellKnownSequenceStrategies.CreateOffset<string>().StrategyId);
+        //Published identifiers never change meaning, so a change of semantics or state shape is a new one.
+        Assert.AreEqual("verisync.sequence.offset.v3", WellKnownSequenceStrategies.CreateOffset<string>().StrategyId);
     }
 
 
@@ -85,7 +92,7 @@ internal sealed class CheckpointedSequenceTests
         Assert.IsNotNull(withA.CausalContext);
         Assert.AreEqual(1, withA.CausalContext![R1]);
 
-        //offset.v2 advertises a live causal context too, and its dotted removes tick it through the
+        //The offset strategy advertises a live causal context too, and its dotted removes tick it through the
         //container wiring: one insert plus one remove reads two on R1's axis.
         CheckpointedSequence<OffsetAnchoredSequence<string>, string, OffsetAddress> offset =
             CheckpointedSequence<OffsetAnchoredSequence<string>, string, OffsetAddress>.Create(
@@ -179,7 +186,7 @@ internal sealed class CheckpointedSequenceTests
         CheckpointedSequence<Rga<string>, string, Dot> standard = NewSequence();
         CheckpointedSequence<Rga<string>, string, Dot> renamed = CheckpointedSequence<Rga<string>, string, Dot>.Create(new SequenceCrdtContext<Rga<string>, string, Dot>
         {
-            StrategyId = "verisync.sequence.rga.v2-experimental",
+            StrategyId = "verisync.sequence.rga.v3-experimental",
             Empty = variant.Empty,
             InsertAtHead = variant.InsertAtHead,
             InsertAfter = variant.InsertAfter,
@@ -306,6 +313,211 @@ internal sealed class CheckpointedSequenceTests
 
 
     /// <summary>
+    /// A sealer asked to seal a frontier above its own causal context refuses before it certifies anything, so
+    /// no proposal reaches the register.
+    /// </summary>
+    [TestMethod]
+    public void SealRefusesAFrontierTheSealerHasNotObserved()
+    {
+        SequenceCrdtContext<Rga<string>, string, Dot> wired = WellKnownSequenceStrategies.CreateRgaRle<string>();
+        int certified = 0;
+        var counting = new SequenceCrdtContext<Rga<string>, string, Dot>
+        {
+            StrategyId = wired.StrategyId,
+            Empty = wired.Empty,
+            InsertAtHead = wired.InsertAtHead,
+            InsertAfter = wired.InsertAfter,
+            Remove = wired.Remove,
+            Merge = wired.Merge,
+            Values = wired.Values,
+            Compact = wired.Compact,
+            TranslateAnchor = wired.TranslateAnchor,
+            CausalContext = wired.CausalContext,
+            CertifyProjection = (sequence, frontier) =>
+            {
+                certified++;
+
+                return wired.CertifyProjection!(sequence, frontier);
+            }
+        };
+        (CheckpointedSequence<Rga<string>, string, Dot> withA, _) =
+            CheckpointedSequence<Rga<string>, string, Dot>.Create(counting, Canonicalize, Sha256).InsertAtHead("A", R1);
+        CasPaxosRegister<CheckpointCommitment> register = CasPaxosRegister<CheckpointCommitment>.WithAcceptors(3);
+
+        Assert.ThrowsExactly<InvalidOperationException>(() => withA.Seal(register, new Ballot(1, R1), withA.CausalContext!.Increment(R2)));
+        Assert.ThrowsExactly<InvalidOperationException>(() => withA.Seal(register, new Ballot(1, R1), VectorClock.Empty.Increment(R2)));
+        Assert.AreEqual(0, certified);
+    }
+
+
+    /// <summary>A frontier equal to or below the sealer's causal context seals.</summary>
+    [TestMethod]
+    public void SealAcceptsAFrontierAtOrBelowTheSealersContext()
+    {
+        (CheckpointedSequence<Rga<string>, string, Dot> withA, Dot idA) = Sealable().InsertAtHead("A", R1);
+        (CheckpointedSequence<Rga<string>, string, Dot> withB, _) = withA.InsertAfter(idA, "B", R1);
+
+        (_, _, _, bool equalSealed) = withB.Seal(CasPaxosRegister<CheckpointCommitment>.WithAcceptors(3), new Ballot(1, R1), withB.CausalContext!);
+        (_, _, _, bool belowSealed) = withB.Seal(CasPaxosRegister<CheckpointCommitment>.WithAcceptors(3), new Ballot(1, R1), withA.CausalContext!);
+
+        Assert.IsTrue(equalSealed);
+        Assert.IsTrue(belowSealed);
+    }
+
+
+    /// <summary>
+    /// A strategy that certifies and compacts but exposes no causal context cannot be sealed or apply a seal,
+    /// because the container cannot tell whether the member has observed the frontier. The same strategy with the
+    /// context wired does both.
+    /// </summary>
+    [TestMethod]
+    public void SealingRequiresTheStrategyToExposeItsCausalContext()
+    {
+        SequenceCrdtContext<Rga<string>, string, Dot> wired = WellKnownSequenceStrategies.CreateRgaRle<string>();
+        SequenceCrdtContext<Rga<string>, string, Dot> With(SequenceCausalContextDelegate<Rga<string>>? causalContext) => new()
+        {
+            StrategyId = wired.StrategyId,
+            Empty = wired.Empty,
+            InsertAtHead = wired.InsertAtHead,
+            InsertAfter = wired.InsertAfter,
+            Remove = wired.Remove,
+            Merge = wired.Merge,
+            Values = wired.Values,
+            Compact = wired.Compact,
+            CausalContext = causalContext,
+            CertifyProjection = wired.CertifyProjection
+        };
+        (CheckpointedSequence<Rga<string>, string, Dot> blind, _) = CheckpointedSequence<Rga<string>, string, Dot>.Create(With(null), Canonicalize, Sha256).InsertAtHead("A", R1);
+        (CheckpointedSequence<Rga<string>, string, Dot> sighted, _) = CheckpointedSequence<Rga<string>, string, Dot>.Create(With(wired.CausalContext), Canonicalize, Sha256).InsertAtHead("A", R1);
+        VectorClock frontier = sighted.CausalContext!;
+        CasPaxosRegister<CheckpointCommitment> register = CasPaxosRegister<CheckpointCommitment>.WithAcceptors(3);
+
+        (_, _, ChangeOutcome<CheckpointCommitment> outcome, bool wasSealed) = sighted.Seal(register, new Ballot(1, R1), frontier);
+        InvalidOperationException sealing = Assert.ThrowsExactly<InvalidOperationException>(() => blind.Seal(register, new Ballot(1, R1), frontier));
+        InvalidOperationException applying = Assert.ThrowsExactly<InvalidOperationException>(() => blind.ApplyCommittedSeal(outcome.Value!, new Ballot(1, R1)));
+
+        Assert.IsTrue(wasSealed);
+        Assert.IsNotNull(sighted.ApplyCommittedSeal(outcome.Value!, new Ballot(1, R1)).Commitment);
+        Assert.Contains("exposes no causal context", sealing.Message);
+        Assert.Contains("exposes no causal context", applying.Message);
+    }
+
+
+    /// <summary>
+    /// The zero ballot names no round, so a commitment cannot have been learned at it; the first ballot can.
+    /// </summary>
+    [TestMethod]
+    public void ApplyCommittedSealRefusesTheZeroBallot()
+    {
+        (CheckpointedSequence<Rga<string>, string, Dot> withA, _) = Sealable().InsertAtHead("A", R1);
+        (_, _, ChangeOutcome<CheckpointCommitment> outcome, _) = withA.Seal(CasPaxosRegister<CheckpointCommitment>.WithAcceptors(3), new Ballot(1, R1), withA.CausalContext!);
+
+        ArgumentException thrown = Assert.ThrowsExactly<ArgumentException>(() => withA.ApplyCommittedSeal(outcome.Value!, default));
+
+        Assert.AreEqual("ballot", thrown.ParamName);
+        Assert.AreEqual(new Ballot(1, R1), withA.ApplyCommittedSeal(outcome.Value!, new Ballot(1, R1)).CheckpointBallot);
+    }
+
+
+    /// <summary>
+    /// A commitment above the recorded one is refused at a ballot that does not rise, and applied at one that
+    /// does. A repeat of the recorded commitment at an earlier ballot leaves the higher ballot standing, so a
+    /// merge still prefers this container's checkpoint.
+    /// </summary>
+    [TestMethod]
+    public void ApplyCommittedSealKeepsTheBallotAlignedWithTheChain()
+    {
+        CasPaxosRegister<CheckpointCommitment> register = CasPaxosRegister<CheckpointCommitment>.WithAcceptors(3);
+        (CheckpointedSequence<Rga<string>, string, Dot> withA, Dot idA) = Sealable().InsertAtHead("A", R1);
+        (CheckpointedSequence<Rga<string>, string, Dot> first, CasPaxosRegister<CheckpointCommitment> next, ChangeOutcome<CheckpointCommitment> firstOutcome, _) = withA.Seal(register, new Ballot(2, R1), withA.CausalContext!);
+        (CheckpointedSequence<Rga<string>, string, Dot> withB, _) = first.InsertAfter(idA, "B", R1);
+        (_, _, ChangeOutcome<CheckpointCommitment> secondOutcome, bool secondSealed) = withB.Seal(next, new Ballot(3, R1), withB.CausalContext!);
+        Assert.IsTrue(secondSealed);
+
+        InvalidOperationException thrown = Assert.ThrowsExactly<InvalidOperationException>(() => withB.ApplyCommittedSeal(secondOutcome.Value!, new Ballot(2, R1)));
+
+        Assert.Contains("the pair is misaligned", thrown.Message);
+        Assert.AreEqual(new Ballot(3, R1), withB.ApplyCommittedSeal(secondOutcome.Value!, new Ballot(3, R1)).CheckpointBallot);
+        Assert.AreEqual(new Ballot(2, R1), first.ApplyCommittedSeal(firstOutcome.Value!, new Ballot(1, R1)).CheckpointBallot);
+        Assert.AreEqual(new Ballot(4, R1), first.ApplyCommittedSeal(firstOutcome.Value!, new Ballot(4, R1)).CheckpointBallot);
+    }
+
+
+    /// <summary>
+    /// A register that never held the document's commitments chooses a later seal at any ballot. A seal whose
+    /// ballot does not rise above the recorded one, or whose frontier is behind it, leaves the container
+    /// unchanged, and one that extends the chain is recorded.
+    /// </summary>
+    [TestMethod]
+    public void SealOverAnotherRegisterRecordsOnlyWhatExtendsTheChain()
+    {
+        (CheckpointedSequence<Rga<string>, string, Dot> withA, Dot idA) = Sealable().InsertAtHead("A", R1);
+        (CheckpointedSequence<Rga<string>, string, Dot> withB, _) = withA.InsertAfter(idA, "B", R1);
+        VectorClock recordedAt = withB.CausalContext!;
+        (CheckpointedSequence<Rga<string>, string, Dot> recorded, _, _, bool wasSealed) = withB.Seal(Fresh(), new Ballot(5, R1), recordedAt);
+        Assert.IsTrue(wasSealed);
+        (CheckpointedSequence<Rga<string>, string, Dot> later, _) = recorded.InsertAfter(idA, "C", R1);
+        VectorClock ahead = later.CausalContext!;
+
+        foreach((int round, VectorClock frontier) in new[] { (2, ahead), (5, ahead), (6, withA.CausalContext!) })
+        {
+            (CheckpointedSequence<Rga<string>, string, Dot> refused, _, ChangeOutcome<CheckpointCommitment> outcome, bool isSealed) = later.Seal(Fresh(), new Ballot(round, R1), frontier);
+
+            Assert.IsTrue(outcome.IsChosen);
+            Assert.AreEqual(frontier, outcome.Value!.Frontier, "Another commitment was chosen, so the chain rule was not what refused the seal.");
+            Assert.IsFalse(isSealed);
+            Assert.AreSame(later, refused);
+        }
+
+        (CheckpointedSequence<Rga<string>, string, Dot> extended, _, _, bool extends) = later.Seal(Fresh(), new Ballot(6, R1), ahead);
+
+        Assert.IsTrue(extends);
+        Assert.AreEqual(new Ballot(6, R1), extended.CheckpointBallot);
+        Assert.AreEqual(ahead, extended.Commitment!.Frontier);
+
+        (CheckpointedSequence<Rga<string>, string, Dot> repeated, _, _, bool repeats) = later.Seal(Fresh(), new Ballot(2, R1), recordedAt);
+
+        Assert.IsTrue(repeats);
+        Assert.AreEqual(new Ballot(5, R1), repeated.CheckpointBallot, "A repeat learned at an earlier ballot lowered the recorded one.");
+
+        static CasPaxosRegister<CheckpointCommitment> Fresh() => CasPaxosRegister<CheckpointCommitment>.WithAcceptors(3);
+    }
+
+
+    /// <summary>
+    /// A strategy that wires no translation states that its anchors survive unchanged, so the container answers
+    /// each anchor exactly with itself.
+    /// </summary>
+    [TestMethod]
+    public void TranslateAnchorIsTheExactIdentityForAStrategyWithoutTranslation()
+    {
+        (CheckpointedSequence<Rga<string>, string, Dot> withA, Dot idA) = NewSequence().InsertAtHead("A", R1);
+
+        Assert.AreEqual(Translated.Exact(idA), withA.TranslateAnchor(idA));
+        Assert.IsEmpty(withA.Remove(withA.TranslateAnchor(idA)!, R1).Values);
+        Assert.ThrowsExactly<ArgumentNullException>(() => withA.TranslateAnchor(null!));
+        Assert.ThrowsExactly<ArgumentNullException>(() => withA.Remove((AnchorTranslation<Dot>)null!, R1));
+    }
+
+
+    /// <summary>
+    /// The container refuses a null anchor under its own parameter name, also over a strategy whose translation
+    /// names the parameter differently.
+    /// </summary>
+    [TestMethod]
+    public void TranslateAnchorNamesItsOwnParameterWhenTheAnchorIsNull()
+    {
+        CheckpointedSequence<OffsetAnchoredSequence<string>, string, OffsetAddress> offset =
+            CheckpointedSequence<OffsetAnchoredSequence<string>, string, OffsetAddress>.Create(
+                WellKnownSequenceStrategies.CreateOffset<string>(), Canonicalize, Sha256);
+
+        ArgumentNullException thrown = Assert.ThrowsExactly<ArgumentNullException>(() => offset.TranslateAnchor(null!));
+
+        Assert.AreEqual("anchor", thrown.ParamName);
+    }
+
+
+    /// <summary>
     /// Two containers with identical live content, checkpoint, and commitment but different checkpoint
     /// ballots are never equal.
     /// </summary>
@@ -382,7 +594,7 @@ internal sealed class CheckpointedSequenceTests
         CheckpointedSequence<Rga<string>, string, Dot> standard = NewSequence();
         CheckpointedSequence<Rga<string>, string, Dot> renamed = CheckpointedSequence<Rga<string>, string, Dot>.Create(new SequenceCrdtContext<Rga<string>, string, Dot>
         {
-            StrategyId = "verisync.sequence.rga.v2-equals-probe",
+            StrategyId = "verisync.sequence.rga.v3-equals-probe",
             Empty = variant.Empty,
             InsertAtHead = variant.InsertAtHead,
             InsertAfter = variant.InsertAfter,
@@ -433,26 +645,17 @@ internal sealed class CheckpointedSequenceTests
 
 
     /// <summary>
-    /// Sealing requires both delegates: a context that certifies a projection but does not compact still
-    /// refuses to seal, matching a context that does neither.
+    /// Sealing is refused under a strategy that lacks either one of the two delegates and wires everything else
+    /// sealing needs.
     /// </summary>
+    /// <param name="missing">The delegate the strategy does not wire.</param>
     [TestMethod]
-    public void SealRequiresBothCertifyAndCompactIndividually()
+    [DataRow(nameof(SequenceCrdtContext<,,>.CertifyProjection))]
+    [DataRow(nameof(SequenceCrdtContext<,,>.Compact))]
+    public void SealRefusesAStrategyWithoutCertifyOrWithoutCompact(string missing)
     {
-        SequenceCrdtContext<Rga<string>, string, Dot> wired = WellKnownSequenceStrategies.CreateRgaRle<string>();
-        var certifiesOnly = new SequenceCrdtContext<Rga<string>, string, Dot>
-        {
-            StrategyId = wired.StrategyId,
-            Empty = wired.Empty,
-            InsertAtHead = wired.InsertAtHead,
-            InsertAfter = wired.InsertAfter,
-            Remove = wired.Remove,
-            Merge = wired.Merge,
-            Values = wired.Values,
-            CertifyProjection = wired.CertifyProjection
-        };
         (CheckpointedSequence<Rga<string>, string, Dot> withA, _) =
-            CheckpointedSequence<Rga<string>, string, Dot>.Create(certifiesOnly, Canonicalize, Sha256).InsertAtHead("A", R1);
+            CheckpointedSequence<Rga<string>, string, Dot>.Create(StrategyWithout(missing), Canonicalize, Sha256).InsertAtHead("A", R1);
         CasPaxosRegister<CheckpointCommitment> register = CasPaxosRegister<CheckpointCommitment>.WithAcceptors(3);
 
         Assert.ThrowsExactly<InvalidOperationException>(() => withA.Seal(register, new Ballot(1, R1), VectorClock.Empty));
@@ -491,26 +694,17 @@ internal sealed class CheckpointedSequenceTests
 
 
     /// <summary>
-    /// ApplyCommittedSeal requires both delegates just as Seal does: a context that certifies a projection but
-    /// does not compact refuses to apply a committed seal, even one whose digest matches.
+    /// Applying a committed seal whose digest matches is refused under a strategy that lacks either one of the two
+    /// delegates and wires everything else applying needs.
     /// </summary>
+    /// <param name="missing">The delegate the strategy does not wire.</param>
     [TestMethod]
-    public void ApplyCommittedSealRequiresBothCertifyAndCompactIndividually()
+    [DataRow(nameof(SequenceCrdtContext<,,>.CertifyProjection))]
+    [DataRow(nameof(SequenceCrdtContext<,,>.Compact))]
+    public void ApplyCommittedSealRefusesAStrategyWithoutCertifyOrWithoutCompact(string missing)
     {
-        SequenceCrdtContext<Rga<string>, string, Dot> wired = WellKnownSequenceStrategies.CreateRgaRle<string>();
-        var certifiesOnly = new SequenceCrdtContext<Rga<string>, string, Dot>
-        {
-            StrategyId = wired.StrategyId,
-            Empty = wired.Empty,
-            InsertAtHead = wired.InsertAtHead,
-            InsertAfter = wired.InsertAfter,
-            Remove = wired.Remove,
-            Merge = wired.Merge,
-            Values = wired.Values,
-            CertifyProjection = wired.CertifyProjection
-        };
         (CheckpointedSequence<Rga<string>, string, Dot> withA, _) =
-            CheckpointedSequence<Rga<string>, string, Dot>.Create(certifiesOnly, Canonicalize, Sha256).InsertAtHead("A", R1);
+            CheckpointedSequence<Rga<string>, string, Dot>.Create(StrategyWithout(missing), Canonicalize, Sha256).InsertAtHead("A", R1);
         var committed = new CheckpointCommitment(VectorClock.Empty, Sha256(Canonicalize(withA.Live.CertifiedProjection(VectorClock.Empty))));
 
         Assert.ThrowsExactly<InvalidOperationException>(() => withA.ApplyCommittedSeal(committed, new Ballot(1, R1)));
@@ -634,8 +828,10 @@ internal sealed class CheckpointedSequenceTests
         Assert.IsTrue(aSealed);
 
         CasPaxosRegister<CheckpointCommitment> registerB = CasPaxosRegister<CheckpointCommitment>.WithAcceptors(3);
+        (CheckpointedSequence<Rga<string>, string, Dot> withA, Dot idA) = Sealable().InsertAtHead("A", R1);
+        CheckpointedSequence<Rga<string>, string, Dot> removed = withA.Remove(idA, R1);
         (CheckpointedSequence<Rga<string>, string, Dot> sealedB, _, _, bool bSealed) =
-            Sealable().Seal(registerB, new Ballot(1, R1), VectorClock.Empty.Increment(R1));
+            removed.Seal(registerB, new Ballot(1, R1), removed.CausalContext!);
         Assert.IsTrue(bSealed);
 
         Assert.IsEmpty(sealedA.Checkpoint);
@@ -693,32 +889,174 @@ internal sealed class CheckpointedSequenceTests
 
 
     /// <summary>
-    /// Merge keeps this container's own checkpoint when the ballots are tied: the retention rule is
-    /// mine >= theirs, so an equal ballot favors the receiver, not the argument.
+    /// Two containers that record different commitments at one ballot are refused in both operand orders, whether
+    /// the commitments differ in the frontier or in the digest alone.
     /// </summary>
+    /// <remarks>
+    /// Each conflicting operand differs from the one the accepted merge takes by one part of its commitment. The
+    /// live sequences of all of them merge, so only the commitment rule refuses.
+    /// </remarks>
     [TestMethod]
-    public void MergeKeepsThisCheckpointOnATiedBallot()
+    public void MergeRefusesDifferentCommitmentsAtOneBallot()
     {
         Ballot tie = new(5, R1);
-        CasPaxosRegister<CheckpointCommitment> registerA = CasPaxosRegister<CheckpointCommitment>.WithAcceptors(3);
-        (CheckpointedSequence<Rga<string>, string, Dot> withA, _) = Sealable().InsertAtHead("a", R1);
-        (CheckpointedSequence<Rga<string>, string, Dot> sealedA, _, _, bool aSealed) = withA.Seal(registerA, tie, withA.CausalContext!);
+        (CheckpointedSequence<Rga<string>, string, Dot> withA, Dot idA) = Sealable().InsertAtHead("a", R1);
+        (CheckpointedSequence<Rga<string>, string, Dot> withB, _) = withA.InsertAfter(idA, "b", R1);
+        VectorClock frontier = withA.CausalContext!;
+        CheckpointedSequence<Rga<string>, string, Dot> recorded = SealAt(withB, frontier);
+        CheckpointedSequence<Rga<string>, string, Dot> same = SealAt(withA, frontier);
 
-        CasPaxosRegister<CheckpointCommitment> registerB = CasPaxosRegister<CheckpointCommitment>.WithAcceptors(3);
-        (CheckpointedSequence<Rga<string>, string, Dot> withB, _) = Sealable().InsertAtHead("b", R2);
-        (CheckpointedSequence<Rga<string>, string, Dot> sealedB, _, _, bool bSealed) = withB.Seal(registerB, tie, withB.CausalContext!);
+        CheckpointedSequence<Rga<string>, string, Dot> otherFrontier = SealAt(withB, withB.CausalContext!);
 
-        Assert.IsTrue(aSealed);
-        Assert.IsTrue(bSealed);
-        Assert.AreEqual(tie, sealedA.CheckpointBallot);
-        Assert.AreEqual(tie, sealedB.CheckpointBallot);
+        //The other encoder gives the same content another digest at the same frontier.
+        CheckpointedSequence<Rga<string>, string, Dot> otherEncoder = CheckpointedSequence<Rga<string>, string, Dot>.Adopt(
+            WellKnownSequenceStrategies.CreateRgaRle<string>(), static entries => (byte[])[1, .. Canonicalize(entries).Span], Sha256, withB.Live);
+        CheckpointedSequence<Rga<string>, string, Dot> otherDigest = SealAt(otherEncoder, frontier);
 
-        CheckpointedSequence<Rga<string>, string, Dot> merged = sealedA.Merge(sealedB);
+        Assert.AreEqual(recorded.Commitment, same.Commitment);
+        Assert.AreEqual(recorded.Commitment!.Frontier, otherDigest.Commitment!.Frontier);
+        CheckpointedSequence<Rga<string>, string, Dot> accepted = recorded.Merge(same);
+        Assert.AreEqual(tie, accepted.CheckpointBallot);
+        Assert.AreEqual(accepted, same.Merge(recorded));
 
-        Assert.AreEqual(tie, merged.CheckpointBallot);
-        Assert.AreEqual(sealedA.Commitment, merged.Commitment);
+        foreach(CheckpointedSequence<Rga<string>, string, Dot> conflicting in new[] { otherFrontier, otherDigest })
+        {
+            Assert.AreEqual(recorded.CheckpointBallot, conflicting.CheckpointBallot);
+            Assert.AreNotEqual(recorded.Commitment, conflicting.Commitment);
+            _ = recorded.Live.Merge(conflicting.Live);
+
+            Assert.Contains("different commitments at one ballot", Assert.ThrowsExactly<InvalidOperationException>(() => recorded.Merge(conflicting)).Message);
+            Assert.Contains("different commitments at one ballot", Assert.ThrowsExactly<InvalidOperationException>(() => conflicting.Merge(recorded)).Message);
+        }
+
+        CheckpointedSequence<Rga<string>, string, Dot> SealAt(CheckpointedSequence<Rga<string>, string, Dot> sequence, VectorClock at)
+        {
+            (CheckpointedSequence<Rga<string>, string, Dot> container, _, _, bool isSealed) = sequence.Seal(CasPaxosRegister<CheckpointCommitment>.WithAcceptors(3), tie, at);
+            Assert.IsTrue(isSealed);
+
+            return container;
+        }
+    }
+
+
+    /// <summary>
+    /// A container recorded at a higher ballot merges when its frontier dominates or equals the one recorded at the
+    /// lower ballot, and is refused in both operand orders when its frontier is behind or concurrent to it.
+    /// </summary>
+    /// <remarks>
+    /// Every higher operand is sealed over one live sequence at one ballot, so they differ only in the frontier.
+    /// Their live sequences all merge with the lower operand's, so only the chain rule refuses.
+    /// </remarks>
+    [TestMethod]
+    public void MergeRefusesAHigherBallotWhoseFrontierLeavesTheChain()
+    {
+        (CheckpointedSequence<Rga<string>, string, Dot> withA, Dot idA) = Sealable().InsertAtHead("a", R1);
+        (CheckpointedSequence<Rga<string>, string, Dot> withB, _) = withA.InsertAfter(idA, "b", R1);
+        (CheckpointedSequence<Rga<string>, string, Dot> withC, _) = withB.InsertAfter(idA, "c", R2);
+        VectorClock recordedAt = withB.CausalContext!;
+        VectorClock above = withC.CausalContext!;
+        VectorClock behind = withA.CausalContext!;
+        VectorClock concurrent = behind.Merge(VectorClock.FromState(new VectorClockState([new ReplicaCounterEntry([.. R2.AsSpan()], above[R2])])));
+        Assert.AreEqual(Causality.After, above.Compare(recordedAt));
+        Assert.AreEqual(Causality.Before, behind.Compare(recordedAt));
+        Assert.AreEqual(Causality.Concurrent, concurrent.Compare(recordedAt));
+        CheckpointedSequence<Rga<string>, string, Dot> lower = SealAt(withB, new Ballot(5, R1), recordedAt);
+
+        foreach(VectorClock frontier in new[] { above, recordedAt })
+        {
+            CheckpointedSequence<Rga<string>, string, Dot> higher = SealAt(withC, new Ballot(6, R1), frontier);
+            CheckpointedSequence<Rga<string>, string, Dot> merged = lower.Merge(higher);
+
+            Assert.AreEqual(merged, higher.Merge(lower));
+            Assert.AreEqual(higher.CheckpointBallot, merged.CheckpointBallot);
+            Assert.AreEqual(higher.Commitment, merged.Commitment);
+            Assert.AreSequenceEqual(higher.Checkpoint.ToArray(), merged.Checkpoint.ToArray());
+            Assert.HasCount(3, RestorableMerge.Check(merged.Live).Values);
+        }
+
+        foreach(VectorClock frontier in new[] { behind, concurrent })
+        {
+            CheckpointedSequence<Rga<string>, string, Dot> higher = SealAt(withC, new Ballot(6, R1), frontier);
+            _ = lower.Live.Merge(higher.Live);
+
+            Assert.Contains("form a chain", Assert.ThrowsExactly<InvalidOperationException>(() => lower.Merge(higher)).Message);
+            Assert.Contains("form a chain", Assert.ThrowsExactly<InvalidOperationException>(() => higher.Merge(lower)).Message);
+        }
+
+        static CheckpointedSequence<Rga<string>, string, Dot> SealAt(CheckpointedSequence<Rga<string>, string, Dot> sequence, Ballot ballot, VectorClock at)
+        {
+            (CheckpointedSequence<Rga<string>, string, Dot> container, _, _, bool isSealed) = sequence.Seal(CasPaxosRegister<CheckpointCommitment>.WithAcceptors(3), ballot, at);
+            Assert.IsTrue(isSealed);
+
+            return container;
+        }
+    }
+
+
+    /// <summary>
+    /// The chain rule is checked before the live sequences merge, so a refused container never reaches the
+    /// strategy, and an accepted one does.
+    /// </summary>
+    [TestMethod]
+    public void MergeChecksTheChainBeforeTheLiveSequences()
+    {
+        SequenceCrdtContext<Rga<string>, string, Dot> wired = WellKnownSequenceStrategies.CreateRgaRle<string>();
+        int merges = 0;
+        var counting = new SequenceCrdtContext<Rga<string>, string, Dot>
+        {
+            StrategyId = wired.StrategyId,
+            Empty = wired.Empty,
+            InsertAtHead = wired.InsertAtHead,
+            InsertAfter = wired.InsertAfter,
+            Remove = wired.Remove,
+            Merge = (left, right) =>
+            {
+                merges++;
+
+                return wired.Merge(left, right);
+            },
+            Values = wired.Values,
+            Compact = wired.Compact,
+            CausalContext = wired.CausalContext,
+            CertifyProjection = wired.CertifyProjection
+        };
+        (CheckpointedSequence<Rga<string>, string, Dot> withA, _) =
+            CheckpointedSequence<Rga<string>, string, Dot>.Create(counting, Canonicalize, Sha256).InsertAtHead("a", R1);
+        (CheckpointedSequence<Rga<string>, string, Dot> low, _, _, _) = withA.Seal(CasPaxosRegister<CheckpointCommitment>.WithAcceptors(3), new Ballot(5, R1), withA.CausalContext!);
+        (CheckpointedSequence<Rga<string>, string, Dot> behind, _, _, _) = withA.Seal(CasPaxosRegister<CheckpointCommitment>.WithAcceptors(3), new Ballot(6, R1), VectorClock.Empty);
+        (CheckpointedSequence<Rga<string>, string, Dot> level, _, _, _) = withA.Seal(CasPaxosRegister<CheckpointCommitment>.WithAcceptors(3), new Ballot(6, R1), withA.CausalContext!);
+
+        Assert.ThrowsExactly<InvalidOperationException>(() => low.Merge(behind));
+        Assert.AreEqual(0, merges);
+
+        _ = low.Merge(level);
+        Assert.AreEqual(1, merges);
+    }
+
+
+    /// <summary>
+    /// A sealer and a member that applied its commitment at the same ballot merge to one container in both operand
+    /// orders after further edits on each side, and the merged live sequence restores to itself.
+    /// </summary>
+    [TestMethod]
+    public void MergeAcceptsOneCommitmentAtOneBallot()
+    {
+        Ballot ballot = new(5, R1);
+        (CheckpointedSequence<Rga<string>, string, Dot> withA, Dot idA) = Sealable().InsertAtHead("a", R1);
+        (CheckpointedSequence<Rga<string>, string, Dot> sealer, _, ChangeOutcome<CheckpointCommitment> outcome, bool isSealed) =
+            withA.Seal(CasPaxosRegister<CheckpointCommitment>.WithAcceptors(3), ballot, withA.CausalContext!);
+        Assert.IsTrue(isSealed);
+        (CheckpointedSequence<Rga<string>, string, Dot> one, _) = sealer.InsertAfter(idA, "b", R1);
+        (CheckpointedSequence<Rga<string>, string, Dot> two, _) = withA.ApplyCommittedSeal(outcome.Value!, ballot).InsertAfter(idA, "c", R2);
+
+        CheckpointedSequence<Rga<string>, string, Dot> merged = one.Merge(two);
+
+        Assert.AreEqual(merged, two.Merge(one));
+        Assert.AreEqual(ballot, merged.CheckpointBallot);
+        Assert.AreEqual(outcome.Value, merged.Commitment);
         string[] expected = ["a"];
         Assert.AreSequenceEqual(expected, CheckpointValues(merged.Checkpoint));
+        Assert.HasCount(3, RestorableMerge.Check(merged.Live).Values);
     }
 
 
@@ -770,6 +1108,34 @@ internal sealed class CheckpointedSequenceTests
     private static CheckpointedSequence<Rga<string>, string, Dot> Sealable()
     {
         return CheckpointedSequence<Rga<string>, string, Dot>.Create(WellKnownSequenceStrategies.CreateRgaRle<string>(), Canonicalize, Sha256);
+    }
+
+
+    /// <summary>Builds the sealable strategy without one delegate that sealing needs.</summary>
+    /// <param name="missing">The name of the delegate to leave out.</param>
+    /// <returns>The strategy.</returns>
+    /// <exception cref="ArgumentOutOfRangeException">Thrown when <paramref name="missing"/> names neither delegate.</exception>
+    private static SequenceCrdtContext<Rga<string>, string, Dot> StrategyWithout(string missing)
+    {
+        SequenceCrdtContext<Rga<string>, string, Dot> wired = WellKnownSequenceStrategies.CreateRgaRle<string>();
+        if(missing is not (nameof(wired.CertifyProjection) or nameof(wired.Compact)))
+        {
+            throw new ArgumentOutOfRangeException(nameof(missing), missing, "The name is of neither delegate.");
+        }
+
+        return new SequenceCrdtContext<Rga<string>, string, Dot>
+        {
+            StrategyId = wired.StrategyId,
+            Empty = wired.Empty,
+            InsertAtHead = wired.InsertAtHead,
+            InsertAfter = wired.InsertAfter,
+            Remove = wired.Remove,
+            Merge = wired.Merge,
+            Values = wired.Values,
+            CausalContext = wired.CausalContext,
+            Compact = missing == nameof(wired.Compact) ? null : wired.Compact,
+            CertifyProjection = missing == nameof(wired.CertifyProjection) ? null : wired.CertifyProjection
+        };
     }
 
 

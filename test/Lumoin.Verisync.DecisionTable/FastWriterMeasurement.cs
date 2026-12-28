@@ -12,16 +12,15 @@ namespace Lumoin.Verisync.DecisionTable;
 /// writer's activation is its arrival and this wait added together, so the client-visible latency of any
 /// reading below is that reading plus this wait.
 /// </param>
-/// <param name="FastAcceptedCount">How many acceptors accepted the fast round, across all of them.</param>
+/// <param name="FastAcceptedCount">How many acceptors were known to have accepted the fast round when it settled.</param>
 /// <param name="FastWriteReturnedMicroseconds">
 /// THE SHIPPED INSTANT: when the fast write returned, measured from this writer's own activation. The shipped
-/// proposer gathers every phase over all acceptors and does not act on the first quorum, so this is paced by
-/// the FARTHEST acceptor.
+/// proposer settles a phase on its first quorum, or once that quorum is out of reach.
 /// </param>
 /// <param name="FastQuorumReachedMicroseconds">
-/// THE QUORUM INSTANT: when the fast-quorum-th accepting reply landed, measured from this writer's own
-/// activation, or <see langword="null"/> when no fast quorum ever did. This is what the distance arithmetic
-/// prices and what a first-quorum proposer would get.
+/// THE QUORUM INSTANT: when the fast-quorum-th accepting reply landed at the transport, measured from this
+/// writer's own activation, or <see langword="null"/> when no fast quorum ever did. This is what the distance
+/// arithmetic prices.
 /// </param>
 /// <param name="ReachedFastQuorum">The oracle reading: whether this write reached a fast quorum across every acceptor.</param>
 /// <param name="RecoveryEntered">Whether the writer fell back to a classic recovery round.</param>
@@ -48,8 +47,8 @@ namespace Lumoin.Verisync.DecisionTable;
 /// ledger, and the arrival is carried beside it so the client-visible currency stays reconstructable exactly.
 /// </para>
 /// <para>
-/// BOTH LATENCY READINGS ARE REPORTED, ALWAYS. Reporting only the shipped instant makes the distance
-/// arithmetic look wrong; reporting only the quorum instant measures a proposer that does not exist.
+/// BOTH LATENCY READINGS ARE REPORTED, ALWAYS. They coincide for a committed fast write, and a contended one has
+/// the shipped instant alone.
 /// </para>
 /// </remarks>
 internal sealed record FastWriterMeasurement(

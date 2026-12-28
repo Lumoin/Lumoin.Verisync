@@ -39,9 +39,9 @@ namespace Lumoin.Verisync.Tests;
 [TestClass]
 internal sealed class QuePaxaMessageJsonTests
 {
-    private const string RequestTemplate = """{"step":$STEP,"proposal":{"priority":$PRIORITY,"owner":{"replica":"$REPLICA","lane":$LANE},"value":"v"}}""";
+    private const string RequestTemplate = """{"step":$STEP,"proposal":{"priority":$PRIORITY,"owner":{"replica":"$REPLICA","epoch":0,"lane":$LANE},"value":"v"}}""";
     private const string ReplyTemplate = """{"step":$STEP,"first":$FIRST,"priorAggregate":$PRIORAGGREGATE}""";
-    private const string ProposalTemplate = """{"priority":$PRIORITY,"owner":{"replica":"$REPLICA","lane":$LANE},"value":"v"}""";
+    private const string ProposalTemplate = """{"priority":$PRIORITY,"owner":{"replica":"$REPLICA","epoch":0,"lane":$LANE},"value":"v"}""";
     private const string RecorderStateTemplate = """{"step":$STEP,"first":$FIRST,"currentAggregate":$CURRENTAGGREGATE,"priorAggregate":$PRIORAGGREGATE}""";
 
     private static ProposerLane LaneA { get; } = ProposerLane.For(Replica(1));
@@ -178,20 +178,21 @@ internal sealed class QuePaxaMessageJsonTests
     [TestMethod]
     public void MissingRequiredFieldsFailClosed()
     {
-        //The request: its two fields, then each of the proposal's three, then each of the lane's two.
-        RejectsRequest("""{"proposal":{"priority":1,"owner":{"replica":"$REPLICA","lane":0},"value":"v"}}""");
+        //The request: its two fields, then each of the proposal's three, then each of the lane's three.
+        RejectsRequest("""{"proposal":{"priority":1,"owner":{"replica":"$REPLICA","epoch":0,"lane":0},"value":"v"}}""");
         RejectsRequest("""{"step":4}""");
-        RejectsRequest("""{"step":4,"proposal":{"owner":{"replica":"$REPLICA","lane":0},"value":"v"}}""");
+        RejectsRequest("""{"step":4,"proposal":{"owner":{"replica":"$REPLICA","epoch":0,"lane":0},"value":"v"}}""");
         RejectsRequest("""{"step":4,"proposal":{"priority":1,"value":"v"}}""");
-        RejectsRequest("""{"step":4,"proposal":{"priority":1,"owner":{"replica":"$REPLICA","lane":0}}}""");
-        RejectsRequest("""{"step":4,"proposal":{"priority":1,"owner":{"lane":0},"value":"v"}}""");
-        RejectsRequest("""{"step":4,"proposal":{"priority":1,"owner":{"replica":"$REPLICA"},"value":"v"}}""");
+        RejectsRequest("""{"step":4,"proposal":{"priority":1,"owner":{"replica":"$REPLICA","epoch":0,"lane":0}}}""");
+        RejectsRequest("""{"step":4,"proposal":{"priority":1,"owner":{"replica":"$REPLICA","lane":0},"value":"v"}}""");
+        RejectsRequest("""{"step":4,"proposal":{"priority":1,"owner":{"epoch":0,"lane":0},"value":"v"}}""");
+        RejectsRequest("""{"step":4,"proposal":{"priority":1,"owner":{"replica":"$REPLICA","epoch":0},"value":"v"}}""");
 
         //The reply's three fields, the prior aggregate included, because it is written as an explicit null
         //rather than omitted and is therefore required present.
-        RejectsReply("""{"first":{"priority":1,"owner":{"replica":"$REPLICA","lane":0},"value":"v"},"priorAggregate":null}""");
+        RejectsReply("""{"first":{"priority":1,"owner":{"replica":"$REPLICA","epoch":0,"lane":0},"value":"v"},"priorAggregate":null}""");
         RejectsReply("""{"step":4,"priorAggregate":null}""");
-        RejectsReply("""{"step":4,"first":{"priority":1,"owner":{"replica":"$REPLICA","lane":0},"value":"v"}}""");
+        RejectsReply("""{"step":4,"first":{"priority":1,"owner":{"replica":"$REPLICA","epoch":0,"lane":0},"value":"v"}}""");
     }
 
 
@@ -219,11 +220,73 @@ internal sealed class QuePaxaMessageJsonTests
         //omitted precisely so that an absent one is malformed, and an absent one that fell through to the
         //proposal reader would still be refused, but for the wrong reason and without naming the field.
         MessageDeserializationException absentPriorAggregate = Assert.ThrowsExactly<MessageDeserializationException>(
-            () => DeserializeReply(Resolve("""{"step":4,"first":{"priority":1,"owner":{"replica":"$REPLICA","lane":0},"value":"v"}}""")));
+            () => DeserializeReply(Resolve("""{"step":4,"first":{"priority":1,"owner":{"replica":"$REPLICA","epoch":0,"lane":0},"value":"v"}}""")));
 
         Assert.IsInstanceOfType<JsonException>(absentPriorAggregate.InnerException);
         Assert.Contains("priorAggregate", absentPriorAggregate.InnerException!.Message);
         Assert.Contains("A record reply", absentPriorAggregate.InnerException.Message);
+    }
+
+
+    /// <summary>
+    /// A lane that omits its epoch is refused by the field's name in every document that carries a lane, and is
+    /// never read as the first epoch.
+    /// </summary>
+    [TestMethod]
+    public void ALaneWithoutItsEpochIsRefusedByNameInEveryDocument()
+    {
+        string proposal = Resolve("""{"priority":1,"owner":{"replica":"$REPLICA","lane":0},"value":"v"}""");
+
+        MessageDeserializationException[] failures =
+        [
+            Assert.ThrowsExactly<MessageDeserializationException>(() => DeserializeRequest($$"""{"step":4,"proposal":{{proposal}}}""")),
+            Assert.ThrowsExactly<MessageDeserializationException>(() => DeserializeReply(ReplyJson(step: "4", first: proposal, priorAggregate: "null"))),
+            Assert.ThrowsExactly<MessageDeserializationException>(() => DeserializeRecorderState(RecorderStateJson(step: "4", first: proposal, currentAggregate: "null", priorAggregate: "null")))
+        ];
+
+        foreach(MessageDeserializationException failure in failures)
+        {
+            Assert.IsInstanceOfType<JsonException>(failure.InnerException);
+            Assert.AreEqual("A proposer lane must carry a 'epoch' field.", failure.InnerException!.Message);
+        }
+    }
+
+
+    /// <summary>
+    /// The owner's epoch crosses a request, a reply and a recorder state exactly over the whole range, and its
+    /// place in the encoding is pinned.
+    /// </summary>
+    [TestMethod]
+    public void TheOwnersEpochRoundTripsExactlyAndItsEncodingIsPinned()
+    {
+        foreach(ulong value in (ulong[])[1UL, ulong.MaxValue - 1, ulong.MaxValue])
+        {
+            PrioritizedProposal<string> proposal = Proposal(ProposalPriority.Lowest, new ProposerLane(Replica(1), new ProposerEpoch(value), 2), "v");
+            RecordRequest<string> request = new(Four, proposal);
+            RecordReply<string> reply = new(Four, proposal, proposal);
+            QuePaxaRecorderState<string> state = new(Four, proposal, proposal, proposal);
+
+            Assert.AreEqual(request, RoundTripRequest(request));
+            Assert.AreEqual(reply, RoundTripReply(reply));
+            Assert.AreEqual(state, RoundTripRecorderState(state));
+
+            string expected = string.Create(CultureInfo.InvariantCulture, $"\"owner\":{{\"replica\":\"{ReplicaHex}\",\"epoch\":{value},\"lane\":2}}");
+
+            Assert.Contains(expected, SerializeRequest(request));
+        }
+    }
+
+
+    /// <summary>
+    /// An epoch outside the unsigned range or in a double's form is refused, so no reader on a double path passes.
+    /// </summary>
+    [TestMethod]
+    public void AnEpochThatIsNotAnUnsignedIntegerIsRejected()
+    {
+        foreach(string epoch in (string[])["-1", "1.0", "1e0", "18446744073709551616", "\"1\"", "null"])
+        {
+            RejectsRequest(Request(step: "4", priority: "1", replica: "$REPLICA", lane: "0").Replace("\"epoch\":0", $"\"epoch\":{epoch}", StringComparison.Ordinal));
+        }
     }
 
 
@@ -577,6 +640,29 @@ internal sealed class QuePaxaMessageJsonTests
 
         Assert.IsInstanceOfType<ArgumentException>(wrongWidth);
         Assert.Contains("ReplicaId requires exactly", wrongWidth.Message);
+    }
+
+
+    /// <summary>
+    /// Every QuePaxa codec factory refuses a null value delegate when the codec is built, naming the argument.
+    /// </summary>
+    [TestMethod]
+    public void CodecFactoriesRejectNullValueDelegates()
+    {
+        Assert.AreEqual("writeValue", Assert.ThrowsExactly<ArgumentNullException>(() => QuePaxaMessageJson.CreateRequestSerializer<string>(null!)).ParamName);
+        Assert.AreEqual("readValue", Assert.ThrowsExactly<ArgumentNullException>(() => QuePaxaMessageJson.CreateRequestDeserializer<string>(null!)).ParamName);
+        Assert.AreEqual("writeValue", Assert.ThrowsExactly<ArgumentNullException>(() => QuePaxaMessageJson.CreateReplySerializer<string>(null!)).ParamName);
+        Assert.AreEqual("readValue", Assert.ThrowsExactly<ArgumentNullException>(() => QuePaxaMessageJson.CreateReplyDeserializer<string>(null!)).ParamName);
+        Assert.AreEqual("writeValue", Assert.ThrowsExactly<ArgumentNullException>(() => QuePaxaMessageJson.CreateVersionedRequestSerializer<string>(null!)).ParamName);
+        Assert.AreEqual("readValue", Assert.ThrowsExactly<ArgumentNullException>(() => QuePaxaMessageJson.CreateVersionedRequestDeserializer<string>(null!)).ParamName);
+        Assert.AreEqual("writeValue", Assert.ThrowsExactly<ArgumentNullException>(() => QuePaxaMessageJson.CreateVersionedReplySerializer<string>(null!)).ParamName);
+        Assert.AreEqual("readValue", Assert.ThrowsExactly<ArgumentNullException>(() => QuePaxaMessageJson.CreateVersionedReplyDeserializer<string>(null!)).ParamName);
+        Assert.AreEqual("writeValue", Assert.ThrowsExactly<ArgumentNullException>(() => QuePaxaMessageJson.CreateRecorderStateSerializer<string>(null!)).ParamName);
+        Assert.AreEqual("readValue", Assert.ThrowsExactly<ArgumentNullException>(() => QuePaxaMessageJson.CreateRecorderStateDeserializer<string>(null!)).ParamName);
+        Assert.AreEqual("writeValue", Assert.ThrowsExactly<ArgumentNullException>(() => QuePaxaMessageJson.CreateVersionedNodeStateSerializer<string>(null!)).ParamName);
+        Assert.AreEqual("readValue", Assert.ThrowsExactly<ArgumentNullException>(() => QuePaxaMessageJson.CreateVersionedNodeStateDeserializer<string>(null!)).ParamName);
+        Assert.AreEqual("writeValue", Assert.ThrowsExactly<ArgumentNullException>(() => QuePaxaMessageJson.CreateVersionedValueWriter<string>(null!)).ParamName);
+        Assert.AreEqual("readValue", Assert.ThrowsExactly<ArgumentNullException>(() => QuePaxaMessageJson.CreateVersionedValueReader<string>(null!)).ParamName);
     }
 
 

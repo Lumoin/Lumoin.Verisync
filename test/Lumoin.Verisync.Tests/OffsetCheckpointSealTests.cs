@@ -63,7 +63,7 @@ internal sealed class OffsetCheckpointSealTests
         //sat, a current-generation base address.
         string[] expectedValues = ["a"];
         Assert.AreSequenceEqual(expectedValues, afterSeal.Values.ToArray());
-        Assert.AreEqual(new OffsetAddress(OffsetAnchor.AtBase(0), 1), afterSeal.Live.TranslateAnchor(anchorB));
+        Assert.AreEqual(Translated.Nearest(new OffsetAddress(OffsetAnchor.AtBase(0), 1)), afterSeal.Live.TranslateAnchor(anchorB));
     }
 
 
@@ -381,9 +381,9 @@ internal sealed class OffsetCheckpointSealTests
 
         //Re-inserting c's value from context {R1:2} re-mints the SAME dot (R3,3) — the deterministic
         //rebirth is harmless, because every holder of an uncovered vertex must itself adopt.
-        OffsetAddress? rebirthTarget = inherited.Live.TranslateAnchor(anchorB);
+        AnchorTranslation<OffsetAddress>? rebirthTarget = inherited.Live.TranslateAnchor(anchorB);
         Assert.IsNotNull(rebirthTarget);
-        (CheckpointedSequence<OffsetAnchoredSequence<string>, string, OffsetAddress> recovered, OffsetAddress reborn) = inherited.InsertAfter(rebirthTarget!, "c", R3);
+        (CheckpointedSequence<OffsetAnchoredSequence<string>, string, OffsetAddress> recovered, OffsetAddress reborn) = inherited.InsertAfter(rebirthTarget.Anchor, "c", R3);
         Assert.AreEqual(new Dot(R3, 3), reborn.Anchor.LiveId);
 
         //All members converge on the visible values once merged.
@@ -448,8 +448,8 @@ internal sealed class OffsetCheckpointSealTests
 
         //Recovery X places c after b, recovery Y after a: both re-mint the SAME (R3,3) from context {R1:2},
         //but the divergent predecessors make the two vertices unequal.
-        OffsetAddress? afterB = inherited.Live.TranslateAnchor(anchorB);
-        OffsetAddress? afterA = inherited.Live.TranslateAnchor(anchorA);
+        OffsetAddress? afterB = inherited.Live.TranslateAnchor(anchorB)?.Anchor;
+        OffsetAddress? afterA = inherited.Live.TranslateAnchor(anchorA)?.Anchor;
         Assert.IsNotNull(afterB);
         Assert.IsNotNull(afterA);
         (CheckpointedSequence<OffsetAnchoredSequence<string>, string, OffsetAddress> recoveredAfterB, OffsetAddress rebornB) = inherited.InsertAfter(afterB!, "c", R3);

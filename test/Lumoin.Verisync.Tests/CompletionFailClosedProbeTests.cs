@@ -22,10 +22,6 @@ namespace Lumoin.Verisync.Tests;
 [TestClass]
 internal sealed class CompletionFailClosedProbeTests
 {
-    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(30);
-
-    private const int TriggerCap = 200;
-
     private static ReconciliationContract ContentHashContract { get; } = ReconciliationContract.ContentHashDefault;
 
     private static ReplicaId R1 { get; } = Replica(1);
@@ -38,9 +34,7 @@ internal sealed class CompletionFailClosedProbeTests
     [TestMethod]
     public async Task PushSendThatThrowsForAWoundDownPeerFaultsTheInitiatorInsteadOfReportingCompleted()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         //The initiator holds delta in surplus; the responder lacks it. The symmetric difference is {delta}, which
         //the initiator classifies as a push, so CompleteDecodeAsync takes the push-only branch (Fetch empty).
@@ -51,22 +45,23 @@ internal sealed class CompletionFailClosedProbeTests
         ReadOnlyMemory<byte>[] initiatorItems = ProjectHashes(initiatorSet);
         ReadOnlyMemory<byte>[] responderItems = ProjectHashes(responderSet);
 
-        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, ContentHashContract, initiatorItems, BaseMemoryPool.Shared);
-        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, ContentHashContract, responderItems, BaseMemoryPool.Shared);
+        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, ContentHashContract, initiatorItems, 4, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
+        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, ContentHashContract, responderItems, 4, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
 
         //Push every decoded surplus item; the element payload is irrelevant because the send never lands.
-        ResolveReconciliationDifferenceDelegate<string> resolve = (decoded, _) =>
+        ResolveReconciliationDifferenceDelegate resolve = (decoded, _) =>
         {
-            ImmutableArray<ReconciliationElementEntry<string>>.Builder push = ImmutableArray.CreateBuilder<ReconciliationElementEntry<string>>();
+            ImmutableArray<ReadOnlyMemory<byte>>.Builder push = ImmutableArray.CreateBuilder<ReadOnlyMemory<byte>>();
             foreach(ReadOnlyMemory<byte> item in decoded)
             {
-                push.Add(new ReconciliationElementEntry<string>(item, "delta"));
+                push.Add(item);
             }
 
-            return new ReconciliationDifferenceResolution<string>([], push.ToImmutable());
+            return new ReconciliationDifferenceResolution([], push.ToImmutable());
         };
 
-        ServeReconciliationFetchDelegate<string> serve = _ => [];
+        ReadReconciliationEntriesDelegate<string> readPush = items => [.. items.Select(item => new ReconciliationElementEntry<string>(item, "delta"))];
+        ReadReconciliationEntriesDelegate<string> serve = _ => [];
 
         //An honest transport: offer and done reach the responder, but the wound-down peer surfaces as a throw at
         //the moment the push elements frame is sent. This is the case the test harness's ForwardTo masks by
@@ -81,22 +76,13 @@ internal sealed class CompletionFailClosedProbeTests
             return ForwardTo(responder, envelope, token);
         };
 
-        Task initiatorRun = initiator.RunAsync(initiatorSend, resolve, null, null, cancellationToken: cancellationToken);
-        Task responderRun = responder.RunAsync(Forward(initiator), null, serve, null, cancellationToken: cancellationToken);
-
-        //Pace the responder's symbol stream until the initiator's run terminates (it will fault at the push send).
-        int triggers = 0;
-        while(!initiatorRun.IsCompleted)
-        {
-            await responder.TriggerBatchAsync(cancellationToken).ConfigureAwait(false);
-            await Task.Delay(1, cancellationToken).ConfigureAwait(false);
-            triggers++;
-            Assert.IsLessThan(TriggerCap, triggers, "The initiator never terminated within the trigger cap.");
-        }
+        int batches = ReconciliationPacing.BatchesToDecode(ContentHashContract, initiatorItems, responderItems, batchSize: 4);
+        Task initiatorRun = initiator.RunAsync(ReconciliationPacing.TriggerAfterOffer(initiatorSend, responder, batches, batchSize: 4), resolve, readPush, cancellationToken: cancellationToken);
+        Task responderRun = responder.RunAsync(Forward(initiator), null, serve, cancellationToken: cancellationToken);
 
         //The finding claims the initiator would report a successful reconciliation. The fail-closed posture says
         //otherwise: the run faults with the transport's exception and never transitions to Completed.
-        await Assert.ThrowsExactlyAsync<ChannelClosedException>(() => initiatorRun).ConfigureAwait(false);
+        await Assert.ThrowsExactlyAsync<ChannelClosedException>(() => ReconciliationPacing.EndInitiatorAsync(initiator, initiatorRun, responderRun)).ConfigureAwait(false);
         Assert.IsFalse(initiatorRun.IsCompletedSuccessfully, "A faulted run must not report success.");
         Assert.AreNotEqual(AntiEntropySessionState.Completed, initiator.State, "A push that could not be delivered must not leave the initiator Completed.");
 

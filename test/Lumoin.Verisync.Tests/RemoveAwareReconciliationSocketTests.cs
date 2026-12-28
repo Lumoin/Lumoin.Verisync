@@ -32,10 +32,6 @@ namespace Lumoin.Verisync.Tests;
 [TestClass]
 internal sealed class RemoveAwareReconciliationSocketTests
 {
-    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(30);
-
-    private const int TriggerCap = 100;
-
     private const int BatchSize = 4;
 
     private const string ResurrectionProbe = "ghost";
@@ -46,10 +42,11 @@ internal sealed class RemoveAwareReconciliationSocketTests
     /// The element is a dotted entry, so the wire codec ships its replica, counter, and value; the remove-aware
     /// session carries dotted entries (not bare values) precisely because the dot is what the merge classifies.
     /// </summary>
-    private static SerializeMessageDelegate<ReconciliationEnvelope<DottedEntry<string>>> Serialize { get; } =
+    internal static SerializeMessageDelegate<ReconciliationEnvelope<DottedEntry<string>>> Serialize { get; } =
         ReconciliationJson.CreateEnvelopeSerializer<DottedEntry<string>>(WriteEntry);
 
-    private static DeserializeMessageDelegate<ReconciliationEnvelope<DottedEntry<string>>> Deserialize { get; } =
+    /// <summary>Reads what <see cref="Serialize"/> writes.</summary>
+    internal static DeserializeMessageDelegate<ReconciliationEnvelope<DottedEntry<string>>> Deserialize { get; } =
         ReconciliationJson.CreateEnvelopeDeserializer<DottedEntry<string>>(Contract, ReadEntry);
 
     private static ReplicaId R1 { get; } = Replica(1);
@@ -99,6 +96,35 @@ internal sealed class RemoveAwareReconciliationSocketTests
 
 
     /// <summary>
+    /// Counters above 2^32 cross the socket whole in the context, the fetched and pushed entries, and the drop: both
+    /// sides end at the merge and mint their next dots past them.
+    /// </summary>
+    [TestMethod]
+    public async Task CountersAboveThe32BitRangeCrossASocketIntact()
+    {
+        const long high = (1L << 40) + 1;
+        DottedVersionVectorSet<string> ancestor = DottedVersionVectorSet<string>.FromState(new DottedVersionVectorSetState<string>(
+            new VectorClockState([new ReplicaCounterEntry(Bytes(R1), high), new ReplicaCounterEntry(Bytes(R3), high)]),
+            [new DottedEntry<string>(Bytes(R1), high, "alpha"), new DottedEntry<string>(Bytes(R3), high, ResurrectionProbe)]));
+        DottedVersionVectorSet<string> initiatorStart = ancestor.Add(R1, "delta").RemoveValue(ResurrectionProbe);
+        DottedVersionVectorSet<string> responderStart = ancestor.Add(R3, "zeta");
+        DottedVersionVectorSet<string> expected = initiatorStart.Merge(responderStart);
+
+        RoundOutcome outcome = await RunRoundAsync(initiatorStart, responderStart).ConfigureAwait(false);
+
+        Assert.AreEqual(expected, outcome.Initiator);
+        Assert.AreEqual(expected, outcome.Responder);
+        Assert.AreEqual(high + 1, outcome.Responder.Context[R1]);
+        Assert.AreEqual(high + 1, outcome.Initiator.Context[R3]);
+        Assert.Contains(high + 1, outcome.Responder.ToState().Entries.Where(entry => entry.Value == "delta").Select(entry => entry.Counter));
+        Assert.Contains(high + 1, outcome.Initiator.ToState().Entries.Where(entry => entry.Value == "zeta").Select(entry => entry.Counter));
+        Assert.AreEqual(high + 2, outcome.Responder.Add(R1, "after").Context[R1]);
+        Assert.AreEqual(2, outcome.ContextFramesCrossed);
+        Assert.IsGreaterThan(0, outcome.DropFramesCrossed, "No drop frame crossed, so no drop counter was carried.");
+    }
+
+
+    /// <summary>
     /// Stands up one fresh duplex loopback connection, runs one full remove-aware initiator/responder session
     /// to convergence with every frame serialized through the codec, and returns both converged sets plus the
     /// context and drop frame counts the send delegates observed.
@@ -108,7 +134,7 @@ internal sealed class RemoveAwareReconciliationSocketTests
     /// wind-down mirrors AntiEntropySocketTests exactly.
     /// </remarks>
     [SuppressMessage("Reliability", "CA2000:Dispose objects before losing scope", Justification = "The listener, client, and server are all disposed in the finally block.")]
-    [SuppressMessage("Usage", "CA2025:Ensure tasks using IDisposable instances complete before the instances are disposed", Justification = "The initiator run task is awaited before the finally, and the responder run, both reader, and pacing tasks are observed through SwallowAsync in the finally; every session-touching task has completed before the sessions and the linked token source are disposed.")]
+    [SuppressMessage("Usage", "CA2025:Ensure tasks using IDisposable instances complete before the instances are disposed", Justification = "The initiator run task is awaited before the finally, and the responder run and both reader tasks are observed through SwallowAsync in the finally; every session-touching task has completed before the sessions and the linked token source are disposed.")]
     private async Task<RoundOutcome> RunRoundAsync(DottedVersionVectorSet<string> initiatorStart, DottedVersionVectorSet<string> responderStart)
     {
         TcpListener listener = new(IPAddress.Loopback, 0);
@@ -117,13 +143,10 @@ internal sealed class RemoveAwareReconciliationSocketTests
         Task? initiatorReader = null;
         Task? responderReader = null;
         Task? responderRun = null;
-        Task? pacing = null;
         AntiEntropySession<DottedEntry<string>>? initiatorSession = null;
         AntiEntropySession<DottedEntry<string>>? responderSession = null;
 
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         try
         {
@@ -138,9 +161,9 @@ internal sealed class RemoveAwareReconciliationSocketTests
             NetworkStream clientStream = client.GetStream();
             NetworkStream serverStream = server.GetStream();
 
-            MessageChannelWriter<ReconciliationEnvelope<DottedEntry<string>>> initiatorOut = new(PipeWriter.Create(clientStream, new StreamPipeWriterOptions(leaveOpen: true)), Serialize);
+            MessageChannelWriter<ReconciliationEnvelope<DottedEntry<string>>> initiatorOut = new(PipeWriter.Create(clientStream, new StreamPipeWriterOptions(leaveOpen: true)), Serialize, BaseMemoryPool.Shared);
             MessageChannelReader<ReconciliationEnvelope<DottedEntry<string>>> initiatorIn = new(PipeReader.Create(clientStream), Deserialize);
-            MessageChannelWriter<ReconciliationEnvelope<DottedEntry<string>>> responderOut = new(PipeWriter.Create(serverStream, new StreamPipeWriterOptions(leaveOpen: true)), Serialize);
+            MessageChannelWriter<ReconciliationEnvelope<DottedEntry<string>>> responderOut = new(PipeWriter.Create(serverStream, new StreamPipeWriterOptions(leaveOpen: true)), Serialize, BaseMemoryPool.Shared);
             MessageChannelReader<ReconciliationEnvelope<DottedEntry<string>>> responderIn = new(PipeReader.Create(serverStream), Deserialize);
 
             RemoveAwareReconciliationHost initiatorHost = new(initiatorStart);
@@ -148,8 +171,8 @@ internal sealed class RemoveAwareReconciliationSocketTests
 
             //Both sessions are remove-aware: the optional local context pins each replica's causal frontier so the
             //session ships it after the offer and the host can classify decoded dots against the peer's.
-            AntiEntropySession<DottedEntry<string>> initiator = new(AntiEntropyRole.Initiator, Contract, initiatorHost.Items, BatchSize, BaseMemoryPool.Shared, localContext: initiatorHost.LocalContext);
-            AntiEntropySession<DottedEntry<string>> responder = new(AntiEntropyRole.Responder, Contract, responderHost.Items, BatchSize, BaseMemoryPool.Shared, localContext: responderHost.LocalContext);
+            AntiEntropySession<DottedEntry<string>> initiator = new(AntiEntropyRole.Initiator, Contract, initiatorHost.Items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared, localContext: initiatorHost.LocalContext);
+            AntiEntropySession<DottedEntry<string>> responder = new(AntiEntropyRole.Responder, Contract, responderHost.Items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared, localContext: responderHost.LocalContext);
             initiatorSession = initiator;
             responderSession = responder;
 
@@ -160,7 +183,9 @@ internal sealed class RemoveAwareReconciliationSocketTests
             Task initiatorRun = initiator.RunAsync(
                 initiatorSend,
                 initiatorHost.ResolveDifference,
-                null,
+                initiatorHost.ReadEntries,
+                initiatorHost.ReadItemDot,
+                RemoveAwareReconciliationHost.ReadDot,
                 initiatorHost.ApplyElements,
                 applyDrops: initiatorHost.ApplyDrops,
                 mergeContext: initiatorHost.MergeContext,
@@ -169,19 +194,19 @@ internal sealed class RemoveAwareReconciliationSocketTests
             responderRun = responder.RunAsync(
                 responderSend,
                 null,
-                responderHost.ServeFetch,
+                responderHost.ReadEntries,
+                responderHost.ReadItemDot,
+                RemoveAwareReconciliationHost.ReadDot,
                 responderHost.ApplyElements,
                 applyDrops: responderHost.ApplyDrops,
                 mergeContext: responderHost.MergeContext,
                 cancellationToken: cancellationToken);
 
             initiatorReader = ForwardInboundAsync(initiatorIn, initiator, cancellationToken);
-            responderReader = ForwardInboundAsync(responderIn, responder, cancellationToken);
+            int batches = ReconciliationPacing.BatchesToDecode(Contract, initiatorHost.Items, responderHost.Items, BatchSize);
+            responderReader = ForwardInboundAndTriggerAsync(responderIn, responder, batches, cancellationToken);
 
-            pacing = PaceResponderAsync(responder, cancellationToken);
-
-            await initiatorRun.ConfigureAwait(false);
-            await pacing.ConfigureAwait(false);
+            await ReconciliationPacing.EndInitiatorAsync(initiator, initiatorRun, responderRun).ConfigureAwait(false);
 
             await initiatorOut.CompleteAsync().ConfigureAwait(false);
             client.Client.Shutdown(SocketShutdown.Send);
@@ -201,7 +226,6 @@ internal sealed class RemoveAwareReconciliationSocketTests
             listener.Dispose();
 
             responderSession?.Complete();
-            await SwallowAsync(pacing).ConfigureAwait(false);
             await SwallowAsync(responderRun).ConfigureAwait(false);
             await SwallowAsync(responderReader).ConfigureAwait(false);
             await SwallowAsync(initiatorReader).ConfigureAwait(false);
@@ -227,7 +251,7 @@ internal sealed class RemoveAwareReconciliationSocketTests
         {
             await task.ConfigureAwait(false);
         }
-        catch(Exception exception) when(exception is OperationCanceledException or InvalidOperationException or IOException or ObjectDisposedException or SocketException or MessageDeserializationException)
+        catch(Exception exception) when(exception is OperationCanceledException or InvalidOperationException or PeerProtocolException or IOException or ObjectDisposedException or SocketException or MessageDeserializationException)
         {
         }
     }
@@ -235,32 +259,45 @@ internal sealed class RemoveAwareReconciliationSocketTests
 
     /// <summary>
     /// Reads framed envelopes off one inbound channel and forwards each to the owning session's producer queue;
-    /// the loop ends when the peer completes its writer.
+    /// the loop ends when the peer completes its writer. However it ends, the session is then wound down, because no
+    /// further frame reaches it.
     /// </summary>
     private static async Task ForwardInboundAsync(MessageChannelReader<ReconciliationEnvelope<DottedEntry<string>>> inbound, AntiEntropySession<DottedEntry<string>> session, CancellationToken cancellationToken)
     {
-        await foreach(ReconciliationEnvelope<DottedEntry<string>> envelope in inbound.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+        try
         {
-            await session.SubmitAsync(envelope, cancellationToken).ConfigureAwait(false);
+            await foreach(ReconciliationEnvelope<DottedEntry<string>> envelope in inbound.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+            {
+                await session.SubmitAsync(envelope, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            session.Complete();
         }
     }
 
 
     /// <summary>
-    /// Triggers responder batches under a short delay until its state leaves Reconciling, capping the loop so a
-    /// never-advancing peer fails the test instead of spinning forever.
+    /// Forwards inbound envelopes to the responder and queues the batches the initiator's decode takes directly
+    /// behind its offer.
     /// </summary>
-    private static async Task PaceResponderAsync(AntiEntropySession<DottedEntry<string>> responder, CancellationToken cancellationToken)
+    private static async Task ForwardInboundAndTriggerAsync(MessageChannelReader<ReconciliationEnvelope<DottedEntry<string>>> inbound, AntiEntropySession<DottedEntry<string>> responder, int batches, CancellationToken cancellationToken)
     {
-        int triggers = 0;
-        while(responder.State == AntiEntropySessionState.Created
-            || responder.State == AntiEntropySessionState.Pinning
-            || responder.State == AntiEntropySessionState.Reconciling)
+        try
         {
-            await responder.TriggerBatchAsync(cancellationToken).ConfigureAwait(false);
-            await Task.Delay(10, cancellationToken).ConfigureAwait(false);
-            triggers++;
-            Assert.IsLessThan(TriggerCap, triggers, "The responder never left Reconciling within the trigger cap.");
+            await foreach(ReconciliationEnvelope<DottedEntry<string>> envelope in inbound.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+            {
+                await responder.SubmitAsync(envelope, cancellationToken).ConfigureAwait(false);
+                if(envelope.Offer is not null)
+                {
+                    await ReconciliationPacing.TriggerAsync(responder, batches, BatchSize, cancellationToken).ConfigureAwait(false);
+                }
+            }
+        }
+        finally
+        {
+            responder.Complete();
         }
     }
 
@@ -283,11 +320,15 @@ internal sealed class RemoveAwareReconciliationSocketTests
     private static DottedEntry<string> ReadEntry(JsonElement element)
     {
         ImmutableArray<byte> replica = ImmutableArray.Create(Convert.FromHexString(element.GetProperty("replica").GetString()!));
-        int counter = element.GetProperty("counter").GetInt32();
+        long counter = element.GetProperty("counter").GetInt64();
         string value = element.GetProperty("value").GetString()!;
 
         return new DottedEntry<string>(replica, counter, value);
     }
+
+
+    /// <summary>A replica's bytes.</summary>
+    private static ImmutableArray<byte> Bytes(ReplicaId replica) => ImmutableArray.Create(replica.AsSpan());
 
 
     private static ReplicaId Replica(byte id)
@@ -326,7 +367,7 @@ internal sealed class RemoveAwareReconciliationSocketTests
 
         public SendReconciliationEnvelopeDelegate<DottedEntry<string>> Wrap(MessageChannelWriter<ReconciliationEnvelope<DottedEntry<string>>> writer)
         {
-            return (envelope, cancellationToken) =>
+            return async (envelope, cancellationToken) =>
             {
                 if(envelope.Context is not null)
                 {
@@ -343,7 +384,7 @@ internal sealed class RemoveAwareReconciliationSocketTests
                     Interlocked.Increment(ref completionFrames);
                 }
 
-                return writer.WriteAsync(envelope, cancellationToken);
+                await writer.WriteAsync(envelope, cancellationToken).ConfigureAwait(false);
             };
         }
     }

@@ -34,4 +34,24 @@ internal sealed class FollowerProgressTests
 
         Assert.AreEqual(LogIndex.First, retreated.NextIndex);
     }
+
+
+    /// <summary>
+    /// The divergence mark keeps both positions, survives a retreat, takes part in equality, and is cleared by a
+    /// confirmation.
+    /// </summary>
+    [TestMethod]
+    public void TheDivergenceMarkSurvivesARetreatAndEndsAtAConfirmation()
+    {
+        FollowerProgress progress = new(new LogIndex(3), LogIndex.First);
+
+        FollowerProgress diverged = progress.Diverged();
+
+        Assert.IsTrue(diverged.HasDiverged);
+        Assert.AreEqual(progress.NextIndex, diverged.NextIndex);
+        Assert.AreEqual(progress.MatchIndex, diverged.MatchIndex);
+        Assert.AreNotEqual(progress, diverged);
+        Assert.IsTrue(diverged.Retreated().HasDiverged);
+        Assert.IsFalse(diverged.Confirmed(new LogIndex(3)).HasDiverged);
+    }
 }

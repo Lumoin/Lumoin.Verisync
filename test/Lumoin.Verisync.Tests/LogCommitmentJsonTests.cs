@@ -208,6 +208,33 @@ internal sealed class LogCommitmentJsonTests
     }
 
 
+    /// <summary>
+    /// Both seal codec factories refuse a null delegate when the codec is built, naming the argument.
+    /// </summary>
+    [TestMethod]
+    public void SealCodecFactoriesRejectNullDelegates()
+    {
+        Assert.AreEqual("writeProof", Assert.ThrowsExactly<ArgumentNullException>(() => LogCommitmentJson.CreateSegmentSealSerializer<string>(null!)).ParamName);
+        Assert.AreEqual("readProof", Assert.ThrowsExactly<ArgumentNullException>(() => LogCommitmentJson.CreateSegmentSealDeserializer<string>(null!, Sha256)).ParamName);
+        Assert.AreEqual("computeDigest", Assert.ThrowsExactly<ArgumentNullException>(() => LogCommitmentJson.CreateSegmentSealDeserializer<string>(ReadString, null!)).ParamName);
+    }
+
+
+    /// <summary>
+    /// A payload lacking a required field is refused with a message that names the field.
+    /// </summary>
+    [TestMethod]
+    public void AMissingFieldIsRefusedByName()
+    {
+        MessageDeserializationException refusal = Assert.ThrowsExactly<MessageDeserializationException>(
+            () => Deserialize("""{"root":"00"}""", LogCommitmentJson.CreateLogHeadDeserializer()));
+
+        Assert.IsNotNull(refusal.InnerException);
+        Assert.AreEqual(typeof(JsonException), refusal.InnerException.GetType());
+        Assert.AreEqual("A log head must carry a 'treeSize' field.", refusal.InnerException.Message);
+    }
+
+
     private static LogHead RoundTripLogHead(LogHead head)
     {
         var buffer = new ArrayBufferWriter<byte>();

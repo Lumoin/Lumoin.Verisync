@@ -1,3 +1,4 @@
+using Lumoin.Base;
 using Lumoin.Verisync.Core;
 using Lumoin.Verisync.Json;
 using System.Buffers;
@@ -85,6 +86,7 @@ internal sealed class SocketVersionedQuePaxaCluster<TValue>: IAsyncDisposable
         Listeners = listeners;
         Clients = clients;
         Servers = servers;
+        TestToken = cancellationToken;
 
         WriteRecordValue = QuePaxaMessageJson.CreateVersionedValueWriter(writeValue);
         ReadRecordValue = QuePaxaMessageJson.CreateVersionedValueReader(readValue);
@@ -115,7 +117,7 @@ internal sealed class SocketVersionedQuePaxaCluster<TValue>: IAsyncDisposable
             //The assignment is the conversion the runner's contract names: LearnAsync is this host's
             //ReceiveCommittedRecordDelegate, and the serve loop offers every wire-borne record through it.
             Receives[index] = Runners[index].LearnAsync;
-            RunTasks[index] = Runners[index].RunAsync(persistNodes is null ? null : persistNodes[index], cancellationToken);
+            RunTasks[index] = Runners[index].RunAsync(persistNodes is null ? EphemeralPersistence.VersionedNode<TValue>() : persistNodes[index], LoopEnds.Ignored, cancellationToken);
         }
 
         for(int index = 0; index < hostCount; index++)
@@ -123,11 +125,11 @@ internal sealed class SocketVersionedQuePaxaCluster<TValue>: IAsyncDisposable
             int host = index;
             NetworkStream serverStream = servers[host].GetStream();
             MessageChannelReader<CorrelatedFrame> serverRequests = new(PipeReader.Create(serverStream), ReadFrame);
-            MessageChannelWriter<CorrelatedFrame> serverResponses = new(PipeWriter.Create(serverStream, new StreamPipeWriterOptions(leaveOpen: true)), WriteFrame);
+            MessageChannelWriter<CorrelatedFrame> serverResponses = new(PipeWriter.Create(serverStream, new StreamPipeWriterOptions(leaveOpen: true)), WriteFrame, BaseMemoryPool.Shared);
             ServingTasks[host] = Task.Run(() => ServeAsync(host, serverRequests, serverResponses, cancellationToken), cancellationToken);
 
             NetworkStream clientStream = clients[host].GetStream();
-            RequestWriters[host] = new MessageChannelWriter<CorrelatedFrame>(PipeWriter.Create(clientStream, new StreamPipeWriterOptions(leaveOpen: true)), WriteFrame);
+            RequestWriters[host] = new MessageChannelWriter<CorrelatedFrame>(PipeWriter.Create(clientStream, new StreamPipeWriterOptions(leaveOpen: true)), WriteFrame, BaseMemoryPool.Shared);
             MessageChannelReader<CorrelatedFrame> clientReplies = new(PipeReader.Create(clientStream), ReadFrame);
             ReplyReaders[host] = clientReplies;
             ReplyEnumerators[host] = clientReplies.ReadAllAsync(cancellationToken).GetAsyncEnumerator(cancellationToken);
@@ -262,6 +264,9 @@ internal sealed class SocketVersionedQuePaxaCluster<TValue>: IAsyncDisposable
         }
     }
 
+
+    /// <summary>The token of the test that connected this cluster, which teardown observes because disposal is handed none.</summary>
+    private CancellationToken TestToken { get; }
 
     private Lock Observations { get; } = new();
 
@@ -706,11 +711,7 @@ internal sealed class SocketVersionedQuePaxaCluster<TValue>: IAsyncDisposable
         Drained = true;
         for(int index = 0; index < Gates.Length; index++)
         {
-            if(!await Gates[index].WaitAsync(TimeSpan.FromSeconds(10), cancellationToken).ConfigureAwait(false))
-            {
-                throw new TimeoutException($"Host {index}'s gate still carried a call when the cluster drained, so the observations are incomplete.");
-            }
-
+            await Gates[index].WaitAsync(cancellationToken).ConfigureAwait(false);
             GateTaken[index] = true;
         }
 
@@ -730,7 +731,7 @@ internal sealed class SocketVersionedQuePaxaCluster<TValue>: IAsyncDisposable
             }
         }
 
-        await Task.WhenAll(ServingTasks).WaitAsync(TimeSpan.FromSeconds(10), cancellationToken).ConfigureAwait(false);
+        await Task.WhenAll(ServingTasks).WaitAsync(cancellationToken).ConfigureAwait(false);
     }
 
 
@@ -742,28 +743,30 @@ internal sealed class SocketVersionedQuePaxaCluster<TValue>: IAsyncDisposable
     /// </remarks>
     public async ValueTask DisposeAsync()
     {
-        try
-        {
-            await DrainAsync(CancellationToken.None).ConfigureAwait(false);
-        }
-        catch(Exception)
-        {
-            //A drain that timed out or faulted still leaves a transport to close.
-        }
-
-        //Disposing an enumerator whose call is still in flight is illegal, and a drain that timed out is exactly
-        //the path that leaves one parked. A cancel only arms that call's completion, which lands on the pipe's
-        //own IO continuation while this method runs on, so the gate take below is the barrier that proves the
-        //parked call finished: an endpoint releases its gate only once its MoveNextAsync has completed.
-        //Cancelling is unconditional because it is tolerated on a stream that already ended.
+        //The reply reads are cancelled ahead of the drain, so a call parked on a reply that never comes gives its
+        //gate back and the drain needs no bound of its own to get past it. Cancelling is unconditional because it
+        //is tolerated on a stream that already ended.
         foreach(MessageChannelReader<CorrelatedFrame> reader in ReplyReaders)
         {
             reader.CancelPendingRead();
         }
 
+        try
+        {
+            await DrainAsync(TestToken).ConfigureAwait(false);
+        }
+        catch(Exception)
+        {
+            //A drain that was cancelled or faulted still leaves a transport to close.
+        }
+
+        //Disposing an enumerator whose call is still in flight is illegal, and a drain that was cancelled is
+        //exactly the path that leaves one parked. A cancel only arms that call's completion, which lands on the
+        //pipe's own IO continuation while this method runs on, so the gate take below is the barrier that proves
+        //the parked call finished: an endpoint releases its gate only once its MoveNextAsync has completed.
         //Teardown holds what it takes, as the drain does, so only the gates the drain never acquired are waited
-        //for here. A wait that expires leaves a call still parked, which the swallowing catch around disposal
-        //absorbs, because teardown must not throw over a test's own outcome.
+        //for here. The wait carries no token, because it is reached with the test's token already cancelled and
+        //the cancelled reads are what end it.
         for(int index = 0; index < Gates.Length; index++)
         {
             if(GateTaken[index])
@@ -773,7 +776,8 @@ internal sealed class SocketVersionedQuePaxaCluster<TValue>: IAsyncDisposable
 
             try
             {
-                GateTaken[index] = await Gates[index].WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+                await Gates[index].WaitAsync().ConfigureAwait(false);
+                GateTaken[index] = true;
             }
             catch(Exception)
             {
@@ -824,14 +828,14 @@ internal sealed class SocketVersionedQuePaxaCluster<TValue>: IAsyncDisposable
         {
             foreach(QuePaxaVersionedRunner<TValue> runner in Runners)
             {
-                runner.Complete();
+                RunEnds.Complete(runner, TestToken);
             }
 
-            await Task.WhenAll(RunTasks).WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+            await Task.WhenAll(RunTasks).WaitAsync(TestToken).ConfigureAwait(false);
         }
         catch(Exception)
         {
-            //A runner loop ended by its token faults its task, and the bound covers a loop that did not end.
+            //A runner loop ended by its token faults its task, and the same token ends the wait for a loop that did not end.
         }
     }
 
@@ -912,7 +916,9 @@ internal sealed class SocketVersionedQuePaxaCluster<TValue>: IAsyncDisposable
 
             //The fault frame exists to carry the correlation out when serving failed, and the failure may be
             //the token itself, so its write must not ride the token that caused it.
+#pragma warning disable RS0030 // The write that reports a cancelled serve must not observe the token that cancelled it.
             CancellationToken writeToken = response.Payload is null ? CancellationToken.None : cancellationToken;
+#pragma warning restore RS0030
             await responses.WriteAsync(response, writeToken).ConfigureAwait(false);
         }
     }

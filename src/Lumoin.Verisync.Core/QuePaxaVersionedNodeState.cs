@@ -50,8 +50,10 @@ namespace Lumoin.Verisync.Core;
 /// <para>
 /// The fields are one durable write and not two. The recorder serves the version the committed record
 /// implies, so a host that wrote the record and the register separately and crashed between them comes back
-/// holding a register from one instance beside a record from another, and
-/// <see cref="QuePaxaVersionedNode{TValue}.FromState"/> refuses exactly that pairing. Making the record durable
+/// holding a register from one instance beside a record from another.
+/// <see cref="QuePaxaVersionedNode{TValue}.FromState"/> refuses that pairing when the register carries a
+/// proposal and cannot when the register is empty, so the obligation is the store's, as
+/// <see cref="PersistVersionedNodeDelegate{TValue}"/> states it. Making the record durable
 /// before any reply that depends on it leaves the process is what
 /// <see cref="PersistRecorderDelegate{TValue}"/> already sequences one layer down, and the obligation reaches
 /// the committed record here for the same reason: the leader a recorder enforces is derived from it.

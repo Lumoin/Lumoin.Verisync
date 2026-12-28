@@ -135,12 +135,23 @@ try {
     $failures = @()
     foreach ($run in $runs) {
         Write-Host "=== TLC $($run.Config) (expected: $($run.Expect)) ==="
-        & $java @tlcArguments -workers $Workers -checkpoint 0 -config $run.Config $run.Spec
+        # Each configuration gets its own metadata directory. Two TLC runs
+        # sharing one collide, and the collision looks like a spec error.
+        $meta = Join-Path ".\states" ([IO.Path]::GetFileNameWithoutExtension($run.Config))
+        $captured = & $java @tlcArguments -workers $Workers -checkpoint 0 -metadir $meta -config $run.Config $run.Spec 2>&1
         $code = $LASTEXITCODE
-        # TLC: 0 = no error, 12 = safety violation, 13 = liveness violation.
+        $captured | ForEach-Object { Write-Host $_ }
+
+        # TLC reports 0 for no error, 12 for a safety violation and 13 for a liveness violation.
         $outcome = if ($code -eq 0) { "green" } elseif ($code -in 12, 13) { "red" } else { "error($code)" }
         if ($outcome -ne $run.Expect) {
             $failures += "$($run.Config): expected $($run.Expect), got $outcome"
+        }
+        elseif ($outcome -eq "red" -and $run.Invariant) {
+            $wanted = "Invariant $($run.Invariant) is violated"
+            if (-not ($captured | Select-String -SimpleMatch $wanted -Quiet)) {
+                $failures += "$($run.Config): red, but not on $($run.Invariant)"
+            }
         }
 
         Write-Host "--- $($run.Config): $outcome ---`n"

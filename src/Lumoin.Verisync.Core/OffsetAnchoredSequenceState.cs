@@ -17,7 +17,7 @@ namespace Lumoin.Verisync.Core;
 /// <param name="Context">The serialized causal context.</param>
 /// <param name="Vertices">The serialized live vertices, visible and tombstoned alike.</param>
 /// <param name="Tombstones">The serialized tombstones, each a removed live element's identity paired with the dotted remove events that hide it.</param>
-/// <param name="CompactedDotAnchors">The dot-translation entries serving dots that compaction dropped.</param>
+/// <param name="CompactedDotAnchors">The dot-translation entries serving dots that compaction consumed, each saying whether the dot was converted into the base element it targets or dropped with its remove.</param>
 /// <param name="CompactedBaseOffsets">The base-offset-translation entries serving previous-generation base anchors, anchor-typed so a reclaimed offset CAN translate to a gap anchor (possibly the head) rather than only a shifted position — the wire shape a consensus-carried reclamation follow-on emits; this compaction defers reclamation and only ever shifts.</param>
 /// <remarks>
 /// The two translation maps are empty for an uncompacted generation and carry the latest compaction's

@@ -20,7 +20,7 @@ internal sealed class RgaPropertyTests
         //distributed run where two replicas never mint the same identity.
         Gen.Select(GenRgaUsing(R0), GenRgaUsing(R1), (a, b) => (a, b)).Sample(pair =>
         {
-            Assert.AreEqual(pair.a.Merge(pair.b), pair.b.Merge(pair.a));
+            Assert.AreEqual(RestorableMerge.Check(pair.a.Merge(pair.b)), pair.b.Merge(pair.a));
         });
     }
 

@@ -31,16 +31,16 @@ internal sealed class QuePaxaVersionedRegisterTests
     private static TimeSpan ProbeDeadline { get; } = TimeSpan.FromSeconds(5);
 
     /// <summary>
-    /// How long a row waits on real time for a side effect it expects, so a defect names itself instead of
-    /// hanging the suite. It is never spent on a passing run.
-    /// </summary>
-    private static TimeSpan Told { get; } = TimeSpan.FromSeconds(30);
-
-    /// <summary>
     /// The membership a register over this suite's agreed order stamps on its records, so a record built here
     /// compares equal to one the register wrote.
     /// </summary>
     private static QuePaxaConfiguration Configuration { get; } = QuePaxaConfiguration.CreateGenesis(Membership.Of(First, Second, Third));
+
+    /// <summary>A membership over the same replicas in the same order on a different chain.</summary>
+    private static QuePaxaConfiguration ForeignChain { get; } = QuePaxaConfiguration.CreateGenesis(Membership.Of(First, Second, Stranger)).Without(Stranger).With(Membership.Member(Third));
+
+    /// <summary>The epoch a register of this suite carries when it stands for one rebuilt after a restart.</summary>
+    private static ProposerEpoch Restarted { get; } = new(7UL);
 
     private static int[] LaneZero { get; } = [0];
     private static int[] LanesZeroAndOne { get; } = [0, 1];
@@ -69,6 +69,167 @@ internal sealed class QuePaxaVersionedRegisterTests
     }
 
 
+    /// <summary>
+    /// A register rebuilt after a restart cannot make one version decide two records. The register it replaced
+    /// left its reserved proposal at one recorder and stopped, the rebuilt one writes another value over the
+    /// other two, and a third proposer then acts on a quorum that holds both proposals.
+    /// </summary>
+    /// <remarks>
+    /// The quorum each writer acts on is chosen by partition and the priorities are scripted, so the schedule is
+    /// the same on every run. The third proposer's quorum answers in host order, so the abandoned proposal is the
+    /// first one it folds, which is the order that spreads that proposal when both carry one key.
+    /// </remarks>
+    [TestMethod]
+    public async Task ARestartedRegisterCannotDecideASecondRecordAtTheVersionItsPredecessorProposedAt()
+    {
+        VersionedQuePaxaCluster<string> cluster = new(Schedule(TimeSpan.Zero), 3);
+
+        //The bootstrap leader's reserved proposal reaches the first host only, and the process stops there.
+        cluster.Partition(1);
+        cluster.Partition(2);
+
+        QuePaxaVersionedRegister<string> stopped = Register(cluster, First, baseDelay: TimeSpan.Zero, epoch: ProposerEpoch.First);
+        QuePaxaWriteOutcome<string> abandoned = await stopped.TryWriteAsync("x", TestContext.CancellationToken).ConfigureAwait(false);
+
+        Assert.AreEqual(QuePaxaWriteStatus.Undecided, abandoned.Status);
+
+        int beforeRestart = cluster.Recorded.Count;
+
+        //The rebuilt register writes another value and reaches the two hosts that never saw the first one.
+        cluster.Heal(1);
+        cluster.Heal(2);
+        cluster.Partition(0);
+
+        QuePaxaVersionedRegister<string> restarted = Register(cluster, First, baseDelay: TimeSpan.Zero, epoch: Restarted, drawPriority: static () => new ProposalPriority(10));
+        QuePaxaWriteOutcome<string> rewritten = await restarted.TryWriteAsync("y", TestContext.CancellationToken).ConfigureAwait(false);
+
+        Assert.AreEqual(QuePaxaWriteStatus.Committed, rewritten.Status);
+
+        int beforeThird = cluster.Recorded.Count;
+
+        //The third proposer reaches the first two hosts, which hold one proposal each.
+        cluster.Heal(0);
+        cluster.Partition(2);
+
+        QuePaxaVersionedRegister<string> third = Register(cluster, Second, baseDelay: TimeSpan.Zero, drawPriority: static () => new ProposalPriority(20));
+        QuePaxaWriteOutcome<string> observed = await third.TryWriteAsync("z", TestContext.CancellationToken).ConfigureAwait(false);
+
+        TestContext.WriteLine($"restarted decided '{rewritten.Value}', third decided '{observed.Value}'");
+
+        //Agreement is asserted before anything about the keys, so a reused epoch is reported as what it costs.
+        VersionedValue<string>[] decided = [.. new[] { rewritten.Record, observed.Record }.OfType<VersionedValue<string>>()];
+
+        Assert.HasCount(2, decided, "The third proposer decided nothing, so the schedule compared one record with nothing.");
+        Assert.AreEqual(decided[0], decided[1], "Version one has two decided records.");
+
+        ProposalKey[] predecessorKeys = [.. cluster.Recorded.Take(beforeRestart).Select(entry => entry.Key).Distinct()];
+        ProposalKey[] restartedKeys = [.. cluster.Recorded.Take(beforeThird).Skip(beforeRestart).Select(entry => entry.Key).Distinct()];
+
+        Assert.AreSequenceEqual([new ProposalKey(ProposalPriority.Reserved, ProposerLane.For(First))], predecessorKeys);
+        Assert.AreSequenceEqual([new ProposalKey(new ProposalPriority(10), ProposerLane.For(First, Restarted))], restartedKeys, "The restarted register proposed under a key other than its own epoch's, or claimed the reserved priority.");
+    }
+
+
+    /// <summary>
+    /// A restart costs the fast path once. The rebuilt register's first write takes the ordinary phases, and the
+    /// version after the one it decides is its own to lead, on the reserved priority at the round's first step.
+    /// </summary>
+    [TestMethod]
+    public async Task ARestartedRegisterLeadsTheVersionAfterItsOwnRecordAndDecidesItAtTheFirstStep()
+    {
+        VersionedQuePaxaCluster<string> cluster = new(Schedule(), 3);
+        QuePaxaVersionedRegister<string> stopped = Register(cluster, First);
+
+        QuePaxaWriteOutcome<string> before = await stopped.TryWriteAsync("a", TestContext.CancellationToken).ConfigureAwait(false);
+
+        Assert.IsTrue(before.TookFastPath);
+        cluster.LearnAll(before.Record!);
+
+        QuePaxaVersionedRegister<string> restarted = Register(cluster, First, epoch: Restarted);
+        Assert.IsTrue(restarted.Learn(before.Record!));
+        Assert.AreEqual(Restarted, restarted.Epoch);
+
+        QuePaxaWriteOutcome<string> first = await restarted.TryWriteAsync("b", TestContext.CancellationToken).ConfigureAwait(false);
+
+        Assert.AreEqual(QuePaxaWriteStatus.Committed, first.Status);
+        Assert.IsFalse(first.TookFastPath, "The restarted register led the instance it restarted into.");
+        Assert.AreEqual(Restarted, first.Record!.WriterEpoch);
+        cluster.LearnAll(first.Record);
+
+        Assert.AreEqual(new RegisterInstance(new RegisterVersion(3UL), cluster.Genesis, First, Restarted), restarted.Instance);
+
+        int beforeSecond = cluster.Recorded.Count;
+        QuePaxaWriteOutcome<string> second = await restarted.TryWriteAsync("c", TestContext.CancellationToken).ConfigureAwait(false);
+
+        Assert.AreEqual(QuePaxaWriteStatus.Committed, second.Status);
+        Assert.AreEqual(new RegisterVersion(3UL), second.Version);
+        Assert.IsTrue(second.TookFastPath, "The restarted register did not lead the version after its own record.");
+        Assert.AreEqual(RecorderStep.RoundOnePhaseZero, second.DecidedAt);
+        Assert.AreSequenceEqual(
+            [new ProposalKey(ProposalPriority.Reserved, ProposerLane.For(First, Restarted))],
+            cluster.Recorded.Skip(beforeSecond).Select(entry => entry.Key).Distinct());
+    }
+
+
+    /// <summary>
+    /// The register a restart replaced leads nothing once its successor's record is decided: it makes no reserved
+    /// claim of its own, and a recorder handed one in its name records it at the lowest ordinary priority.
+    /// </summary>
+    [TestMethod]
+    public async Task TheReplacedRegisterCannotClaimTheVersionItsSuccessorLeads()
+    {
+        VersionedQuePaxaCluster<string> cluster = new(Schedule(), 3);
+        QuePaxaVersionedRegister<string> replaced = Register(cluster, First, drawPriority: static () => new ProposalPriority(10));
+        QuePaxaVersionedRegister<string> successor = Register(cluster, First, epoch: Restarted);
+
+        QuePaxaWriteOutcome<string> decided = await successor.TryWriteAsync("a", TestContext.CancellationToken).ConfigureAwait(false);
+
+        Assert.AreEqual(QuePaxaWriteStatus.Committed, decided.Status);
+        cluster.LearnAll(decided.Record!);
+        Assert.IsTrue(replaced.Learn(decided.Record!));
+
+        //The two claims differ in the epoch alone and each meets a host whose instance is unwritten, so the
+        //epoch is what one is declined on and the other honoured on.
+        RegisterVersion next = new(2UL);
+        VersionedRecordReply<VersionedValue<string>> declined = cluster.Host(1).Handle(ReservedClaim(next, ProposerEpoch.First));
+        VersionedRecordReply<VersionedValue<string>> honoured = cluster.Host(2).Handle(ReservedClaim(next, Restarted));
+
+        Assert.AreEqual(ProposalPriority.Lowest, declined.Reply.First.Key.Priority, "A recorder honoured the replaced register's reserved claim.");
+        Assert.AreEqual(ProposalPriority.Reserved, honoured.Reply.First.Key.Priority);
+
+        //The replaced register reaches the first host alone, so every key it sends is one of its own.
+        cluster.Partition(1);
+        cluster.Partition(2);
+        int before = cluster.Recorded.Count;
+        _ = await replaced.TryWriteAsync("b", TestContext.CancellationToken).ConfigureAwait(false);
+
+        Assert.AreSequenceEqual(
+            [new ProposalKey(new ProposalPriority(10), ProposerLane.For(First))],
+            cluster.Recorded.Skip(before).Select(entry => entry.Key).Distinct());
+    }
+
+
+    /// <summary>
+    /// A record that agrees with this register's own in everything but the epoch is another register's, so the
+    /// write is reported superseded although the winner names this replica and carries the same value.
+    /// </summary>
+    [TestMethod]
+    public async Task AWriteWonByAnotherEpochOfTheSameReplicaIsSupersededEvenWithTheSameValue()
+    {
+        VersionedQuePaxaCluster<string> cluster = new(Schedule(), 3);
+        QuePaxaVersionedRegister<string> stopped = Register(cluster, First);
+        QuePaxaVersionedRegister<string> restarted = Register(cluster, First, epoch: Restarted);
+
+        QuePaxaWriteOutcome<string> won = await stopped.TryWriteAsync("same", TestContext.CancellationToken).ConfigureAwait(false);
+        QuePaxaWriteOutcome<string> outcome = await restarted.TryWriteAsync("same", TestContext.CancellationToken).ConfigureAwait(false);
+
+        Assert.AreEqual(QuePaxaWriteStatus.Committed, won.Status);
+        Assert.AreEqual(QuePaxaWriteStatus.Superseded, outcome.Status);
+        Assert.AreEqual(First, outcome.Writer);
+        Assert.AreEqual(ProposerEpoch.First, outcome.Record!.WriterEpoch);
+    }
+
+
     [TestMethod]
     public async Task TheFastPathSurvivesThreeConsecutiveVersionsAsTheLeaderRotatesToEachWriter()
     {
@@ -84,7 +245,7 @@ internal sealed class QuePaxaVersionedRegisterTests
             Assert.IsTrue(outcome.TookFastPath, $"Version {version} did not take the fast path, so the rotation lost the leader its reserved claim.");
 
             //Without dissemination the hosts stay on the version just decided and decline the next one.
-            cluster.LearnAll(new VersionedValue<string>(outcome.Version, outcome.Writer!.Value, Configuration, outcome.Value!));
+            cluster.LearnAll(new VersionedValue<string>(outcome.Version, outcome.Writer!.Value, outcome.Record!.WriterEpoch, outcome.Record!.WriterLane, Configuration, outcome.Value!));
         }
 
         Assert.AreEqual(new RegisterVersion(3UL), register.Committed!.Version);
@@ -98,22 +259,25 @@ internal sealed class QuePaxaVersionedRegisterTests
     public async Task ASupersededWriteAdoptsTheWinnerAndRecomputesFromIt()
     {
         VersionedQuePaxaCluster<string> cluster = new(Schedule(), 3);
-        QuePaxaVersionedRegister<string> other = Register(cluster, Second);
+        FakeTimeProvider clock = new();
+        QuePaxaVersionedRegister<string> other = Register(cluster, Second, clock);
 
         //The retry has nowhere to go until the version that beat it has reached the hosts.
-        QuePaxaVersionedRegister<string> register = Register(cluster, First, publish: (committed, _, _) =>
+        QuePaxaVersionedRegister<string> register = Register(cluster, First, clock, publish: (committed, _, _) =>
         {
             cluster.LearnAll(committed);
 
             return ValueTask.CompletedTask;
         });
 
-        QuePaxaWriteOutcome<string> theirs = await other.TryWriteAsync("theirs", TestContext.CancellationToken).ConfigureAwait(false);
+        Task<QuePaxaWriteOutcome<string>> delayed = other.TryWriteAsync("theirs", TestContext.CancellationToken);
+        clock.Advance(BaseDelay);
+        QuePaxaWriteOutcome<string> theirs = await delayed.ConfigureAwait(false);
 
         Assert.AreEqual(QuePaxaWriteStatus.Committed, theirs.Status);
 
         List<string?> seen = [];
-        QuePaxaWriteOutcome<string> outcome = await register.WriteAsync(
+        Task<QuePaxaWriteOutcome<string>> retried = register.WriteAsync(
             current =>
             {
                 seen.Add(current);
@@ -121,7 +285,13 @@ internal sealed class QuePaxaVersionedRegisterTests
                 return $"{current ?? "<none>"}+mine";
             },
             maxAttempts: 2,
-            TestContext.CancellationToken).ConfigureAwait(false);
+            TestContext.CancellationToken);
+
+        //The version after a write of the second replica puts the first one last in the order. The in-memory hosts
+        //answer synchronously, so the retry is already parked on that delay here.
+        Assert.IsFalse(retried.IsCompleted, "The retry did not park on its hedging delay.");
+        clock.Advance(2 * BaseDelay);
+        QuePaxaWriteOutcome<string> outcome = await retried.ConfigureAwait(false);
 
         Assert.AreSequenceEqual(new string?[] { null, "theirs" }, seen);
         Assert.AreEqual(QuePaxaWriteStatus.Committed, outcome.Status);
@@ -136,10 +306,13 @@ internal sealed class QuePaxaVersionedRegisterTests
     public async Task ASupersededWriteReportsTheWinnersRecordRatherThanFailing()
     {
         VersionedQuePaxaCluster<string> cluster = new(Schedule(), 3);
-        QuePaxaVersionedRegister<string> other = Register(cluster, Second);
+        FakeTimeProvider clock = new();
+        QuePaxaVersionedRegister<string> other = Register(cluster, Second, clock);
         QuePaxaVersionedRegister<string> register = Register(cluster, First);
 
-        _ = await other.TryWriteAsync("theirs", TestContext.CancellationToken).ConfigureAwait(false);
+        Task<QuePaxaWriteOutcome<string>> delayed = other.TryWriteAsync("theirs", TestContext.CancellationToken);
+        clock.Advance(BaseDelay);
+        _ = await delayed.ConfigureAwait(false);
 
         QuePaxaWriteOutcome<string> outcome = await register.TryWriteAsync("mine", TestContext.CancellationToken).ConfigureAwait(false);
 
@@ -239,20 +412,28 @@ internal sealed class QuePaxaVersionedRegisterTests
     public async Task TheLaneCounterStartsAgainAtAVersionThisRegisterHasNotProposedAt()
     {
         VersionedQuePaxaCluster<string> cluster = new(Schedule(), 3);
-        QuePaxaVersionedRegister<string> other = Register(cluster, Second);
-        QuePaxaVersionedRegister<string> register = Register(cluster, First, publish: (committed, _, _) =>
+        FakeTimeProvider clock = new();
+        QuePaxaVersionedRegister<string> other = Register(cluster, Second, clock);
+        QuePaxaVersionedRegister<string> register = Register(cluster, First, clock, publish: (committed, _, _) =>
         {
             cluster.LearnAll(committed);
 
             return ValueTask.CompletedTask;
         });
 
-        _ = await other.TryWriteAsync("theirs", TestContext.CancellationToken).ConfigureAwait(false);
+        Task<QuePaxaWriteOutcome<string>> delayed = other.TryWriteAsync("theirs", TestContext.CancellationToken);
+        clock.Advance(BaseDelay);
+        _ = await delayed.ConfigureAwait(false);
 
-        QuePaxaWriteOutcome<string> outcome = await register.WriteAsync(
+        Task<QuePaxaWriteOutcome<string>> retried = register.WriteAsync(
             current => $"{current ?? "<none>"}+mine",
             maxAttempts: 2,
-            TestContext.CancellationToken).ConfigureAwait(false);
+            TestContext.CancellationToken);
+
+        //The in-memory hosts answer synchronously, so the retry is already parked on its hedging delay here.
+        Assert.IsFalse(retried.IsCompleted, "The retry did not park on its hedging delay.");
+        clock.Advance(2 * BaseDelay);
+        QuePaxaWriteOutcome<string> outcome = await retried.ConfigureAwait(false);
 
         Assert.AreEqual(QuePaxaWriteStatus.Committed, outcome.Status);
         Assert.AreEqual(new RegisterVersion(2UL), outcome.Version);
@@ -334,7 +515,7 @@ internal sealed class QuePaxaVersionedRegisterTests
 
         Assert.AreEqual(QuePaxaWriteStatus.Committed, first.Status);
 
-        VersionedValue<string> committed = new(first.Version, first.Writer!.Value, Configuration, first.Value!);
+        VersionedValue<string> committed = new(first.Version, first.Writer!.Value, first.Record!.WriterEpoch, first.Record!.WriterLane, Configuration, first.Value!);
 
         //One host learns, which leaves the quorum one short: two of three must serve.
         _ = cluster.LearnAt(0, committed);
@@ -348,7 +529,10 @@ internal sealed class QuePaxaVersionedRegisterTests
 
         QuePaxaWriteOutcome<string> served = await register.TryWriteAsync("b", TestContext.CancellationToken).ConfigureAwait(false);
 
-        Assert.AreEqual(QuePaxaWriteStatus.Committed, served.Status);
+        //The quorum decides the record the starved call left at the first member. That record carries the same
+        //value on another lane, so the later call reports it as superseding its own.
+        Assert.AreEqual(QuePaxaWriteStatus.Superseded, served.Status);
+        Assert.AreEqual(starved.Proposed.Single(), served.Record);
         Assert.AreEqual(new RegisterVersion(2UL), served.Version);
     }
 
@@ -554,6 +738,54 @@ internal sealed class QuePaxaVersionedRegisterTests
     }
 
 
+    /// <summary>
+    /// A round that decided a record of another chain faults the write rather than being adopted.
+    /// </summary>
+    /// <remarks>
+    /// Every envelope is honest while the record inside each gathered proposal names another chain, which a
+    /// recorder that applies the chain rule never answers with. The write faults before adoption with the
+    /// register's own refusal rather than the learn's argument exception.
+    /// </remarks>
+    [TestMethod]
+    public async Task ADecisionNamingAnotherChainFaultsTheWriteRatherThanBeingAdopted()
+    {
+        VersionedQuePaxaCluster<string> cluster = new(Schedule(), 3);
+        QuePaxaVersionedRegister<string> register = Register(cluster, First, resolve: member =>
+        {
+            VersionedRecorderEndpointDelegate<VersionedValue<string>> inner = cluster.Resolve(member);
+
+            return async (request, token) =>
+            {
+                VersionedRecordReply<VersionedValue<string>> reply = await inner(request, token).ConfigureAwait(false);
+
+                return reply with { Reply = Rechain(reply.Reply) };
+            };
+        });
+
+        ConsensusRefusedException reported = await Assert.ThrowsExactlyAsync<ConsensusRefusedException>(
+            async () => await register.TryWriteAsync("a", TestContext.CancellationToken).ConfigureAwait(false)).ConfigureAwait(false);
+
+        Assert.AreEqual(ConsensusRefusal.MisroutedDecision, reported.Refusal);
+
+        Assert.Contains("decided a record of chain", reported.Message);
+        Assert.IsNull(register.Committed, "A record the write refused was adopted anyway.");
+
+        static PrioritizedProposal<VersionedValue<string>> Rewrap(PrioritizedProposal<VersionedValue<string>> proposal)
+        {
+            return proposal with { Value = proposal.Value with { NextConfiguration = ForeignChain } };
+        }
+
+        static RecordReply<VersionedValue<string>> Rechain(RecordReply<VersionedValue<string>> reply)
+        {
+            return reply with
+            {
+                First = Rewrap(reply.First),
+                PriorAggregate = reply.PriorAggregate is { } prior ? Rewrap(prior) : null,
+            };
+        }
+    }
+
+
     [TestMethod]
     public async Task AConcurrentWriteIsRefusedRatherThanSharingALane()
     {
@@ -578,24 +810,25 @@ internal sealed class QuePaxaVersionedRegisterTests
     public void TheConstructorRefusesAMissingGenesisResolverPriorityOrClock()
     {
         VersionedQuePaxaCluster<string> cluster = new(Schedule(), 3);
+        UnwaitedTimeProvider clock = new();
 
         Assert.ThrowsExactly<ArgumentNullException>(() => _ = new QuePaxaVersionedRegister<string>(
-            null!, First, BaseDelay, cluster.Resolve, ProposalPriority.Cryptographic, AttemptsPerRecorder, TimeProvider.System));
+            null!, First, ProposerEpoch.First, BaseDelay, cluster.Resolve, ProposalPriority.Cryptographic, AttemptsPerRecorder, clock));
 
         Assert.ThrowsExactly<ArgumentNullException>(() => _ = new QuePaxaVersionedRegister<string>(
-            cluster.Genesis, First, BaseDelay, null!, ProposalPriority.Cryptographic, AttemptsPerRecorder, TimeProvider.System));
+            cluster.Genesis, First, ProposerEpoch.First, BaseDelay, null!, ProposalPriority.Cryptographic, AttemptsPerRecorder, clock));
 
         Assert.ThrowsExactly<ArgumentNullException>(() => _ = new QuePaxaVersionedRegister<string>(
-            cluster.Genesis, First, BaseDelay, cluster.Resolve, null!, AttemptsPerRecorder, TimeProvider.System));
+            cluster.Genesis, First, ProposerEpoch.First, BaseDelay, cluster.Resolve, null!, AttemptsPerRecorder, clock));
 
         Assert.ThrowsExactly<ArgumentNullException>(() => _ = new QuePaxaVersionedRegister<string>(
-            cluster.Genesis, First, BaseDelay, cluster.Resolve, ProposalPriority.Cryptographic, AttemptsPerRecorder, null!));
+            cluster.Genesis, First, ProposerEpoch.First, BaseDelay, cluster.Resolve, ProposalPriority.Cryptographic, AttemptsPerRecorder, null!));
 
         Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => _ = new QuePaxaVersionedRegister<string>(
-            cluster.Genesis, First, BaseDelay, cluster.Resolve, ProposalPriority.Cryptographic, 0, TimeProvider.System));
+            cluster.Genesis, First, ProposerEpoch.First, BaseDelay, cluster.Resolve, ProposalPriority.Cryptographic, 0, clock));
 
         Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => _ = new QuePaxaVersionedRegister<string>(
-            cluster.Genesis, First, -BaseDelay, cluster.Resolve, ProposalPriority.Cryptographic, AttemptsPerRecorder, TimeProvider.System));
+            cluster.Genesis, First, ProposerEpoch.First, -BaseDelay, cluster.Resolve, ProposalPriority.Cryptographic, AttemptsPerRecorder, clock));
     }
 
 
@@ -649,17 +882,18 @@ internal sealed class QuePaxaVersionedRegisterTests
     public async Task AReadAdoptsTheHighestRecordAnyHostReports()
     {
         VersionedQuePaxaCluster<string> cluster = new(Schedule(), 3);
-        VersionedValue<string> committed = new(new RegisterVersion(7UL), Second, Configuration, "learned");
+        VersionedValue<string> committed = new(new RegisterVersion(7UL), Second, ProposerEpoch.First, 0, Configuration, "learned");
         _ = cluster.LearnAt(2, committed);
 
         QuePaxaVersionedRegister<string> register = new(
             cluster.Genesis,
             First,
+            ProposerEpoch.First,
             BaseDelay,
             cluster.Resolve,
             ProposalPriority.Cryptographic,
             AttemptsPerRecorder,
-            TimeProvider.System,
+            new UnwaitedTimeProvider(),
             resolveCommittedRecordReader: cluster.ResolveReader);
 
         Assert.IsNull(register.Committed);
@@ -672,12 +906,111 @@ internal sealed class QuePaxaVersionedRegisterTests
 
 
     /// <summary>
-    /// The record the register learns while it is parked moves both the version and the membership, so an
-    /// attempt that resolved anything after its delay would send the version it computed before the delay to
-    /// the recorder set of a membership it learned after it.
+    /// A record of another chain that stands above the held one is refused, and nothing the register holds
+    /// moves. The version rule would adopt it, so the chain rule is the only one that can refuse it.
     /// </summary>
     [TestMethod]
-    public async Task AnAttemptAddressesTheInstanceItCapturedEvenWhenTheRecordMovesDuringTheDelay()
+    public void ANewerRecordOfAnotherChainIsRefusedAtTheLearnAndMovesNothing()
+    {
+        VersionedQuePaxaCluster<string> cluster = new(Schedule(), 3);
+        QuePaxaVersionedRegister<string> register = Register(cluster, First);
+        VersionedValue<string> held = new(new RegisterVersion(7UL), Second, ProposerEpoch.First, 0, Configuration, "held");
+
+        Assert.IsTrue(register.Learn(held));
+
+        //The same replicas in the same order, so nothing about the member list can be what refuses this.
+        Assert.IsTrue(Configuration.Members.SequenceEqual(ForeignChain.Members));
+        Assert.AreNotEqual(Configuration.Cluster, ForeignChain.Cluster);
+
+        VersionedValue<string> foreign = new(new RegisterVersion(50UL), Second, ProposerEpoch.First, 0, ForeignChain, "foreign");
+
+        ArgumentException refused = Assert.ThrowsExactly<ArgumentException>(() => _ = register.Learn(foreign));
+
+        Assert.AreEqual("committed", refused.ParamName);
+        Assert.AreSame(held, register.Committed);
+        Assert.AreEqual(Configuration, register.ActiveConfiguration);
+    }
+
+
+    /// <summary>
+    /// A record of another chain that stands below the held one is refused rather than reported as not newer,
+    /// because version order says nothing across two chains.
+    /// </summary>
+    [TestMethod]
+    public void AnOlderRecordOfAnotherChainIsRefusedAtTheLearnRatherThanIgnored()
+    {
+        VersionedQuePaxaCluster<string> cluster = new(Schedule(), 3);
+        QuePaxaVersionedRegister<string> register = Register(cluster, First);
+        VersionedValue<string> held = new(new RegisterVersion(7UL), Second, ProposerEpoch.First, 0, Configuration, "held");
+
+        Assert.IsTrue(register.Learn(held));
+
+        VersionedValue<string> foreign = new(new RegisterVersion(3UL), Second, ProposerEpoch.First, 0, ForeignChain, "foreign");
+
+        ArgumentException refused = Assert.ThrowsExactly<ArgumentException>(() => _ = register.Learn(foreign));
+
+        Assert.AreEqual("committed", refused.ParamName);
+        Assert.AreSame(held, register.Committed);
+        Assert.AreEqual(Configuration, register.ActiveConfiguration);
+    }
+
+
+    [TestMethod]
+    public void TheLearnClassifierDeclinesAnotherChainAndNoRecordOfThisOne()
+    {
+        VersionedQuePaxaCluster<string> cluster = new(Schedule(), 3);
+        QuePaxaVersionedRegister<string> register = Register(cluster, First);
+
+        Assert.IsTrue(register.Learn(new VersionedValue<string>(new RegisterVersion(7UL), Second, ProposerEpoch.First, 0, Configuration, "held")));
+
+        Assert.IsTrue(register.DeclinesLearn(new VersionedValue<string>(new RegisterVersion(3UL), Second, ProposerEpoch.First, 0, ForeignChain, "foreign")));
+        Assert.IsTrue(register.DeclinesLearn(new VersionedValue<string>(new RegisterVersion(50UL), Second, ProposerEpoch.First, 0, ForeignChain, "foreign")));
+        Assert.IsFalse(register.DeclinesLearn(new VersionedValue<string>(new RegisterVersion(3UL), Second, ProposerEpoch.First, 0, Configuration, "older")));
+        Assert.IsFalse(register.DeclinesLearn(new VersionedValue<string>(new RegisterVersion(8UL), Second, ProposerEpoch.First, 0, Configuration, "newer")));
+        Assert.ThrowsExactly<ArgumentNullException>(() => _ = register.DeclinesLearn(null!));
+    }
+
+
+    /// <summary>
+    /// A catch-up reader wired to a host of another chain fails the read. The record learned from the member
+    /// before it stays, nothing is adopted from the foreign answer however high its version, and this chain's
+    /// later records are still learned.
+    /// </summary>
+    [TestMethod]
+    public async Task ACatchUpAnswerFromAnotherChainFailsTheReadAndThisChainKeepsAdvancing()
+    {
+        VersionedQuePaxaCluster<string> cluster = new(Schedule(), 3);
+        VersionedValue<string> ours = new(new RegisterVersion(7UL), Second, ProposerEpoch.First, 0, Configuration, "ours");
+        VersionedValue<string> foreign = new(new RegisterVersion(50UL), Second, ProposerEpoch.First, 0, ForeignChain, "foreign");
+        VersionedValue<string> later = new(new RegisterVersion(8UL), Second, ProposerEpoch.First, 0, Configuration, "later");
+
+        QuePaxaVersionedRegister<string> register = Register(cluster, First, readCommitted: member =>
+        {
+            VersionedValue<string> answer = member.Equals(First) ? ours : member.Equals(Second) ? foreign : later;
+
+            return _ => new ValueTask<VersionedValue<string>?>(answer);
+        });
+
+        ConsensusRefusedException refused = await Assert.ThrowsExactlyAsync<ConsensusRefusedException>(
+            async () => await register.ReadAsync(Timeout.InfiniteTimeSpan, TestContext.CancellationToken).ConfigureAwait(false)).ConfigureAwait(false);
+
+        Assert.AreEqual(ConsensusRefusal.CatchUpAnsweredByAnotherChain, refused.Refusal);
+        Assert.Contains("another chain", refused.Message);
+        Assert.AreSame(ours, register.Committed);
+        Assert.AreEqual(Configuration, register.ActiveConfiguration);
+
+        Assert.IsTrue(register.Learn(later));
+        Assert.AreSame(later, register.Committed);
+    }
+
+
+    /// <summary>
+    /// A record learned while the attempt is parked closes the captured version, so the attempt sends nothing
+    /// when its delay ends: neither at the closed version nor under the membership the record installed. The
+    /// call has no attempt left and reports the version it captured as undecided, with nothing proposed.
+    /// </summary>
+    [TestMethod]
+    public async Task AnAttemptWhoseVersionIsClosedDuringTheDelaySendsNothing()
     {
         VersionedQuePaxaCluster<string> cluster = new(Schedule(), 3);
         FakeTimeProvider clock = new();
@@ -685,18 +1018,106 @@ internal sealed class QuePaxaVersionedRegisterTests
 
         Task<QuePaxaWriteOutcome<string>> pending = later.TryWriteAsync("y", TestContext.CancellationToken);
 
-        Assert.AreEqual(0, cluster.Served[0], "The parked writer sent before its delay expired.");
-
-        //A record that both closes the captured version and removes this replica from the membership: an
-        //attempt reading the field again would address version two under a two-member set it is not in.
-        VersionedValue<string> moved = new(RegisterVersion.First, Second, Configuration.Without(Third), "elsewhere");
-
-        Assert.IsTrue(later.Learn(moved));
-        Assert.AreEqual(new RegisterVersion(2UL), later.NextVersion);
-        Assert.IsFalse(later.ActiveConfiguration.Contains(Third));
+        Assert.IsTrue(later.Learn(new VersionedValue<string>(RegisterVersion.First, Second, ProposerEpoch.First, 0, Configuration.Without(Third), "elsewhere")));
 
         clock.Advance(2 * BaseDelay);
         QuePaxaWriteOutcome<string> outcome = await pending.ConfigureAwait(false);
+
+        Assert.IsEmpty(cluster.Recorded);
+        Assert.IsEmpty(cluster.Declined);
+        Assert.AreEqual(QuePaxaWriteStatus.Undecided, outcome.Status);
+        Assert.AreEqual(RegisterVersion.First, outcome.Version);
+        Assert.IsFalse(outcome.Activated);
+        Assert.AreEqual(1, outcome.Attempts, "The attempt that sent nothing spent the budget and was not counted.");
+        Assert.IsEmpty(outcome.Proposed);
+    }
+
+
+    /// <summary>
+    /// A write parked on its delay learns a version beyond the one it captured. It sends nothing at the closed
+    /// version, computes again from the record it learned, and commits there. A proposal at the closed version
+    /// would have left the call unable to tell whether its update was applied.
+    /// </summary>
+    /// <remarks>
+    /// The learned record is written by this replica under another epoch, so the recomputed attempt is first in
+    /// the hedging order and waits no second delay. One clock advance therefore drives the whole call.
+    /// </remarks>
+    [TestMethod]
+    public async Task AWriteWhoseVersionIsClosedDuringTheDelayRecomputesOnTheLaterRecord()
+    {
+        VersionedQuePaxaCluster<string> cluster = new(Schedule(), 3);
+        FakeTimeProvider clock = new();
+        QuePaxaVersionedRegister<string> register = Register(cluster, Third, clock);
+        List<string?> computedFrom = [];
+
+        Task<QuePaxaWriteOutcome<string>> pending = register.WriteAsync(
+            current =>
+            {
+                computedFrom.Add(current);
+
+                return $"{current}+1";
+            },
+            maxAttempts: 2,
+            TestContext.CancellationToken);
+
+        Assert.HasCount(1, computedFrom);
+        Assert.IsEmpty(cluster.Recorded);
+
+        VersionedValue<string> beyond = new(new RegisterVersion(2UL), Third, Restarted, 0, Configuration, "two");
+        cluster.LearnAll(beyond);
+        Assert.IsTrue(register.Learn(beyond));
+
+        clock.Advance(2 * BaseDelay);
+        QuePaxaWriteOutcome<string> outcome = await pending.ConfigureAwait(false);
+
+        Assert.IsEmpty(cluster.Declined, "A request left for the version that closed during the delay.");
+        Assert.AreEqual(QuePaxaWriteStatus.Committed, outcome.Status);
+        Assert.AreEqual(new RegisterVersion(3UL), outcome.Version);
+        Assert.AreEqual("two+1", outcome.Value);
+        Assert.AreEqual(2, outcome.Attempts, "The attempt that stood down spent the budget and was not counted.");
+        Assert.AreSequenceEqual([null, "two"], computedFrom);
+        Assert.IsTrue(cluster.Recorded.All(entry => entry.Version == new RegisterVersion(3UL)));
+    }
+
+
+    /// <summary>
+    /// The record the register learns once the attempt has started moves both the version and the membership,
+    /// so an attempt that read the register again would send the version it computed to the recorder set of a
+    /// membership it learned afterwards.
+    /// </summary>
+    /// <remarks>
+    /// The record is learned while the attempt resolves its first endpoint, which is after its last look at
+    /// whether the captured version is still open.
+    /// </remarks>
+    [TestMethod]
+    public async Task AnAttemptAddressesTheInstanceItCapturedEvenWhenTheRecordMovesOnceItHasStarted()
+    {
+        VersionedQuePaxaCluster<string> cluster = new(Schedule(), 3);
+        FakeTimeProvider clock = new();
+
+        //A record that both closes the captured version and removes this replica from the membership: an
+        //attempt reading the field again would address version two under a two-member set it is not in.
+        VersionedValue<string> moved = new(RegisterVersion.First, Second, ProposerEpoch.First, 0, Configuration.Without(Third), "elsewhere");
+        bool learned = false;
+        QuePaxaVersionedRegister<string> later = null!;
+        later = Register(cluster, Third, clock, resolve: member =>
+        {
+            learned |= later.Learn(moved);
+
+            return cluster.Resolve(member);
+        });
+
+        Task<QuePaxaWriteOutcome<string>> pending = later.TryWriteAsync("y", TestContext.CancellationToken);
+
+        Assert.AreEqual(0, cluster.Served[0], "The parked writer sent before its delay expired.");
+        Assert.IsFalse(learned);
+
+        clock.Advance(2 * BaseDelay);
+        QuePaxaWriteOutcome<string> outcome = await pending.ConfigureAwait(false);
+
+        Assert.IsTrue(learned);
+        Assert.AreEqual(new RegisterVersion(2UL), later.NextVersion);
+        Assert.IsFalse(later.ActiveConfiguration.Contains(Third));
 
         Assert.IsTrue(outcome.Activated, "The attempt stood down instead of addressing its captured instance.");
         Assert.AreEqual(RegisterVersion.First, outcome.Version);
@@ -704,8 +1125,8 @@ internal sealed class QuePaxaVersionedRegisterTests
         Assert.IsNotEmpty(cluster.Recorded);
         Assert.IsTrue(
             cluster.Recorded.All(entry => entry.Version == RegisterVersion.First),
-            "A request left for a version other than the captured one, so the attempt re-resolved after its delay.");
-        Assert.IsGreaterThan(0, cluster.Served[2], "The third host was not addressed, so the attempt used the membership it learned during the delay.");
+            "A request left for a version other than the captured one, so the attempt read the register again after it had started.");
+        Assert.IsGreaterThan(0, cluster.Served[2], "The third host was not addressed, so the attempt used the membership it learned after its capture.");
     }
 
 
@@ -1293,9 +1714,9 @@ internal sealed class QuePaxaVersionedRegisterTests
 
         Assert.IsFalse(readiness.Members[0].Reachable);
 
-        //The barrier, not a flag: a probe that was never told would leave this wait to expire, which names the
-        //defect instead of racing it.
-        await told.Task.WaitAsync(Told, TestContext.CancellationToken).ConfigureAwait(false);
+        //The barrier, not a flag: a probe that was never told would leave this wait pending, which the
+        //harness ends, instead of racing it.
+        await told.Task.WaitAsync(TestContext.CancellationToken).ConfigureAwait(false);
     }
 
 
@@ -1545,16 +1966,229 @@ internal sealed class QuePaxaVersionedRegisterTests
     {
         VersionedQuePaxaCluster<string> cluster = new(Schedule(), 3);
         QuePaxaVersionedRegister<string> register = Register(cluster, First);
-        VersionedValue<string> held = new(new RegisterVersion(5UL), Second, Configuration, "five");
+        VersionedValue<string> held = new(new RegisterVersion(5UL), Second, ProposerEpoch.First, 0, Configuration, "five");
 
         Assert.IsTrue(register.Learn(held));
 
         Assert.IsFalse(register.Learn(held), "The record already held was reported as advancing the register.");
-        Assert.IsFalse(register.Learn(new VersionedValue<string>(new RegisterVersion(4UL), Third, Configuration.Without(Third), "four")), "An older record was reported as advancing the register.");
+        Assert.IsFalse(register.Learn(new VersionedValue<string>(new RegisterVersion(4UL), Third, ProposerEpoch.First, 0, Configuration.Without(Third), "four")), "An older record was reported as advancing the register.");
 
         Assert.AreSame(held, register.Committed);
         Assert.AreEqual(new RegisterVersion(6UL), register.NextVersion);
         Assert.AreEqual(Configuration, register.ActiveConfiguration);
+    }
+
+
+    /// <summary>
+    /// Two learns interleaved in the losing order leave the newer record with its own membership: the older one
+    /// passes its version test, the newer one lands, and the older one then makes its swap.
+    /// </summary>
+    /// <remarks>
+    /// The interleaving is driven through the internal swap. The snapshot is taken before the newer record is
+    /// learned and handed to the older record's swap afterwards, which is exactly the state of a learn that was
+    /// suspended between its test and its swap. The older record names another membership and another writer, so
+    /// any part of it that survived shows. The second half swaps the newer record from the same stale snapshot
+    /// over the older one, which has to land.
+    /// </remarks>
+    [TestMethod]
+    public void AnOlderLearnThatPassedItsTestBeforeANewerOneLandedLeavesTheNewerRecordAndItsMembership()
+    {
+        VersionedQuePaxaCluster<string> cluster = new(Schedule(), 3);
+        VersionedValue<string> older = new(new RegisterVersion(5UL), Third, ProposerEpoch.First, 0, Configuration.Without(Second), "five");
+        VersionedValue<string> newer = new(new RegisterVersion(6UL), Second, ProposerEpoch.First, 0, Configuration.Without(Third), "six");
+
+        QuePaxaVersionedRegister<string> register = Register(cluster, First);
+        QuePaxaRegisterSnapshot<string> observed = register.Snapshot;
+
+        Assert.IsTrue(register.Learn(newer));
+        Assert.IsFalse(register.LearnFrom(observed, older), "The older record was adopted over the newer one.");
+        AssertHoldsNewer(register);
+
+        QuePaxaVersionedRegister<string> winning = Register(cluster, First);
+        observed = winning.Snapshot;
+
+        Assert.IsTrue(winning.Learn(older));
+        Assert.IsTrue(winning.LearnFrom(observed, newer), "The newer record was dropped because another learn landed first.");
+        AssertHoldsNewer(winning);
+
+        void AssertHoldsNewer(QuePaxaVersionedRegister<string> held)
+        {
+            Assert.AreSame(newer, held.Committed);
+            Assert.AreSame(newer.NextConfiguration, held.ActiveConfiguration);
+            Assert.AreSequenceEqual([First, Second], held.LeaderSchedule.Schedule.Order);
+            Assert.AreEqual(new RegisterInstance(new RegisterVersion(7UL), newer.NextConfiguration, Second, ProposerEpoch.First), held.Instance);
+        }
+    }
+
+
+    /// <summary>
+    /// A change that computes a membership of another chain is refused at the call, naming both chains, before
+    /// any endpoint is resolved or called. A change that computes none is refused the same way, and a change of
+    /// this chain still commits on the same register.
+    /// </summary>
+    [TestMethod]
+    public async Task AReconfigurationToAnotherChainIsRefusedBeforeAnythingIsProposed()
+    {
+        VersionedQuePaxaCluster<string> cluster = new(Schedule(), 3);
+        VersionedValue<string> held = new(RegisterVersion.First, First, ProposerEpoch.First, 0, Configuration, "held");
+        cluster.LearnAll(held);
+
+        int resolved = 0;
+        int called = 0;
+        QuePaxaVersionedRegister<string> register = Register(cluster, First, resolve: member =>
+        {
+            resolved++;
+            VersionedRecorderEndpointDelegate<VersionedValue<string>> inner = cluster.Resolve(member);
+
+            return (request, token) =>
+            {
+                called++;
+
+                return inner(request, token);
+            };
+        });
+
+        Assert.IsTrue(register.Learn(held));
+
+        ArgumentException foreign = await Assert.ThrowsExactlyAsync<ArgumentException>(
+            async () => await register.ReconfigureAsync(static _ => ForeignChain, maxAttempts: 2, TestContext.CancellationToken).ConfigureAwait(false)).ConfigureAwait(false);
+
+        Assert.AreEqual("change", foreign.ParamName);
+        Assert.Contains($"{Configuration.Cluster}", foreign.Message);
+        Assert.Contains($"{ForeignChain.Cluster}", foreign.Message);
+
+        ArgumentException missing = await Assert.ThrowsExactlyAsync<ArgumentException>(
+            async () => await register.ReconfigureAsync(static _ => null!, maxAttempts: 2, TestContext.CancellationToken).ConfigureAwait(false)).ConfigureAwait(false);
+
+        Assert.AreEqual("change", missing.ParamName);
+        Assert.AreEqual(0, resolved, "A refused change resolved an endpoint.");
+        Assert.AreEqual(0, called, "A refused change reached a recorder.");
+        Assert.AreSame(held, register.Committed);
+
+        QuePaxaWriteOutcome<string> shrunk = await register.ReconfigureAsync(static current => current.Without(Third), maxAttempts: 1, TestContext.CancellationToken).ConfigureAwait(false);
+
+        Assert.AreEqual(QuePaxaWriteStatus.Committed, shrunk.Status);
+        Assert.AreEqual(Configuration.Without(Third), register.ActiveConfiguration);
+        Assert.IsGreaterThan(0, called);
+    }
+
+
+    /// <summary>
+    /// Two outcomes that carry equal proposed records are equal whichever arrays hold them, and an outcome built
+    /// without any reads as carrying none.
+    /// </summary>
+    [TestMethod]
+    public void AnOutcomesEqualityComparesTheProposedRecordsAndNotTheirArray()
+    {
+        QuePaxaWriteOutcome<string> one = Outcome([Proposed("a")]);
+
+        Assert.AreEqual(one, Outcome([Proposed("a")]));
+        Assert.AreEqual(one.GetHashCode(), Outcome([Proposed("a")]).GetHashCode());
+        Assert.AreNotEqual(one, Outcome([Proposed("b")]));
+        Assert.AreNotEqual(one, Outcome([Proposed("a") with { WriterLane = 1 }]));
+        Assert.AreNotEqual(one, Outcome([]));
+        Assert.IsEmpty(Outcome(default).Proposed);
+        Assert.IsEmpty((one with { Proposed = default }).Proposed);
+
+        static VersionedValue<string> Proposed(string value) => new(RegisterVersion.First, First, ProposerEpoch.First, 0, Configuration, value);
+
+        static QuePaxaWriteOutcome<string> Outcome(ImmutableArray<VersionedValue<string>> proposed)
+        {
+            return new QuePaxaWriteOutcome<string>(QuePaxaWriteStatus.Undecided, RegisterVersion.First, null, RecorderStep.Zero, 1, true, proposed);
+        }
+    }
+
+
+    /// <summary>
+    /// Two outcomes that differ in any one field are unequal.
+    /// </summary>
+    [TestMethod]
+    public void AnOutcomesEqualityComparesEveryField()
+    {
+        VersionedValue<string> record = new(RegisterVersion.First, First, ProposerEpoch.First, 0, Configuration, "a");
+        QuePaxaWriteOutcome<string> baseline = new(QuePaxaWriteStatus.Undecided, RegisterVersion.First, record, RecorderStep.Zero, 1, true, [record]);
+
+        Assert.IsTrue(baseline.Equals(baseline with { }));
+        Assert.IsFalse(baseline.Equals(baseline with { Status = QuePaxaWriteStatus.Committed }), "Status was not compared.");
+        Assert.IsFalse(baseline.Equals(baseline with { Version = new RegisterVersion(2UL) }), "Version was not compared.");
+        Assert.IsFalse(baseline.Equals(baseline with { Record = record with { WriterLane = 1 } }), "Record was not compared.");
+        Assert.IsFalse(baseline.Equals(baseline with { DecidedAt = RecorderStep.RoundOnePhaseZero }), "DecidedAt was not compared.");
+        Assert.IsFalse(baseline.Equals(baseline with { Attempts = 2 }), "Attempts was not compared.");
+        Assert.IsFalse(baseline.Equals(baseline with { Activated = false }), "Activated was not compared.");
+        Assert.IsFalse(baseline.Equals(baseline with { Proposed = [] }), "Proposed was not compared.");
+    }
+
+
+    /// <summary>
+    /// An outcome's hash code covers every field: a change to any one of them changes it, and an equal copy keeps it.
+    /// </summary>
+    /// <remarks>
+    /// Each variant folds as many values as the baseline and differs from it in the hash of exactly one of them.
+    /// Every step of the fold is a bijection in the value it takes, so the hashes differ under every hash seed.
+    /// </remarks>
+    [TestMethod]
+    public void AnOutcomesHashCoversEveryField()
+    {
+        VersionedValue<string> record = new(RegisterVersion.First, First, ProposerEpoch.First, 0, Configuration, "a");
+        QuePaxaWriteOutcome<string> baseline = new(QuePaxaWriteStatus.Undecided, RegisterVersion.First, record, RecorderStep.Zero, 1, true, [record]);
+        int hash = baseline.GetHashCode();
+
+        Assert.AreEqual(hash, (baseline with { }).GetHashCode());
+        Assert.AreNotEqual(hash, (baseline with { Status = QuePaxaWriteStatus.Committed }).GetHashCode(), "Status was not hashed.");
+        Assert.AreNotEqual(hash, (baseline with { Version = new RegisterVersion(2UL) }).GetHashCode(), "Version was not hashed.");
+        Assert.AreNotEqual(hash, (baseline with { Record = record with { WriterLane = 1 } }).GetHashCode(), "Record was not hashed.");
+        Assert.AreNotEqual(hash, (baseline with { DecidedAt = RecorderStep.RoundOnePhaseZero }).GetHashCode(), "DecidedAt was not hashed.");
+        Assert.AreNotEqual(hash, (baseline with { Attempts = 2 }).GetHashCode(), "Attempts was not hashed.");
+        Assert.AreNotEqual(hash, (baseline with { Activated = false }).GetHashCode(), "Activated was not hashed.");
+        Assert.AreNotEqual(hash, (baseline with { Proposed = [record with { WriterLane = 1 }] }).GetHashCode(), "Proposed was not hashed.");
+    }
+
+
+    /// <summary>A copy of an outcome carries the proposed records it is given.</summary>
+    [TestMethod]
+    public void AnOutcomeCopiedWithProposedRecordsCarriesThem()
+    {
+        VersionedValue<string> record = new(RegisterVersion.First, First, ProposerEpoch.First, 0, Configuration, "a");
+        QuePaxaWriteOutcome<string> none = new(QuePaxaWriteStatus.Undecided, RegisterVersion.First, null, RecorderStep.Zero, 1, true, []);
+
+        QuePaxaWriteOutcome<string> copied = none with { Proposed = [record] };
+
+        Assert.AreSequenceEqual([record], copied.Proposed);
+    }
+
+
+    /// <summary>
+    /// An attempt that stands down because the version it waited on is observed committed does not end the call:
+    /// the call spends every attempt it was given while its own register has not learned the record.
+    /// </summary>
+    [TestMethod]
+    public async Task AnAttemptThatStandsDownOnAnObservedCommitLeavesTheCallItsOtherAttempts()
+    {
+        VersionedQuePaxaCluster<string> cluster = new(Schedule(), 3);
+        int observations = 0;
+        TimerObservingTimeProvider clock = new();
+        QuePaxaVersionedRegister<string> register = Register(cluster, Second, clock, observe: _ =>
+        {
+            observations++;
+
+            return ValueTask.FromResult(RegisterVersion.First);
+        });
+
+        Task<QuePaxaWriteOutcome<string>> write = register.WriteAsync(static _ => "b", maxAttempts: 2, TestContext.CancellationToken);
+        for(int attempt = 0; attempt < 2; attempt++)
+        {
+            //An advance fires only a delay that is already registered. A call that ended without this attempt
+            //registers no delay, so its completion ends the wait as well.
+            _ = await Task.WhenAny(clock.NextTimerAsync(TestContext.CancellationToken), write).ConfigureAwait(false);
+            clock.Advance(BaseDelay);
+        }
+
+        QuePaxaWriteOutcome<string> outcome = await write.ConfigureAwait(false);
+
+        Assert.AreEqual(QuePaxaWriteStatus.Undecided, outcome.Status);
+        Assert.AreEqual(2, outcome.Attempts, "A stand-down ended the call with attempts left.");
+        Assert.AreEqual(2, observations);
+        Assert.IsFalse(outcome.Activated);
     }
 
 
@@ -1678,7 +2312,7 @@ internal sealed class QuePaxaVersionedRegisterTests
         FakeTimeProvider clock = new();
         QuePaxaVersionedRegister<string> reconfiguring = Register(new VersionedQuePaxaCluster<string>(Schedule(), 3), Second, clock);
 
-        Assert.IsTrue(reconfiguring.Learn(new VersionedValue<string>(RegisterVersion.First, First, Configuration, "a")));
+        Assert.IsTrue(reconfiguring.Learn(new VersionedValue<string>(RegisterVersion.First, First, ProposerEpoch.First, 0, Configuration, "a")));
 
         Task<QuePaxaWriteOutcome<string>> reconfigured = context.Start(() => reconfiguring.ReconfigureAsync(current => current.Without(Third), maxAttempts: 1, TestContext.CancellationToken));
 
@@ -1729,7 +2363,7 @@ internal sealed class QuePaxaVersionedRegisterTests
     {
         VersionedQuePaxaCluster<string> cluster = new(Schedule(), 3);
         QuePaxaVersionedRegister<string> register = Register(cluster, First);
-        VersionedValue<string> held = new(RegisterVersion.First, First, Configuration, "a");
+        VersionedValue<string> held = new(RegisterVersion.First, First, ProposerEpoch.First, 0, Configuration, "a");
 
         Assert.IsTrue(register.Learn(held));
 
@@ -1765,6 +2399,19 @@ internal sealed class QuePaxaVersionedRegisterTests
     }
 
 
+    /// <summary>
+    /// A reserved claim at <paramref name="version"/>'s first step in the name of lane zero of
+    /// <paramref name="epoch"/> under <see cref="First"/>.
+    /// </summary>
+    private static VersionedRecordRequest<VersionedValue<string>> ReservedClaim(RegisterVersion version, ProposerEpoch epoch)
+    {
+        VersionedValue<string> record = new(version, First, epoch, 0, Configuration, "claimed");
+        PrioritizedProposal<VersionedValue<string>> proposal = new(new ProposalKey(ProposalPriority.Reserved, ProposerLane.For(First, epoch)), record);
+
+        return new VersionedRecordRequest<VersionedValue<string>>(version, new RecordRequest<VersionedValue<string>>(RecorderStep.RoundOnePhaseZero, proposal));
+    }
+
+
     private static string Describe(ImmutableArray<ReplicaId> audience)
     {
         return string.Join(", ", audience.Select(member => Convert.ToHexStringLower(member.AsSpan())[..4]));
@@ -1780,16 +2427,19 @@ internal sealed class QuePaxaVersionedRegisterTests
         PublishCommittedRecordDelegate<string>? publish = null,
         ResolveRecorderEndpointDelegate<string>? resolve = null,
         ObserveMemberVersionDelegate? observeMember = null,
-        ResolveCommittedRecordReaderDelegate<string>? readCommitted = null)
+        ResolveCommittedRecordReaderDelegate<string>? readCommitted = null,
+        ProposerEpoch? epoch = null,
+        ProposalPrioritySourceDelegate? drawPriority = null)
     {
         return new QuePaxaVersionedRegister<string>(
             cluster.Genesis,
             self,
+            epoch ?? ProposerEpoch.First,
             baseDelay ?? BaseDelay,
             resolve ?? cluster.Resolve,
-            ProposalPriority.Cryptographic,
+            drawPriority ?? ProposalPriority.Cryptographic,
             AttemptsPerRecorder,
-            clock ?? TimeProvider.System,
+            clock ?? new UnwaitedTimeProvider(),
             observe,
             resolveCommittedRecordReader: readCommitted,
             publishCommittedRecord: publish,

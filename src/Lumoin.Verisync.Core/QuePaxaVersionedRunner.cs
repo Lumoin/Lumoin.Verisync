@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
@@ -43,7 +44,7 @@ namespace Lumoin.Verisync.Core;
 /// a committed record a proposer has read is never unpersisted. A persist failure ends the loop, the
 /// reply computed for the call whose write failed is discarded and never delivered on any path,
 /// abandonment included, and every call not yet answered is completed before the exception leaves
-/// <see cref="RunAsync"/> — faulted with an <see cref="InvalidOperationException"/> wrapping the loop
+/// <see cref="RunAsync"/> — faulted with a <see cref="LoopEndedException"/> wrapping the loop
 /// failure, because the call did not fail on its own account, or cancelled under the runner's token
 /// when that is the cause — since a proposer's attempt budget acts on faults and hangs on silence.
 /// </para>
@@ -53,12 +54,13 @@ namespace Lumoin.Verisync.Core;
 /// durable — under <see cref="LearnDurability.InMemory"/>; what such a learn changes becomes durable
 /// with the first reply that depends on it, or with <see cref="MakeDurableAsync"/>, which sequences a
 /// checkpoint through the same queue. Under <see cref="LearnDurability.Durable"/> the host's state is
-/// made durable before the call completes. A learn that moved
-/// <see cref="QuePaxaVersionedNode{TValue}.ActiveConfiguration"/> is the one exception: it is checkpointed
-/// under either durability, because the record that installs a membership may be the only copy of it inside
-/// the membership it installs. A record of another chain faults its own learn and leaves the loop serving, on
-/// the rule the request path follows: <see cref="QuePaxaVersionedNode{TValue}.DeclinesLearn"/> is what the
-/// filter reads there, as <see cref="QuePaxaVersionedNode{TValue}.Declines"/> is on the request path.
+/// made durable before the call completes. The one exception is a learn that may have installed a membership,
+/// which is one that moves <see cref="QuePaxaVersionedNode{TValue}.ActiveConfiguration"/> or skips a version. It
+/// owes a write under either durability, because the record that installs a membership may be the only copy of it
+/// inside the membership it installs, and every later learn owes that write too until one completes. A record of
+/// another chain faults its own learn and leaves the loop serving, on the rule the request path follows:
+/// <see cref="QuePaxaVersionedNode{TValue}.DeclinesLearn"/> is what the filter reads there, as
+/// <see cref="QuePaxaVersionedNode{TValue}.Declines"/> is on the request path.
 /// </para>
 /// <para>
 /// A catch-up read goes through <see cref="ReadCommittedAsync"/>, which makes the state durable before
@@ -83,6 +85,12 @@ public sealed class QuePaxaVersionedRunner<TValue>
     });
 
     private int started;
+
+    /// <summary>
+    /// What <see cref="LoopStatus"/> reports. The call that owns the run is its only writer, and the reference is
+    /// written and read as a whole, so no reader sees a state without its failure.
+    /// </summary>
+    private LoopStatus loopStatus = LoopStatus.NotStarted;
 
 
     /// <summary>
@@ -112,6 +120,37 @@ public sealed class QuePaxaVersionedRunner<TValue>
 
 
     /// <summary>
+    /// The status of this runner's loop, which a host may read at any time and from any thread: whether the loop has
+    /// not started, runs, or has ended and how, with the exception that ended it.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <see cref="LoopState.NotStarted"/> holds from construction. The call of <see cref="RunAsync"/> that owns the run
+    /// publishes <see cref="LoopState.Running"/> after it has taken the claim on the node and before it reads its queue.
+    /// A reader may for a moment read <see cref="LoopState.NotStarted"/> while the claim is held, or
+    /// <see cref="LoopState.Running"/> while it is already released, and never reads an ended value before the release. The
+    /// three ended values are final. <see cref="LoopState.Completed"/> says that the queue drained after
+    /// <see cref="Complete"/>, and <see cref="LoopState.Cancelled"/> that the token given to <see cref="RunAsync"/>
+    /// ended the loop. <see cref="LoopState.Faulted"/> says that anything else ended it, and
+    /// <see cref="Core.LoopStatus.Failure"/> is then the very exception that call throws, except when the
+    /// <see cref="ObserveLoopEndDelegate"/> throws as well: that call then throws an <see cref="AggregateException"/>
+    /// whose first inner exception is the failure. A call that owns the run and is refused at its start, over a null
+    /// delegate or over a node another runner owns, ends the runner as <see cref="LoopState.Faulted"/> too. A call that
+    /// does not own the run changes nothing here.
+    /// </para>
+    /// <para>
+    /// An end has four steps in this order: the claim on the node is released, this property reads the ended value, the
+    /// <see cref="ObserveLoopEndDelegate"/> given to <see cref="RunAsync"/> is called with that same instance, and the
+    /// calls still open are completed. The task of <see cref="RunAsync"/> completes after all four. An ended value can
+    /// therefore be read only once this runner holds no claim on the node, so a fresh runner over the same node is not
+    /// refused on this runner's account, and a host whose call faulted or was cancelled because the loop ended never
+    /// reads <see cref="LoopState.Running"/> afterwards.
+    /// </para>
+    /// </remarks>
+    public LoopStatus LoopStatus => Volatile.Read(ref loopStatus);
+
+
+    /// <summary>
     /// Queues a record request and completes with its reply once the loop has served it and the state
     /// the reply rests on is durable.
     /// </summary>
@@ -119,7 +158,11 @@ public sealed class QuePaxaVersionedRunner<TValue>
     /// <param name="cancellationToken">The caller's token; the returned task completes when it signals, though the queued work still runs.</param>
     /// <returns>The reply, after the state it rests on is durable.</returns>
     /// <exception cref="ArgumentNullException">Thrown if <paramref name="request"/> is <see langword="null"/>.</exception>
-    /// <exception cref="ChannelClosedException">Thrown through the returned task when no further work is accepted after <see cref="Complete"/> or after the loop has ended.</exception>
+    /// <exception cref="ChannelClosedException">
+    /// Thrown through the returned task when the queue is closed: by <see cref="Complete"/>, or by the end of the loop
+    /// once the <see cref="ObserveLoopEndDelegate"/> has returned or thrown. Until then a call is accepted, and one made
+    /// while that delegate runs ends as the other open calls do, as <see cref="RunAsync"/> describes.
+    /// </exception>
     /// <remarks>
     /// This method is a <see cref="VersionedRecorderEndpointDelegate{TValue}"/> over
     /// <see cref="VersionedValue{TValue}"/>: assign it where that delegate is expected. A declined
@@ -151,7 +194,11 @@ public sealed class QuePaxaVersionedRunner<TValue>
     /// <exception cref="ArgumentNullException">Thrown if <paramref name="committed"/> is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentOutOfRangeException">Thrown if <paramref name="durability"/> is not a defined <see cref="LearnDurability"/>.</exception>
     /// <exception cref="ArgumentException">Thrown through the returned task when the record names a chain other than the host's, which faults this call alone.</exception>
-    /// <exception cref="ChannelClosedException">Thrown through the returned task when no further work is accepted after <see cref="Complete"/> or after the loop has ended.</exception>
+    /// <exception cref="ChannelClosedException">
+    /// Thrown through the returned task when the queue is closed: by <see cref="Complete"/>, or by the end of the loop
+    /// once the <see cref="ObserveLoopEndDelegate"/> has returned or thrown. Until then a call is accepted, and one made
+    /// while that delegate runs ends as the other open calls do, as <see cref="RunAsync"/> describes.
+    /// </exception>
     /// <remarks>
     /// <para>
     /// This method is a <see cref="ReceiveCommittedRecordDelegate{TValue}"/> by method-group conversion:
@@ -167,13 +214,17 @@ public sealed class QuePaxaVersionedRunner<TValue>
     /// asked for a checkpoint and the gate turns it into no write whenever nothing is owed.
     /// </para>
     /// <para>
-    /// A learn that moved <see cref="QuePaxaVersionedNode{TValue}.ActiveConfiguration"/> is made durable
-    /// under either durability, and that asymmetry is deliberate. Eager persistence per disseminated record
-    /// is the demotion the durability knob exists to avoid, while the record that installs a membership may
-    /// be the only copy of it inside the membership it installs, so a host that adopted it in memory and
-    /// crashed would come back serving under the membership the change replaced. A learn the host did not
-    /// adopt installs nothing and owes nothing, and a store the loop runs without still keeps the whole gate
-    /// vacuous.
+    /// A learn that moves <see cref="QuePaxaVersionedNode{TValue}.ActiveConfiguration"/>, or whose version is not
+    /// the one directly after the held record's, is made durable under either durability, and that asymmetry is
+    /// deliberate. A host that holds no record takes the first version directly and any later one as a skip. A
+    /// skip counts because a version the host never saw can have changed the membership and the learned one
+    /// changed it back, so the learned record can be an installing one although the two memberships are equal.
+    /// Eager persistence per disseminated record is the demotion the durability knob exists to avoid, while the
+    /// record that installs a membership may be the only copy of it inside the membership it installs, so a host
+    /// that adopted it in memory and crashed would lose that copy. The write is owed from that learn until a
+    /// durable write completes. When it fails, a retry and every later learn owe it, whether or not they
+    /// advance the host or move the membership again. A learn of the next version that moves no membership, on a
+    /// host that owes no such write, costs none, and a loop that keeps nothing still keeps the whole gate vacuous.
     /// </para>
     /// <para>
     /// The result reports adoption in memory whichever durability was asked for. After a
@@ -202,8 +253,8 @@ public sealed class QuePaxaVersionedRunner<TValue>
     /// without a write, and a deployment retires a spent key.
     /// </para>
     /// <para>
-    /// A runner running without a persist delegate completes either durability successfully, reproducing
-    /// the in-memory behavior as every other producer does.
+    /// A runner running on <see cref="EphemeralPersistence.VersionedNode{TValue}"/> completes either
+    /// durability successfully with nothing written, as every other producer does there.
     /// </para>
     /// </remarks>
     public ValueTask<bool> LearnAsync(VersionedValue<TValue> committed, LearnDurability durability, CancellationToken cancellationToken = default)
@@ -230,7 +281,11 @@ public sealed class QuePaxaVersionedRunner<TValue>
     /// </summary>
     /// <param name="cancellationToken">The caller's token; the returned task completes when it signals, though the queued work still runs.</param>
     /// <returns>The committed record the host has learned, or <see langword="null"/> when it has learned none.</returns>
-    /// <exception cref="ChannelClosedException">Thrown through the returned task when no further work is accepted after <see cref="Complete"/> or after the loop has ended.</exception>
+    /// <exception cref="ChannelClosedException">
+    /// Thrown through the returned task when the queue is closed: by <see cref="Complete"/>, or by the end of the loop
+    /// once the <see cref="ObserveLoopEndDelegate"/> has returned or thrown. Until then a call is accepted, and one made
+    /// while that delegate runs ends as the other open calls do, as <see cref="RunAsync"/> describes.
+    /// </exception>
     /// <remarks>
     /// <para>
     /// This method is a <see cref="ReadCommittedRecordDelegate{TValue}"/>: assign it where that delegate
@@ -274,12 +329,17 @@ public sealed class QuePaxaVersionedRunner<TValue>
     /// Queues a durability checkpoint and completes once the host's state is durable.
     /// </summary>
     /// <param name="cancellationToken">The caller's token; the returned task completes when it signals, though the queued work still runs.</param>
-    /// <returns>A task that completes once the state is durable, or immediately successful when the loop runs without a persist delegate.</returns>
-    /// <exception cref="ChannelClosedException">Thrown through the returned task when no further work is accepted after <see cref="Complete"/> or after the loop has ended.</exception>
+    /// <returns>A task that completes once the state is durable, or successfully with nothing written when the loop runs on <see cref="EphemeralPersistence.VersionedNode{TValue}"/>.</returns>
+    /// <exception cref="ChannelClosedException">
+    /// Thrown through the returned task when the queue is closed: by <see cref="Complete"/>, or by the end of the loop
+    /// once the <see cref="ObserveLoopEndDelegate"/> has returned or thrown. Until then a call is accepted, and one made
+    /// while that delegate runs ends as the other open calls do, as <see cref="RunAsync"/> describes.
+    /// </exception>
     /// <remarks>
     /// This is one of the four paths on which the committed arm of the durability gate fires alone,
-    /// beside a <see cref="LearnDurability.Durable"/> learn, a learn that moved
-    /// <see cref="QuePaxaVersionedNode{TValue}.ActiveConfiguration"/>, and
+    /// beside a <see cref="LearnDurability.Durable"/> learn, a learn that moves
+    /// <see cref="QuePaxaVersionedNode{TValue}.ActiveConfiguration"/>, skips a version or finds the write of an
+    /// earlier such learn still owed, and
     /// <see cref="ReadCommittedAsync"/>: a
     /// learned record that advanced no recorder — the shared leaderless singleton across a
     /// learn — becomes durable through one of the four or with the next dependent reply, whichever
@@ -308,7 +368,8 @@ public sealed class QuePaxaVersionedRunner<TValue>
     /// </summary>
     /// <remarks>
     /// A producer that runs after this faults fast with <see cref="ChannelClosedException"/> instead of
-    /// hanging on a loop that will never dispatch it.
+    /// hanging on a loop that will never dispatch it. A loop that ends without this call closes the queue itself, once
+    /// the <see cref="ObserveLoopEndDelegate"/> has returned or thrown, and accepts calls until then.
     /// </remarks>
     public void Complete()
     {
@@ -321,87 +382,225 @@ public sealed class QuePaxaVersionedRunner<TValue>
     /// token is signalled.
     /// </summary>
     /// <param name="persistNode">
-    /// An optional durability hook. When supplied, the node's state is made durable before any reply
-    /// that rests on it is handed to its call, through the gate on
-    /// <see cref="QuePaxaVersionedNode{TValue}.MakeDurableAsync"/>. When <see langword="null"/>, replies
-    /// leave immediately and checkpoints complete successfully, reproducing the in-memory behavior
-    /// suitable for tests and ephemeral clusters.
+    /// The durability hook. The node's state is made durable through it before any reply that rests on that
+    /// state is handed to its call, through the gate on
+    /// <see cref="QuePaxaVersionedNode{TValue}.MakeDurableAsync"/>. Given the instance
+    /// <see cref="EphemeralPersistence.VersionedNode{TValue}"/> returns, the gate never runs: replies leave
+    /// with no write, checkpoints complete successfully, no snapshot is taken, nothing is recorded as durable
+    /// and nothing survives a restart. Any other delegate, one that does nothing included, is invoked as a
+    /// durable store.
+    /// </param>
+    /// <param name="observeLoopEnd">
+    /// The hook told once how the loop ended, after the claim on the node is released and before the end completes any
+    /// open call; see <see cref="ObserveLoopEndDelegate"/>.
     /// </param>
     /// <param name="cancellationToken">The runner's token; signalling it ends the loop and cancels every unanswered call under it.</param>
     /// <returns>A task that completes when the queue is drained after <see cref="Complete"/>.</returns>
-    /// <exception cref="InvalidOperationException">Thrown when called a second time — a restart after a failure takes a fresh runner over the same node — and when another runner already owns the node.</exception>
+    /// <exception cref="ArgumentNullException">
+    /// Thrown if <paramref name="persistNode"/> or <paramref name="observeLoopEnd"/> is <see langword="null"/>. A call
+    /// that would have owned the run leaves the node unclaimed, stops accepting work and faults every queued call with
+    /// a <see cref="LoopEndedException"/> whose inner exception is the one thrown here.
+    /// </exception>
+    /// <exception cref="InvalidOperationException">
+    /// Thrown when called a second time — a restart after a failure takes a fresh runner over the same node — and
+    /// when another runner already owns the node. In the second case this runner stops accepting work, and every
+    /// call queued on it faults with a <see cref="LoopEndedException"/> whose inner exception is the one
+    /// thrown here, while the owning runner keeps its claim.
+    /// </exception>
+    /// <exception cref="AggregateException">
+    /// Thrown when <paramref name="observeLoopEnd"/> throws after an end other than a drained queue. The first inner
+    /// exception is the one that ended the loop or refused its start and the second is the delegate's. After a drained
+    /// queue the delegate's exception propagates by itself.
+    /// </exception>
+    /// <exception cref="OperationCanceledException">Thrown when <paramref name="cancellationToken"/> ends the loop and <paramref name="observeLoopEnd"/> returns.</exception>
     /// <remarks>
     /// <para>
     /// A throwing persist delegate ends the loop: the call whose write failed is faulted and its
-    /// computed reply discarded, every queued call is faulted with the loop failure as inner exception,
+    /// computed reply discarded, every queued call is faulted too, both with a <see cref="LoopEndedException"/> that
+    /// carries the ended status and the loop failure as inner exception,
     /// the writer is completed so later producers fail fast, and the exception then propagates out —
     /// the fail-closed posture the sibling loops share, since a host whose durable store is gone cannot
     /// keep promising state it may lose.
     /// </para>
     /// <para>
-    /// The returned task is the signal a host reads for the end of its loop. It completes when the queue
-    /// has drained after <see cref="Complete"/>, is cancelled when the runner's token stopped the loop, and
-    /// faults with the exception that ended the loop, which for a failed write is the persist delegate's
-    /// own. A host that neither awaits the task nor reads its status has no other notice until a later
-    /// call faults.
+    /// How the loop ended decides what <see cref="LoopStatus"/> reads, what awaiting the returned task throws and how the
+    /// calls still open are completed. When <paramref name="observeLoopEnd"/> returns, or is itself the missing delegate:
+    /// </para>
+    /// <list type="bullet">
+    /// <item><description>
+    /// The queue drained after <see cref="Complete"/>: the task completes, and the status is
+    /// <see cref="LoopState.Completed"/> with no failure.
+    /// </description></item>
+    /// <item><description>
+    /// The runner's token ended the loop: awaiting throws the <see cref="OperationCanceledException"/> the loop caught and
+    /// the task ends cancelled. The status is <see cref="LoopState.Cancelled"/> with no failure, and the open calls are
+    /// cancelled under that token.
+    /// </description></item>
+    /// <item><description>
+    /// Anything else ended the loop or refused its start: awaiting throws that very exception, the status is
+    /// <see cref="LoopState.Faulted"/> with it, and the open calls fault with a <see cref="LoopEndedException"/>, whether
+    /// or not the runner's token is signalled by then. The task faults, except that it ends cancelled when the persist
+    /// delegate threw an <see cref="OperationCanceledException"/> of its own while the runner's token was not signalled.
+    /// </description></item>
+    /// </list>
+    /// <para>
+    /// When <paramref name="observeLoopEnd"/> throws, the status stands and the open calls are completed as if it had
+    /// returned, and only the task differs:
+    /// </para>
+    /// <list type="bullet">
+    /// <item><description>
+    /// After a drained queue, awaiting throws the delegate's exception itself. The task ends cancelled when that is an
+    /// <see cref="OperationCanceledException"/> and faults otherwise.
+    /// </description></item>
+    /// <item><description>
+    /// After any other end, the task faults with an <see cref="AggregateException"/> of the exception that ended the loop
+    /// or refused its start and the delegate's, in that order, also when either is an
+    /// <see cref="OperationCanceledException"/>. When the runner's token ended the loop, the first is the
+    /// <see cref="OperationCanceledException"/> the loop caught, which the status does not carry.
+    /// </description></item>
+    /// </list>
+    /// <para>
+    /// The queue stays open while <paramref name="observeLoopEnd"/> runs, unless <see cref="Complete"/> has closed it. A
+    /// call made then is accepted and is completed with the other open calls, and a call made after those were completed
+    /// faults with <see cref="ChannelClosedException"/>.
+    /// </para>
+    /// <para>
+    /// The call that owns the run calls <paramref name="observeLoopEnd"/> exactly once on every end, a start that fails
+    /// over a null <paramref name="persistNode"/> or a refused claim included, with the instance
+    /// <see cref="LoopStatus"/> then reads. A call that does not own the run never calls it. It runs on the thread that
+    /// ends the loop, should return promptly and may start a fresh runner over the node. It must not wait for an open call
+    /// of this runner or for the returned task, because both complete only after it has returned.
     /// </para>
     /// <para>
     /// After a failed write the node holds in memory what the store does not, and the node's open reads
     /// answer from memory. A host restarts by building a fresh runner over the same node and running its
     /// loop. The owed write is made at the first gate that runs there — a request, a
-    /// <see cref="LearnDurability.Durable"/> learn, <see cref="MakeDurableAsync"/> or
-    /// <see cref="ReadCommittedAsync"/> — and starting the loop is not a gate, so a host that wants its
+    /// <see cref="LearnDurability.Durable"/> learn, any learn while the write of an installing one is owed,
+    /// <see cref="MakeDurableAsync"/> or <see cref="ReadCommittedAsync"/> — and starting the loop is not a gate, so a host that wants its
     /// state durable before it serves awaits <see cref="MakeDurableAsync"/> first.
     /// </para>
     /// <para>
     /// The once-only guard precedes the claim, so a second call on this runner faults before it can
-    /// touch a claim the first call holds and can neither steal nor drop it. The claim is released in a
-    /// <c>finally</c>, so ownership ends with the loop on every path and before this task completes,
-    /// which is what lets a fresh runner over the same node claim it.
+    /// touch a claim the first call holds and can neither steal nor drop it. However the loop ends, the claim
+    /// is released first, <see cref="LoopStatus"/> then reports the end, <paramref name="observeLoopEnd"/> is called
+    /// third, every call not yet answered is completed fourth, and this task completes last, which is what lets a fresh
+    /// runner over the same node claim it as soon as any of them shows the end.
     /// </para>
     /// </remarks>
-    public async Task RunAsync(PersistVersionedNodeDelegate<TValue>? persistNode = null, CancellationToken cancellationToken = default)
+    public async Task RunAsync(PersistVersionedNodeDelegate<TValue> persistNode, ObserveLoopEndDelegate observeLoopEnd, CancellationToken cancellationToken = default)
     {
+        if(persistNode is null || observeLoopEnd is null)
+        {
+            //A runner started without a delegate never dispatches, so its queued calls are completed here
+            //rather than left waiting. A call that would not have owned the run leaves a running loop's queue.
+            ArgumentNullException validation = new(persistNode is null ? nameof(persistNode) : nameof(observeLoopEnd));
+            if(Interlocked.Exchange(ref started, 1) == 0
+                && EndRun(LoopStatus.Faulted(validation), holdsClaim: false, null, observeLoopEnd, cancellationToken) is { } observerFailure)
+            {
+                throw new AggregateException(validation, observerFailure);
+            }
+
+            throw validation;
+        }
+
         if(Interlocked.Exchange(ref started, 1) != 0)
         {
             throw new InvalidOperationException("The loop runs once per runner; a restart after a failure takes a fresh runner over the same node.");
         }
 
-        Node.ClaimForRunner();
         try
         {
-            WorkItem? inFlight = null;
-            try
+            Node.ClaimForRunner();
+        }
+        catch(InvalidOperationException refused)
+        {
+            //This runner never held the claim, so it completes its own queue and releases nothing.
+            if(EndRun(LoopStatus.Faulted(refused), holdsClaim: false, null, observeLoopEnd, cancellationToken) is { } observerFailure)
             {
-                await foreach(WorkItem item in work.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
-                {
-                    inFlight = item;
-                    await DispatchAsync(item, persistNode, cancellationToken).ConfigureAwait(false);
-                    inFlight = null;
-                }
+                throw new AggregateException(refused, observerFailure);
             }
-            catch(OperationCanceledException) when(cancellationToken.IsCancellationRequested)
-            {
-                Abandon(inFlight, null, cancellationToken);
 
-                throw;
-            }
-            catch(Exception exception)
-            {
-                Abandon(inFlight, exception, cancellationToken);
+            throw;
+        }
 
-                throw;
+        Volatile.Write(ref loopStatus, LoopStatus.Running);
+
+        WorkItem? inFlight = null;
+        try
+        {
+            await foreach(WorkItem item in work.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+            {
+                inFlight = item;
+                await DispatchAsync(item, persistNode, cancellationToken).ConfigureAwait(false);
+                inFlight = null;
             }
         }
-        finally
+        catch(OperationCanceledException cancelled) when(cancellationToken.IsCancellationRequested)
         {
-            Node.ReleaseFromRunner();
+            if(EndRun(LoopStatus.Cancelled, holdsClaim: true, inFlight, observeLoopEnd, cancellationToken) is { } observerFailure)
+            {
+                throw new AggregateException(cancelled, observerFailure);
+            }
+
+            throw;
+        }
+        catch(Exception exception)
+        {
+            if(EndRun(LoopStatus.Faulted(exception), holdsClaim: true, inFlight, observeLoopEnd, cancellationToken) is { } observerFailure)
+            {
+                throw new AggregateException(exception, observerFailure);
+            }
+
+            throw;
+        }
+
+        if(EndRun(LoopStatus.Completed, holdsClaim: true, null, observeLoopEnd, cancellationToken) is { } failure)
+        {
+            ExceptionDispatchInfo.Throw(failure);
         }
     }
 
 
-    private async ValueTask DispatchAsync(WorkItem item, PersistVersionedNodeDelegate<TValue>? persistNode, CancellationToken cancellationToken)
+    /// <summary>
+    /// Ends the run, which every end of an owning call goes through exactly once: releases the claim on the node where
+    /// one is held, publishes the status, calls the host's delegate, and completes the calls still open.
+    /// </summary>
+    /// <param name="ended">The status the loop ended with.</param>
+    /// <param name="holdsClaim">Whether this runner holds the claim on the node.</param>
+    /// <param name="inFlight">The item being dispatched when the loop ended, or <see langword="null"/> when there is none.</param>
+    /// <param name="observeLoopEnd">The host's delegate, which is <see langword="null"/> only when that is why the start failed.</param>
+    /// <param name="cancellationToken">The runner's token.</param>
+    /// <returns>The exception the host's delegate threw, or <see langword="null"/> when it returned.</returns>
+    private Exception? EndRun(LoopStatus ended, bool holdsClaim, WorkItem? inFlight, ObserveLoopEndDelegate? observeLoopEnd, CancellationToken cancellationToken)
     {
+        //Whoever learns of the end from the status, the delegate or a call finds the node free. The release happens
+        //exactly once, because a second one could drop the claim of a fresh runner that has taken the node in between.
+        if(holdsClaim)
+        {
+            Node.ReleaseFromRunner();
+        }
+
+        Volatile.Write(ref loopStatus, ended);
+
+        Exception? observerFailure = null;
+        try
+        {
+            observeLoopEnd?.Invoke(ended);
+        }
+        catch(Exception exception)
+        {
+            observerFailure = exception;
+        }
+
+        Abandon(ended, inFlight, cancellationToken);
+
+        return observerFailure;
+    }
+
+
+    private async ValueTask DispatchAsync(WorkItem item, PersistVersionedNodeDelegate<TValue> persistNode, CancellationToken cancellationToken)
+    {
+        bool writes = !EphemeralPersistence.KeepsNothing(persistNode);
         switch(item)
         {
             case RecordItem record:
@@ -421,7 +620,7 @@ public sealed class QuePaxaVersionedRunner<TValue>
                     return;
                 }
 
-                if(persistNode is not null)
+                if(writes)
                 {
                     await Node.MakeDurableForOwnerAsync(persistNode, cancellationToken).ConfigureAwait(false);
                 }
@@ -431,7 +630,6 @@ public sealed class QuePaxaVersionedRunner<TValue>
             case LearnItem learn:
                 //The adoption is computed before the write and handed over after it, so a failed write
                 //leaves the loop without ever reporting an adoption the crash would lose.
-                QuePaxaConfiguration held = Node.ActiveConfiguration;
                 bool advanced;
                 try
                 {
@@ -449,13 +647,13 @@ public sealed class QuePaxaVersionedRunner<TValue>
                     return;
                 }
 
-                //A learn that installed a membership is checkpointed under either durability, because the
+                //A learn that may have installed a membership is checkpointed under either durability, because the
                 //record carrying that membership may be the only copy of it inside the membership it
                 //installs, and a host that lost it would come back serving an instance under the membership
-                //the change replaced. The comparison is between what the host held before the learn and what
-                //it holds after, so a record the host did not adopt installs nothing and owes nothing, and it
-                //reads the host's own memo rather than deriving the membership a second time out here.
-                if(persistNode is not null && (learn.Durability == LearnDurability.Durable || !Node.ActiveConfiguration.Equals(held)))
+                //the change replaced. The host keeps the debt until a write completes, so a retry after a
+                //failed write still owes the write even though the retried record advances nothing, and a
+                //learn of the next version under the same membership writes nothing on a host that owes none.
+                if(writes && (learn.Durability == LearnDurability.Durable || Node.OwesLearnWrite))
                 {
                     await Node.MakeDurableForOwnerAsync(persistNode, cancellationToken).ConfigureAwait(false);
                 }
@@ -463,7 +661,7 @@ public sealed class QuePaxaVersionedRunner<TValue>
                 _ = learn.Source.TrySetResult(advanced);
                 break;
             case DurableItem durable:
-                if(persistNode is not null)
+                if(writes)
                 {
                     await Node.MakeDurableForOwnerAsync(persistNode, cancellationToken).ConfigureAwait(false);
                 }
@@ -471,7 +669,7 @@ public sealed class QuePaxaVersionedRunner<TValue>
                 _ = durable.Source.TrySetResult();
                 break;
             case ReadItem read:
-                if(persistNode is not null)
+                if(writes)
                 {
                     await Node.MakeDurableForOwnerAsync(persistNode, cancellationToken).ConfigureAwait(false);
                 }
@@ -482,15 +680,22 @@ public sealed class QuePaxaVersionedRunner<TValue>
     }
 
 
-    private void Abandon(WorkItem? inFlight, Exception? failure, CancellationToken cancellationToken)
+    /// <summary>
+    /// Stops accepting work and completes every call still open: faulted with one <see cref="LoopEndedException"/> when
+    /// the loop ended on a failure, and cancelled under the runner's token otherwise. A drained queue leaves none open.
+    /// </summary>
+    /// <param name="ended">The published status the loop ended with.</param>
+    /// <param name="inFlight">The item being dispatched when the loop ended, or <see langword="null"/> when there is none.</param>
+    /// <param name="cancellationToken">The runner's token.</param>
+    private void Abandon(LoopStatus ended, WorkItem? inFlight, CancellationToken cancellationToken)
     {
         //Completing the writer first makes a later producer fail fast with ChannelClosedException, and
         //lets the drain below observe every write that had already succeeded.
         _ = work.Writer.TryComplete();
 
-        InvalidOperationException? fault = failure is null
-            ? null
-            : new InvalidOperationException("The runner loop ended before the call completed; the inner exception is the loop failure.", failure);
+        LoopEndedException? fault = ended.State == LoopState.Faulted
+            ? new LoopEndedException(ended, "The runner loop ended before the call completed; the inner exception is the loop failure.")
+            : null;
 
         if(inFlight is not null)
         {
@@ -504,9 +709,14 @@ public sealed class QuePaxaVersionedRunner<TValue>
     }
 
 
-    //TrySet keeps this a no-op for an item whose dispatch already answered or already faulted with its
-    //decline, so a declined call keeps its decline through a later loop end.
-    private static void CompleteAbandoned(WorkItem item, InvalidOperationException? fault, CancellationToken cancellationToken)
+    /// <summary>
+    /// Completes one call the loop's end left open. A call its dispatch already answered or already faulted with its
+    /// decline is left as it is, so a declined call keeps its decline through a later loop end.
+    /// </summary>
+    /// <param name="item">The queued item of the call.</param>
+    /// <param name="fault">The fault of the call, or <see langword="null"/> to cancel it.</param>
+    /// <param name="cancellationToken">The runner's token, which a cancelled call carries.</param>
+    private static void CompleteAbandoned(WorkItem item, LoopEndedException? fault, CancellationToken cancellationToken)
     {
         switch(item)
         {

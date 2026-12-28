@@ -8,18 +8,23 @@ namespace Lumoin.Verisync.Core;
 /// <param name="sequence">The compacted sequence whose translation state services the anchor.</param>
 /// <param name="anchor">The possibly stale anchor.</param>
 /// <returns>
-/// The current anchor — the input itself when no translation is needed — or <see langword="null"/>
-/// when the anchor is unservable.
+/// The current anchor with whether it names the same element — exact with the input itself when no
+/// translation is needed — or <see langword="null"/> when the anchor is unservable.
 /// </returns>
 /// <remarks>
+/// <para>
+/// A strategy answers <see cref="AnchorTranslationKind.Nearest"/> whenever the element the anchor named is
+/// gone, so a caller that acts on the element rather than on its position can tell that there is nothing to
+/// act on.
+/// </para>
 /// <para>
 /// The translation maps are compacted-sequence state, so the delegate takes the sequence: an anchor is
 /// resolved against the maps the receiving generation actually holds, not against ambient strategy
 /// state.
 /// </para>
 /// <para>
-/// A DOT translation is PERMANENT: compaction reclaims payload, not identity, so a dropped dot keeps its
-/// translation entry for the life of the sequence — one entry per dropped dot, forever (coalesced in the run
+/// A dot translation is permanent: compaction reclaims payload, not identity, so a consumed dot keeps its
+/// translation entry for the life of the sequence — one entry per consumed dot, forever (coalesced in the run
 /// shape) — because dots are globally unique and the map that serves them is never trimmed, so a dot anchor
 /// stays translatable across arbitrarily many generations.
 /// </para>
@@ -40,4 +45,4 @@ namespace Lumoin.Verisync.Core;
 /// re-anchor onto checkpoint positions serve stale anchors from the same translation state.
 /// </para>
 /// </remarks>
-public delegate TAnchor? TranslateAnchorDelegate<TSequence, TAnchor>(TSequence sequence, TAnchor anchor);
+public delegate AnchorTranslation<TAnchor>? TranslateAnchorDelegate<TSequence, TAnchor>(TSequence sequence, TAnchor anchor);

@@ -28,13 +28,27 @@ namespace Lumoin.Verisync.Core;
 /// authorisation model; the protocol-layer replica identity is a separate axis.
 /// </para>
 /// </remarks>
-[InlineArray(Size)]
 public struct ReplicaId: IEquatable<ReplicaId>, IComparable<ReplicaId>
 {
     /// <summary>The fixed width of a replica identifier in bytes.</summary>
     public const int Size = 32;
 
-    private byte element0;
+    //Every byte of the identity is a declared field.
+    private ulong word0;
+    private ulong word1;
+    private ulong word2;
+    private ulong word3;
+
+
+    /// <summary>Takes the words from <paramref name="source"/> in memory order, so the bytes of this identifier are those of the source.</summary>
+    /// <param name="source">The identifier bytes; must be at least <see cref="Size"/> bytes long.</param>
+    private ReplicaId(ReadOnlySpan<byte> source)
+    {
+        word0 = MemoryMarshal.Read<ulong>(source);
+        word1 = MemoryMarshal.Read<ulong>(source[sizeof(ulong)..]);
+        word2 = MemoryMarshal.Read<ulong>(source[(2 * sizeof(ulong))..]);
+        word3 = MemoryMarshal.Read<ulong>(source[(3 * sizeof(ulong))..]);
+    }
 
 
     /// <summary>
@@ -51,10 +65,7 @@ public struct ReplicaId: IEquatable<ReplicaId>, IComparable<ReplicaId>
             throw new ArgumentException($"ReplicaId requires exactly {Size} bytes; got {source.Length}.", nameof(source));
         }
 
-        ReplicaId result = default;
-        source.CopyTo(result);
-
-        return result;
+        return new ReplicaId(source);
     }
 
 
@@ -71,7 +82,7 @@ public struct ReplicaId: IEquatable<ReplicaId>, IComparable<ReplicaId>
         ArgumentNullException.ThrowIfNull(fillEntropy);
 
         ReplicaId result = default;
-        fillEntropy(MemoryMarshal.CreateSpan(ref result.element0, Size));
+        fillEntropy(MemoryMarshal.AsBytes(MemoryMarshal.CreateSpan(ref result.word0, Size / sizeof(ulong))));
 
         return result;
     }
@@ -92,7 +103,7 @@ public struct ReplicaId: IEquatable<ReplicaId>, IComparable<ReplicaId>
     /// <returns>The identifier bytes.</returns>
     public readonly ReadOnlySpan<byte> AsSpan()
     {
-        return MemoryMarshal.CreateReadOnlySpan(ref Unsafe.AsRef(in element0), Size);
+        return MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref Unsafe.AsRef(in word0), Size / sizeof(ulong)));
     }
 
 
@@ -130,7 +141,7 @@ public struct ReplicaId: IEquatable<ReplicaId>, IComparable<ReplicaId>
     /// <inheritdoc/>
     public readonly bool Equals(ReplicaId other)
     {
-        return AsSpan().SequenceEqual(other.AsSpan());
+        return word0 == other.word0 && word1 == other.word1 && word2 == other.word2 && word3 == other.word3;
     }
 
 

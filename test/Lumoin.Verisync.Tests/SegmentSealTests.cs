@@ -132,6 +132,25 @@ internal sealed class SegmentSealTests
     }
 
 
+    /// <summary>
+    /// A seal that ends at the last entry index has no successor, so a seal starting at index zero does not
+    /// link onto it. The predecessor ending one index lower is followed by the last index.
+    /// </summary>
+    [TestMethod]
+    public void VerifyLinkRejectsASuccessorOfTheLastEntryIndex()
+    {
+        SegmentSeal<string> last = SegmentSeal<string>.Create(0, ulong.MaxValue, null, new byte[] { 0x01 }, Proof, Sha256);
+        SegmentSeal<string> wrapped = SegmentSeal<string>.Create(0, 0, last.Digest, new byte[] { 0x02 }, Proof, Sha256);
+
+        Assert.AreEqual("the preceding seal ends at the last entry index, so no seal can follow it", wrapped.VerifyLink(last));
+
+        SegmentSeal<string> below = SegmentSeal<string>.Create(0, ulong.MaxValue - 1, null, new byte[] { 0x01 }, Proof, Sha256);
+        SegmentSeal<string> final = SegmentSeal<string>.Create(ulong.MaxValue, ulong.MaxValue, below.Digest, new byte[] { 0x02 }, Proof, Sha256);
+
+        Assert.IsNull(final.VerifyLink(below));
+    }
+
+
     [TestMethod]
     public void VerifyLinkRejectsMismatchedChainPositions()
     {

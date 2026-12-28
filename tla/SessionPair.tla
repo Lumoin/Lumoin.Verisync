@@ -1,405 +1,777 @@
 ---------------------------- MODULE SessionPair ----------------------------
 (*
 The anti-entropy session pair as two communicating finite-phase roles over
-directed, ordered, lossless FIFO channels, including the completion frame.
-The model follows src/Lumoin.Verisync.Core/AntiEntropySession.cs (cited
-below as AES:NNN) and covers the remove-aware mode only: add-only sessions
-fold nothing anywhere, so the fold-delivery obligations are vacuous there
-and the add-only guard rejections sit below this abstraction.
+directed, ordered FIFO channels: the turn-taking of transfers that travel in
+parts, the completion frame and the answer the serving end gives it. The model
+follows src/Lumoin.Verisync.Core/AntiEntropySession.cs, cited below by the name
+of the member a step models. It covers both modes: the remove-aware exchange,
+which trades causal contexts and folds them, and the add-only exchange, which
+sends the same frames without the context and folds nothing
+(RemoveAware = FALSE).
 
-The three commissioned abstraction cuts:
+The turn-taking. After the done signal the initiator sends its fetch in parts,
+the responder asking for each further one with a continue frame. The responder
+sends its answer in parts, the initiator asking for each further one with a
+continue frame after the drop frames the part gave rise to. Then the initiator
+sends its push in parts, the responder asking for each further one, and
+directly after the last the completion frame, whose count is the push parts
+plus the drop frames. Either transfer may be absent.
+
+The folds. An applied part is folded in the same step as its entries, by the
+side that applied it, and is counted here as one partial fold. The peer's whole
+context is merged once: by the initiator when its answer is whole, or straight
+after the decode when it fetches nothing, and by the responder at a completion
+frame whose count agrees. A drop folds nothing, on either side. What a partial
+fold covers is the subject of PartedTransfer.
+
+The abstraction cuts:
  (a) The symbols phase collapses to one step. Decode fires spontaneously once
-     the initiator is Reconciling with the peer context captured; the decode
-     outcome reveals a ground-truth difference chosen nondeterministically in
-     the initial state (diffPush, diffFetch, diffDrops, diffTrail). The
-     done-before-every-transfer / completion-after-every-transfer bracket is
-     preserved by the micro-step order. Probabilistic decode failure is
-     subsumed by the crash action.
- (b) Contexts are abstract tokens. "folded" stands for "this side folded the
-     peer's full exchange context"; the covers relation collapses to the
-     delivery observables (pushApplied, trailApplied, answerApplied): a fold
-     is poisoned exactly when an insert-bearing transfer the folded context
-     covers is never applied. Early coverage of remove-dots (the responder's
-     fold at the push apply while a trailing drop is still in flight) is the
-     shipped, verified semantics and deliberately outside the property.
+     the initiator is Reconciling with the peer context captured, and the
+     difference it reveals is a ground truth chosen in the initial state: how
+     many parts each transfer takes, how many drop frames follow each answer
+     part, and whether there are local drops. The code finds the number of
+     parts as it goes, because a frame that is too large halves the part, and
+     every number up to the bound is an initial state here.
+ (b) Entries, dots and contexts are not modelled. A part is a number, and the
+     state records how many parts and drops each side has applied, how many
+     partial folds it has made and how often it has merged the whole context.
  (c) Wind-down and crash are enabled at every control point. Wind-down closes
      a role's inbound channel one-shot; queued frames still dispatch, the
      running handler's micro-steps run to completion, and the drain epilogue
      fires when the closed channel is empty. Crash stops a role dead at any
-     micro-step boundary (a hook fault or process death at an await), leaving
-     its control state frozen and non-terminal - the faulted third condition.
-     Sends into a closed channel are lost silently (the socket transport's
-     view; the in-process throw is covered by the crash action).
+     micro-step boundary, which is a hook fault or a process death at an
+     await, leaving its control state frozen: the faulted third condition.
+     Sends into a closed channel are lost silently, which is the socket
+     transport's view; the in-process throw is covered by the crash action.
+ (d) A cut (AllowCut) ends the connection after any frame. Each end receives
+     some prefix of what was under way to it, everything sent later is lost,
+     and both hosts wind their sessions down.
 
-Negative models (executed defects the spec must reproduce; enabled by
-constants, both FALSE for the shipped protocol):
- - BuggyDrainFold: the drain epilogue folds the peer context on a bare
-   wind-down on both roles and reports Completed unconditionally (target A,
-   the drain clobber).
- - BuggyEagerDrops: CompleteDecode applies the local drops - and folds the
-   full peer context - before the fetch goes out (target B, the
-   initiator-side twin). The shipped code defers them to the answer's apply.
+The refusals. The serving end's host may refuse an elements part, a drop or the
+merge (AllowRefusal). The serving end then answers at once, ends Refused and
+ignores the transfer frames that still arrive. Either end may have a frame its
+channel cannot carry (AllowUnsendable, SendFrameAsync): it sends a refusal in
+the frame's place, ends Refused and faults. The refusal is the same frame in
+both directions, is legal at the other end in every phase before its own end,
+ends that side Refused as well, and is never answered. The send of a refusal
+can itself fail, and that lost arm needs AllowCrash, because it is the
+connection that failed.
+
+A refusal can cross another: the initiator, told nothing yet, refuses a push
+part it cannot send while the serving end's own refusal is on its way. The
+serving end is Refused by then and ignores the frame like the transfer frames.
+
+The stray frame. An honest peer sends a continue frame only for a part it has
+received. AllowStray puts one unasked continue frame into either channel at any
+moment, which is what the continue frame's guard is exercised against.
+
+Left to the unit suite are a contract mismatch, because the offers here carry
+no contract, and what a dishonest peer can put into a fetch, a part or a drop.
+An initiator past the symbol limit and either end past the counter-advance
+limit fault without telling the peer anything, which is what the crash action
+does to them. A landed answer the channel cannot carry leaves the serving end
+Completed and faulted with nothing sent, which is the lost arm of
+ResponderReceiveCompletion.
+
+Negative models. Defect names the one rule that is off, and is "none" for the
+shipped protocol:
+ - "drainMerges": the drain epilogue merges the peer context on a wind-down.
+ - "localDropsMerge": the local drops merge the peer's whole context, with the
+   fetch still to be answered.
+ - "everyPartMerges": each applied part merges the peer's whole context.
+ - "doneMerges": the serving end merges the whole context at the done signal.
+ - "dropFolds": the serving end folds at a drop.
+ - "unansweredConverges": the initiator is converged and completed as soon as
+   its last frame is sent, without the serving end's answer.
+ - "drainConverges": a serving end wound down after the done signal and before
+   the completion frame is completed and converged.
+ - "countsPushOnly": the completion frame counts the push parts and no drops.
+ - "refusedApplies": a serving end that refused goes on applying.
+ - "anyContinue": a continue frame is accepted in every phase, and an initiator
+   that is still owed an answer takes it as the turn to push.
+ - "pushUnasked": the initiator sends each push part without waiting to be
+   asked for it.
+ - "crossingRejected": a serving end that refused takes the initiator's
+   crossing refusal for a frame out of turn, and faults.
 *)
 EXTENDS Naturals, Sequences
 
 CONSTANTS
-    BuggyDrainFold,     \* When true, the drain epilogue folds a captured context on a bare wind-down (negative model A).
-    BuggyEagerDrops,    \* When true, the local drops apply eagerly with a fetch outstanding (negative model B).
-    AllowCrash,         \* When true, the crash action is enabled.
-    AllowWindDown       \* When true, the wind-down action is enabled.
+    RemoveAware,              \* When true, contexts are exchanged and folded; when false the exchange is add-only.
+    Defect,                   \* The one rule that is off, or "none".
+    MaxParts,                 \* The most parts a fetch, an answer or a push travels in.
+    MaxDrops,                 \* The most drop frames one answer part gives rise to.
+    AllowRefusal,             \* When true, the serving end's host may refuse a part, a drop or the merge.
+    AllowUnsendable,          \* When true, either end may refuse the exchange in place of a frame its channel cannot carry.
+    AllowCrash,               \* When true, the crash action is enabled.
+    AllowWindDown,            \* When true, the wind-down action is enabled.
+    AllowCut,                 \* When true, the connection may end after any frame.
+    AllowStray                \* When true, one continue frame that no received part gave rise to may enter either channel.
+
+Defects == {"none", "drainMerges", "localDropsMerge", "everyPartMerges", "doneMerges", "dropFolds",
+            "unansweredConverges", "drainConverges", "countsPushOnly", "refusedApplies", "anyContinue",
+            "pushUnasked", "crossingRejected"}
+
+ASSUME Defect \in Defects
+ASSUME MaxParts \in 1..9 /\ MaxDrops \in 0..9
 
 VARIABLES
-    diffPush,           \* Ground truth: the exchange carries one push the responder lacks.
-    diffFetch,          \* Ground truth: the exchange carries one fetch the initiator lacks.
-    diffDrops,          \* Ground truth: the resolver classifies local drops at the initiator.
-    diffTrail,          \* Ground truth: applying the fetch answer surfaces a trailing drop.
+    fetchParts,         \* Ground truth: the parts the initiator's fetch takes, zero when it fetches nothing.
+    answerParts,        \* Ground truth: the parts the answer takes, zero exactly when the fetch is absent.
+    pushParts,          \* Ground truth: the parts the push takes, zero when it is absent.
+    dropsAfter,         \* Ground truth: the drop frames each answer part gives rise to.
+    localDrops,         \* Ground truth: the resolver classifies local drops at the initiator.
     cIR,                \* The initiator-to-responder channel as a sequence of frames.
     cRI,                \* The responder-to-initiator channel as a sequence of frames.
-    irClosed,           \* True once a wind-down has closed the responder's inbound.
-    riClosed,           \* True once a wind-down has closed the initiator's inbound.
+    irClosed,           \* True once the responder's inbound is closed.
+    riClosed,           \* True once the initiator's inbound is closed.
+    strayed,            \* True once the stray continue frame has been spent.
     i,                  \* The initiator's role record.
-    r,                  \* The responder's role record.
-    pushApplied,        \* True once the responder has applied the initiator's push.
-    trailApplied,       \* True once the responder has applied the initiator's trailing drop.
-    answerApplied       \* True once the initiator has applied the responder's fetch answer.
+    r                   \* The responder's role record.
 
-vars == <<diffPush, diffFetch, diffDrops, diffTrail, cIR, cRI, irClosed,
-          riClosed, i, r, pushApplied, trailApplied, answerApplied>>
-diffs == <<diffPush, diffFetch, diffDrops, diffTrail>>
+truth == <<fetchParts, answerParts, pushParts, dropsAfter, localDrops>>
+wires == <<cIR, cRI, irClosed, riClosed, strayed>>
+vars == <<truth, wires, i, r>>
 
-States == {"Pinning", "Reconciling", "Resolving", "Completed", "Interrupted"}
-InitiatorSteps == {"idle", "decodeDrops", "decodeFetch", "decodePush", "decodeMerge", "decodeCompletion", "decodeFinish",
-         "answerDeferredDrops", "answerApply", "answerTrailingDrop", "answerMerge", "answerCompletion", "answerFinish"}
-FrameTypes == {"offer", "context", "done", "fetch", "elements", "drop", "completion"}
-Frames == [t: FrameTypes, n: 0..2]
+RECURSIVE SumTo(_, _)
+SumTo(f, n) == IF n = 0 THEN 0 ELSE f[n] + SumTo(f, n - 1)
+TotalDrops == SumTo(dropsAfter, MaxParts)
+MostTransfers == MaxParts + MaxParts * MaxDrops
 
-Fr(kind) == [t |-> kind, n |-> 0]
-Completion(count) == [t |-> "completion", n |-> count]
+InitiatorStates == {"Pinning", "Reconciling", "Resolving", "Completing", "Completed", "Refused", "Unanswered", "Incomplete", "Interrupted"}
+ResponderStates == {"Pinning", "Reconciling", "Resolving", "Completed", "Refused", "Incomplete", "Interrupted"}
+
+\* The initiator's and the responder's values of TransferPhase.
+InitiatorPhases == {"None", "SendingFetch", "AwaitingAnswer", "SendingPush"}
+ResponderPhases == {"None", "ReceivingFetch", "SendingAnswer", "AnswerSent", "ReceivingPush", "PushReceived"}
+
+\* Where a running initiator handler stands; every boundary between two of them is an await in the code.
+InitiatorSteps == {"idle", "localDrops", "fetch", "drops", "ask", "merge", "push", "completion"}
+
+(* A fetch or an elements frame carries one when it is its transfer's last part
+   and zero otherwise, a drop the answer part it follows, a completion frame its
+   count, and an answer one for landed and zero for refused. *)
+FrameTypes == {"offer", "context", "done", "fetch", "elements", "continue", "drop", "completion", "answer"}
+Frames == [t: FrameTypes, n: 0..MostTransfers]
+Frame(kind, number) == [t |-> kind, n |-> number]
+Part(kind, isLast) == Frame(kind, IF isLast THEN 1 ELSE 0)
+Continue == Frame("continue", 0)
+Landed == Frame("answer", 1)
+\* A refusal is the refused answer whichever end sends it and whatever frame it stands in for.
+Refusal == Frame("answer", 0)
+
+ToResponder(frame) == IF irClosed THEN cIR ELSE Append(cIR, frame)
+ToInitiator(frame) == IF riClosed THEN cRI ELSE Append(cRI, frame)
 
 TypeOK ==
-    /\ diffPush \in BOOLEAN /\ diffFetch \in BOOLEAN
-    /\ diffDrops \in BOOLEAN /\ diffTrail \in BOOLEAN
+    /\ fetchParts \in 0..MaxParts /\ answerParts \in 0..MaxParts /\ pushParts \in 0..MaxParts
+    /\ dropsAfter \in [1..MaxParts -> 0..MaxDrops] /\ localDrops \in BOOLEAN
     /\ cIR \in Seq(Frames) /\ cRI \in Seq(Frames)
-    /\ irClosed \in BOOLEAN /\ riClosed \in BOOLEAN
-    /\ i \in [st: States, pc: InitiatorSteps, folded: BOOLEAN, conv: BOOLEAN,
-              deferred: BOOLEAN, sent: 0..2, captured: BOOLEAN, stopped: BOOLEAN]
-    /\ r \in [st: States, folded: BOOLEAN, conv: BOOLEAN, cnt: 0..2,
-              captured: BOOLEAN, stopped: BOOLEAN]
-    /\ pushApplied \in BOOLEAN /\ trailApplied \in BOOLEAN /\ answerApplied \in BOOLEAN
+    /\ irClosed \in BOOLEAN /\ riClosed \in BOOLEAN /\ strayed \in BOOLEAN
+    /\ i \in [st: InitiatorStates, ph: InitiatorPhases, pc: InitiatorSteps,
+              asked: 0..MaxParts, applied: 0..MaxParts, left: 0..MaxDrops, pushed: 0..MaxParts,
+              cnt: 0..MostTransfers, dropped: BOOLEAN, partial: 0..MaxParts, merges: 0..(MaxParts + 2),
+              conv: BOOLEAN, captured: BOOLEAN, refused: BOOLEAN, rejected: BOOLEAN, stopped: BOOLEAN]
+    /\ r \in [st: ResponderStates, ph: ResponderPhases,
+              served: 0..MaxParts, applied: 0..MaxParts, drops: 0..(MaxParts * MaxDrops),
+              cnt: 0..MostTransfers, partial: 0..MostTransfers, merges: 0..(MaxParts + 2),
+              conv: BOOLEAN, captured: BOOLEAN, refused: BOOLEAN, held: Nat,
+              rejected: BOOLEAN, stopped: BOOLEAN]
+
+(* Both prologues have run (ExchangeAsync), so an offer is already on each outbound
+   queue, followed by a context frame in a remove-aware exchange. An add-only
+   exchange needs no context, which the captured flag states by starting true;
+   it carries no drops either, so the ground truth has none. *)
+Prologue == IF RemoveAware THEN <<Frame("offer", 0), Frame("context", 0)>> ELSE <<Frame("offer", 0)>>
+
+(* What an end's prologue leaves on its outbound queue. An end that cannot send
+   one of its prologue frames has sent those before it, and a refusal in its
+   place or nothing where that refusal is lost, and it has ended Refused. The
+   refused field of either record says that this end refused, as distinct from
+   having been told a refusal, which only its state shows. *)
+Openings ==
+    {[frames |-> Prologue, refused |-> FALSE]}
+    \cup (IF AllowUnsendable
+          THEN {[frames |-> SubSeq(Prologue, 1, sent) \o tail, refused |-> TRUE] :
+                    sent \in 0..(Len(Prologue) - 1),
+                    tail \in {<<Refusal>>} \cup (IF AllowCrash THEN {<<>>} ELSE {})}
+          ELSE {})
 
 Init ==
-    /\ diffPush \in BOOLEAN /\ diffFetch \in BOOLEAN
-    /\ diffDrops \in BOOLEAN /\ diffTrail \in BOOLEAN
-    /\ diffTrail => diffFetch
-    \* Both prologues have run, so an offer and a context frame are already on each outbound queue (AES:402-410).
-    /\ cIR = <<Fr("offer"), Fr("context")>>
-    /\ cRI = <<Fr("offer"), Fr("context")>>
-    /\ irClosed = FALSE /\ riClosed = FALSE
-    /\ i = [st |-> "Pinning", pc |-> "idle", folded |-> FALSE, conv |-> FALSE,
-            deferred |-> FALSE, sent |-> 0, captured |-> FALSE, stopped |-> FALSE]
-    /\ r = [st |-> "Pinning", folded |-> FALSE, conv |-> FALSE, cnt |-> 0,
-            captured |-> FALSE, stopped |-> FALSE]
-    /\ pushApplied = FALSE /\ trailApplied = FALSE /\ answerApplied = FALSE
+    /\ fetchParts \in 0..MaxParts
+    /\ answerParts \in (IF fetchParts = 0 THEN {0} ELSE 1..MaxParts)
+    /\ pushParts \in 0..MaxParts
+    /\ dropsAfter \in {f \in [1..MaxParts -> 0..(IF RemoveAware THEN MaxDrops ELSE 0)] :
+                           \A part \in 1..MaxParts : part > answerParts => f[part] = 0}
+    /\ localDrops \in (IF RemoveAware THEN BOOLEAN ELSE {FALSE})
+    /\ irClosed = FALSE /\ riClosed = FALSE /\ strayed = FALSE
+    /\ \E own \in Openings, peer \in Openings :
+        /\ cIR = own.frames
+        /\ cRI = peer.frames
+        /\ i = [st |-> IF own.refused THEN "Refused" ELSE "Pinning", ph |-> "None", pc |-> "idle",
+                asked |-> 0, applied |-> 0, left |-> 0, pushed |-> 0,
+                cnt |-> 0, dropped |-> FALSE, partial |-> 0, merges |-> 0,
+                conv |-> FALSE, captured |-> ~RemoveAware, refused |-> own.refused,
+                rejected |-> FALSE, stopped |-> own.refused]
+        /\ r = [st |-> IF peer.refused THEN "Refused" ELSE "Pinning", ph |-> "None",
+                served |-> 0, applied |-> 0, drops |-> 0,
+                cnt |-> 0, partial |-> 0, merges |-> 0,
+                conv |-> FALSE, captured |-> ~RemoveAware, refused |-> peer.refused, held |-> 0,
+                rejected |-> FALSE, stopped |-> peer.refused]
 
 -----------------------------------------------------------------------------
 (* Initiator frame receipt. The consumer is serial: a frame dispatches only
-   between handlers (pc = idle), and a completed initiator returned early and
-   never dispatches again (AES:423-426). *)
+   between handlers (pc = idle), and an initiator that has its answer returned
+   from the loop and never dispatches again (ExchangeAsync). *)
 
-InitiatorReceiveEnabled == ~i.stopped /\ i.pc = "idle" /\ i.st # "Completed" /\ cRI # <<>>
+InitiatorReceiveEnabled == ~i.stopped /\ i.pc = "idle" /\ cRI # <<>>
 
+(* The phase guards of the initiator's handlers. The last flag of an answer part
+   has to agree with what is outstanding (SettleOutstanding). *)
 InitiatorLegalFrame(f) ==
-    \/ f.t = "offer" /\ i.st = "Pinning"
-    \/ f.t = "context" /\ i.st \in {"Pinning", "Reconciling"} /\ ~i.captured
-    \/ f.t = "elements" /\ i.st = "Resolving"
+    CASE f.t = "offer" -> i.st = "Pinning"
+      [] f.t = "context" -> i.st \in {"Pinning", "Reconciling"} /\ ~i.captured
+      [] f.t = "elements" -> /\ i.st = "Resolving" /\ i.ph = "AwaitingAnswer"
+                             /\ i.applied < answerParts
+                             /\ (f.n = 1) = (i.applied + 1 = answerParts)
+      [] f.t = "continue" -> \/ i.st = "Resolving" /\ i.ph \in {"SendingFetch", "SendingPush"}
+                             \/ Defect = "anyContinue"
+      [] f.t = "answer" -> IF f.n = 1 THEN i.st = "Completing" ELSE i.st \notin {"Completed", "Refused"}
+      [] OTHER -> FALSE
+
+InitiatorReceives(kind) ==
+    /\ InitiatorReceiveEnabled /\ Head(cRI).t = kind /\ InitiatorLegalFrame(Head(cRI))
+    /\ cRI' = Tail(cRI)
+    /\ UNCHANGED <<truth, cIR, irClosed, riClosed, strayed, r>>
 
 InitiatorReceiveOffer ==
-    /\ InitiatorReceiveEnabled /\ Head(cRI).t = "offer" /\ i.st = "Pinning"
+    /\ InitiatorReceives("offer")
     /\ i' = [i EXCEPT !.st = "Reconciling"]
-    /\ cRI' = Tail(cRI)
-    /\ UNCHANGED <<diffs, cIR, irClosed, riClosed, r, pushApplied, trailApplied, answerApplied>>
 
 InitiatorReceiveContext ==
-    /\ InitiatorReceiveEnabled /\ Head(cRI).t = "context"
-    /\ i.st \in {"Pinning", "Reconciling"} /\ ~i.captured
+    /\ InitiatorReceives("context")
     /\ i' = [i EXCEPT !.captured = TRUE]
-    /\ cRI' = Tail(cRI)
-    /\ UNCHANGED <<diffs, cIR, irClosed, riClosed, r, pushApplied, trailApplied, answerApplied>>
 
+(* One part of the answer (HandleElementsAsync). The entries and the partial
+   fold they account for go to the host in one call. *)
+InitiatorReceiveElements ==
+    /\ InitiatorReceives("elements")
+    /\ i' = [i EXCEPT !.pc = "drops",
+                      !.applied = @ + 1,
+                      !.left = dropsAfter[i.applied + 1],
+                      !.partial = IF RemoveAware THEN @ + 1 ELSE @,
+                      !.merges = IF RemoveAware /\ Defect = "everyPartMerges" THEN @ + 1 ELSE @]
+
+(* The next part of the transfer that waits (HandleContinueAsync). A stray frame
+   that the "anyContinue" defect lets through moves an initiator that is owed an
+   answer on to its push and is otherwise dropped. *)
+InitiatorReceiveContinue ==
+    /\ InitiatorReceives("continue")
+    /\ i' = [i EXCEPT !.pc = IF i.st = "Resolving" /\ i.ph = "SendingFetch" THEN "fetch"
+                             ELSE IF /\ i.st = "Resolving" /\ i.ph \in {"SendingPush", "AwaitingAnswer"}
+                                     /\ i.pushed < pushParts THEN "push"
+                             ELSE "idle"]
+
+(* The answer (HandleCompletionAnswer). Landed is legal only while completing
+   and is the only step that converges a shipped initiator. Refused is legal in
+   every phase before the end and is an end of its own. Either way the loop
+   returns. *)
 InitiatorReceiveAnswer ==
-    /\ InitiatorReceiveEnabled /\ Head(cRI).t = "elements" /\ i.st = "Resolving"
-    /\ i' = [i EXCEPT !.pc = "answerApply"]
-    /\ cRI' = Tail(cRI)
-    /\ UNCHANGED <<diffs, cIR, irClosed, riClosed, r, pushApplied, trailApplied, answerApplied>>
+    /\ InitiatorReceives("answer")
+    /\ i' = IF Head(cRI).n = 1
+            THEN [i EXCEPT !.st = "Completed", !.conv = TRUE, !.stopped = TRUE]
+            ELSE [i EXCEPT !.st = "Refused", !.stopped = TRUE]
 
-\* A frame the guards reject ends the loop loudly with the control state frozen (fail closed).
+\* A frame the guards reject ends the loop loudly with the control state frozen.
 InitiatorFailClosed ==
     /\ InitiatorReceiveEnabled /\ ~InitiatorLegalFrame(Head(cRI))
-    /\ i' = [i EXCEPT !.stopped = TRUE]
-    /\ UNCHANGED <<diffs, cIR, cRI, irClosed, riClosed, r, pushApplied, trailApplied, answerApplied>>
+    /\ i' = [i EXCEPT !.rejected = TRUE, !.stopped = TRUE]
+    /\ UNCHANGED <<truth, wires, r>>
 
 -----------------------------------------------------------------------------
-(* The collapsed decode and the CompleteDecode micro-steps (AES:780-868).
-   Cut (a): decode fires spontaneously at Reconciling once the context is
-   captured; done is sent first, before every transfer the initiator ever
-   sends. Each micro-step boundary is an await in the code. *)
+(* The initiator's micro-steps after the decode (CompleteDecodeAsync,
+   FinishAnswerPartAsync, FinishReceivingAsync, SendPushPartAsync). *)
 
+InitiatorRuns(step) ==
+    /\ ~i.stopped /\ i.pc = step
+    /\ UNCHANGED <<truth, cRI, irClosed, riClosed, strayed, r>>
+
+\* The done signal precedes every transfer, and the initiator is resolving once it is sent.
 InitiatorDecode ==
-    /\ ~i.stopped /\ i.pc = "idle" /\ i.st = "Reconciling" /\ i.captured
-    /\ cIR' = IF irClosed THEN cIR ELSE Append(cIR, Fr("done"))
-    /\ i' = [i EXCEPT !.pc = "decodeDrops"]
-    /\ UNCHANGED <<diffs, cRI, irClosed, riClosed, r, pushApplied, trailApplied, answerApplied>>
+    /\ InitiatorRuns("idle") /\ i.st = "Reconciling" /\ i.captured
+    /\ cIR' = ToResponder(Frame("done", 0))
+    /\ i' = [i EXCEPT !.st = "Resolving", !.pc = "localDrops"]
 
-(* The local-drop arm (AES:813-833): apply-and-fold now only when no fetch is
-   outstanding; defer otherwise. The buggy variant folds eagerly regardless. *)
-InitiatorDecodeDrops ==
-    /\ ~i.stopped /\ i.pc = "decodeDrops"
-    /\ LET foldNow == diffDrops /\ (~diffFetch \/ BuggyEagerDrops)
-           defer == diffDrops /\ diffFetch /\ ~BuggyEagerDrops
-       IN i' = [i EXCEPT !.pc = "decodeFetch",
-                         !.folded = i.folded \/ foldNow,
-                         !.deferred = i.deferred \/ defer]
-    /\ UNCHANGED <<diffs, cIR, cRI, irClosed, riClosed, r, pushApplied, trailApplied, answerApplied>>
+\* The local drops are applied before the first transfer and fold nothing.
+InitiatorLocalDrops ==
+    /\ InitiatorRuns("localDrops")
+    /\ i' = [i EXCEPT !.pc = IF fetchParts = 0 THEN "merge" ELSE "fetch",
+                      !.dropped = localDrops,
+                      !.merges = IF localDrops /\ Defect = "localDropsMerge" THEN @ + 1 ELSE @]
+    /\ UNCHANGED cIR
 
-InitiatorDecodeFetch ==
-    /\ ~i.stopped /\ i.pc = "decodeFetch"
-    /\ cIR' = IF diffFetch /\ ~irClosed THEN Append(cIR, Fr("fetch")) ELSE cIR
-    /\ i' = [i EXCEPT !.pc = "decodePush"]
-    /\ UNCHANGED <<diffs, cRI, irClosed, riClosed, r, pushApplied, trailApplied, answerApplied>>
+InitiatorSendFetchPart ==
+    /\ InitiatorRuns("fetch")
+    /\ LET isLast == i.asked + 1 = fetchParts
+       IN /\ cIR' = ToResponder(Part("fetch", isLast))
+          /\ i' = [i EXCEPT !.pc = "idle", !.asked = @ + 1,
+                            !.ph = IF isLast THEN "AwaitingAnswer" ELSE "SendingFetch"]
 
-(* After the push, a fetchless exchange proceeds to the terminal micro-steps;
-   a fetch-bearing one parks at Resolving awaiting the answer (AES:846-867). *)
-InitiatorDecodePush ==
-    /\ ~i.stopped /\ i.pc = "decodePush"
-    /\ cIR' = IF diffPush /\ ~irClosed THEN Append(cIR, Fr("elements")) ELSE cIR
-    /\ i' = [i EXCEPT !.sent = IF diffPush THEN @ + 1 ELSE @,
-                      !.pc = IF diffFetch THEN "idle" ELSE "decodeMerge",
-                      !.st = IF diffFetch THEN "Resolving" ELSE @]
-    /\ UNCHANGED <<diffs, cRI, irClosed, riClosed, r, pushApplied, trailApplied, answerApplied>>
+\* The drop frames of an applied answer part, one at a time, and then whatever the part leads to.
+InitiatorSendDrop ==
+    /\ InitiatorRuns("drops") /\ i.left > 0
+    /\ cIR' = ToResponder(Frame("drop", i.applied))
+    /\ i' = [i EXCEPT !.left = @ - 1, !.cnt = IF Defect = "countsPushOnly" THEN @ ELSE @ + 1]
 
-InitiatorDecodeMerge ==
-    /\ ~i.stopped /\ i.pc = "decodeMerge"
-    /\ i' = [i EXCEPT !.pc = "decodeCompletion", !.folded = TRUE]
-    /\ UNCHANGED <<diffs, cIR, cRI, irClosed, riClosed, r, pushApplied, trailApplied, answerApplied>>
+InitiatorDropsSent ==
+    /\ InitiatorRuns("drops") /\ i.left = 0
+    /\ i' = [i EXCEPT !.pc = IF i.applied = answerParts THEN "merge" ELSE "ask"]
+    /\ UNCHANGED cIR
 
-InitiatorDecodeCompletion ==
-    /\ ~i.stopped /\ i.pc = "decodeCompletion"
-    /\ cIR' = IF irClosed THEN cIR ELSE Append(cIR, Completion(i.sent))
-    /\ i' = [i EXCEPT !.pc = "decodeFinish"]
-    /\ UNCHANGED <<diffs, cRI, irClosed, riClosed, r, pushApplied, trailApplied, answerApplied>>
+InitiatorAsk ==
+    /\ InitiatorRuns("ask")
+    /\ cIR' = ToResponder(Continue)
+    /\ i' = [i EXCEPT !.pc = "idle"]
 
-\* A completed initiator's loop returns without ever draining (the early return at AES:423-426).
-InitiatorDecodeFinish ==
-    /\ ~i.stopped /\ i.pc = "decodeFinish"
-    /\ i' = [i EXCEPT !.pc = "idle", !.st = "Completed", !.conv = TRUE, !.stopped = TRUE]
-    /\ UNCHANGED <<diffs, cIR, cRI, irClosed, riClosed, r, pushApplied, trailApplied, answerApplied>>
+InitiatorMerge ==
+    /\ InitiatorRuns("merge")
+    /\ i' = [i EXCEPT !.pc = IF pushParts = 0 THEN "completion" ELSE "push",
+                      !.merges = IF RemoveAware THEN @ + 1 ELSE @]
+    /\ UNCHANGED cIR
 
-(* The fetch-answer handler micro-steps (AES:930-1003). The elements apply
-   runs first and its fold rides the same hook call as the entries that fold
-   covers; the deferred drops follow. A crash at any boundary in the handler
-   therefore never leaves a folded context covering unapplied entries -
-   MCSessionPairCrashTC certifies exactly that. *)
+InitiatorSendPushPart ==
+    /\ InitiatorRuns("push")
+    /\ LET isLast == i.pushed + 1 = pushParts
+       IN /\ cIR' = ToResponder(Part("elements", isLast))
+          /\ i' = [i EXCEPT !.pushed = @ + 1, !.cnt = @ + 1,
+                            !.ph = IF isLast THEN @ ELSE "SendingPush",
+                            !.pc = IF isLast THEN "completion"
+                                   ELSE IF Defect = "pushUnasked" THEN "push" ELSE "idle"]
 
-InitiatorAnswerApply ==
-    /\ ~i.stopped /\ i.pc = "answerApply"
-    /\ answerApplied' = TRUE
-    /\ i' = [i EXCEPT !.pc = "answerDeferredDrops", !.folded = TRUE]
-    /\ UNCHANGED <<diffs, cIR, cRI, irClosed, riClosed, r, pushApplied, trailApplied>>
+(* With the completion frame sent the initiator awaits its answer and says
+   nothing of convergence yet (SendCompletionAsync). *)
+InitiatorSendCompletion ==
+    /\ InitiatorRuns("completion")
+    /\ cIR' = ToResponder(Frame("completion", i.cnt))
+    /\ i' = IF Defect = "unansweredConverges"
+            THEN [i EXCEPT !.pc = "idle", !.st = "Completed", !.conv = TRUE, !.stopped = TRUE]
+            ELSE [i EXCEPT !.pc = "idle", !.st = "Completing"]
 
-InitiatorAnswerDeferredDrops ==
-    /\ ~i.stopped /\ i.pc = "answerDeferredDrops"
-    /\ i' = [i EXCEPT !.pc = "answerTrailingDrop", !.folded = i.folded \/ i.deferred, !.deferred = FALSE]
-    /\ UNCHANGED <<diffs, cIR, cRI, irClosed, riClosed, r, pushApplied, trailApplied, answerApplied>>
+(* The frame at the initiator's next send does not fit its channel
+   (SendFrameAsync). The initiator ends Refused, sends the refusal in the
+   frame's place and faults. A part of several entries is made smaller instead
+   (SendPartAsync), so for a transfer this is the entry that fits no frame. The
+   lost arm is the refusal whose own send failed. *)
+InitiatorAtSend ==
+    \/ i.pc = "idle" /\ i.st = "Reconciling" /\ i.captured
+    \/ i.pc = "drops" /\ i.left > 0
+    \/ i.pc \in {"fetch", "ask", "push", "completion"}
 
-InitiatorAnswerTrailingDrop ==
-    /\ ~i.stopped /\ i.pc = "answerTrailingDrop"
-    /\ cIR' = IF diffTrail /\ ~irClosed THEN Append(cIR, Fr("drop")) ELSE cIR
-    /\ i' = [i EXCEPT !.pc = "answerMerge", !.sent = IF diffTrail THEN @ + 1 ELSE @]
-    /\ UNCHANGED <<diffs, cRI, irClosed, riClosed, r, pushApplied, trailApplied, answerApplied>>
+InitiatorRefuseSend(lost) ==
+    /\ AllowUnsendable /\ ~i.stopped /\ InitiatorAtSend
+    /\ lost => AllowCrash
+    /\ i' = [i EXCEPT !.st = "Refused", !.refused = TRUE, !.stopped = TRUE]
+    /\ cIR' = IF lost THEN cIR ELSE ToResponder(Refusal)
+    /\ UNCHANGED <<truth, cRI, irClosed, riClosed, strayed, r>>
 
-(* A deliberately retained no-op step: on this path the elements apply has
-   always folded already, so the code skips its guarded terminal merge and
-   holds no await here. The extra step and crash boundary are a conservative
-   over-approximation that cannot mask a violation. *)
-InitiatorAnswerMerge ==
-    /\ ~i.stopped /\ i.pc = "answerMerge"
-    /\ i' = [i EXCEPT !.pc = "answerCompletion", !.folded = TRUE]
-    /\ UNCHANGED <<diffs, cIR, cRI, irClosed, riClosed, r, pushApplied, trailApplied, answerApplied>>
-
-InitiatorAnswerCompletion ==
-    /\ ~i.stopped /\ i.pc = "answerCompletion"
-    /\ cIR' = IF irClosed THEN cIR ELSE Append(cIR, Completion(i.sent))
-    /\ i' = [i EXCEPT !.pc = "answerFinish"]
-    /\ UNCHANGED <<diffs, cRI, irClosed, riClosed, r, pushApplied, trailApplied, answerApplied>>
-
-InitiatorAnswerFinish ==
-    /\ ~i.stopped /\ i.pc = "answerFinish"
-    /\ i' = [i EXCEPT !.pc = "idle", !.st = "Completed", !.conv = TRUE, !.stopped = TRUE]
-    /\ UNCHANGED <<diffs, cIR, cRI, irClosed, riClosed, r, pushApplied, trailApplied, answerApplied>>
-
-(* The drain epilogue (AES:429-436): the loop exits once the closed inbound is
-   empty. The shipped epilogue folds nothing and maps a non-responder to
-   Interrupted; the buggy variant folds a captured, unfolded context and
-   reports Completed unconditionally. *)
+(* The drain epilogue (ExchangeAsync, DrainState): the loop exits once the closed
+   inbound is empty. It folds nothing. *)
 InitiatorDrain ==
-    /\ ~i.stopped /\ i.pc = "idle" /\ i.st # "Completed"
-    /\ riClosed /\ cRI = <<>>
-    /\ i' = IF BuggyDrainFold
-            THEN [i EXCEPT !.st = "Completed", !.stopped = TRUE,
-                           !.folded = i.folded \/ i.captured]
-            ELSE [i EXCEPT !.st = "Interrupted", !.stopped = TRUE]
-    /\ UNCHANGED <<diffs, cIR, cRI, irClosed, riClosed, r, pushApplied, trailApplied, answerApplied>>
+    /\ ~i.stopped /\ i.pc = "idle" /\ riClosed /\ cRI = <<>>
+    /\ i' = [i EXCEPT !.st = CASE i.st = "Resolving" -> "Incomplete"
+                               [] i.st = "Completing" -> "Unanswered"
+                               [] OTHER -> "Interrupted",
+                      !.merges = IF Defect = "drainMerges" /\ RemoveAware /\ i.captured /\ @ = 0 THEN 1 ELSE @,
+                      !.stopped = TRUE]
+    /\ UNCHANGED <<truth, wires, r>>
 
 -----------------------------------------------------------------------------
-(* Responder handlers. Each is atomic: every fold rides inside the same hook
-   call as its apply, so no intra-handler crash window exists on this role
-   (map section 3.1); the completion fold and the Completed transition are
-   collapsed likewise - a crash between them drains Resolving-to-Completed
-   with the fold already licensed, which the drain preservation covers. *)
+(* Responder handlers. A handler is one apply or none, followed by one send or
+   none, and it is one step here: a stop between the two is an arm of the send. *)
 
 ResponderReceiveEnabled == ~r.stopped /\ cIR # <<>>
 
+(* What the responder holds of the exchange, as one number that every apply and
+   every fold raises. The held field keeps it as it was at this end's refusal. *)
+Held(role) == role.applied + role.drops + role.partial + role.merges
+RefusingNow(role) == [role EXCEPT !.st = "Refused", !.refused = TRUE, !.held = Held(role)]
+
+(* A send that ends a responder's handler. The frame goes out and the handler
+   ends as sent. Or the send never happens, because the responder stops first.
+   Or the frame does not fit its channel (SendFrameAsync), so the responder ends
+   Refused with the refusal sent in the frame's place, or lost. In both of the
+   last two the responder is left as unsent. *)
+ResponderSends(frame, sent, unsent) ==
+    \/ /\ r' = sent
+       /\ cRI' = ToInitiator(frame)
+    \/ /\ AllowCrash
+       /\ r' = [unsent EXCEPT !.stopped = TRUE]
+       /\ UNCHANGED cRI
+    \/ /\ AllowUnsendable
+       /\ r' = [RefusingNow(unsent) EXCEPT !.stopped = TRUE]
+       /\ \/ cRI' = ToInitiator(Refusal)
+          \/ AllowCrash /\ UNCHANGED cRI
+
+(* The host refuses what it was handed (RefuseTransferAsync). The state is
+   terminal before the answer goes out. A refusal that does not fit is sent once
+   more in other words before the responder faults, and the lost arm is the
+   stop between the state and the send. *)
+ResponderHostRefuses ==
+    /\ AllowRefusal
+    /\ \/ /\ r' = RefusingNow(r)
+          /\ cRI' = ToInitiator(Refusal)
+       \/ /\ AllowUnsendable
+          /\ r' = [RefusingNow(r) EXCEPT !.stopped = TRUE]
+          /\ cRI' = ToInitiator(Refusal)
+       \/ /\ AllowCrash
+          /\ r' = [RefusingNow(r) EXCEPT !.stopped = TRUE]
+          /\ UNCHANGED cRI
+
+(* What a responder that refused ignores: the initiator may have sent it before
+   the refusal arrived (HandleEnvelopeAsync). *)
+IgnoredAfterRefusal(f) ==
+    /\ r.refused
+    /\ \/ f.t \in {"fetch", "elements", "drop", "continue", "completion"}
+       \/ f.t = "answer" /\ f.n = 0 /\ Defect # "crossingRejected"
+
+(* The phase guards of the responder's handlers. A drop may name only what this
+   side has served, and a completion frame's count must be the count of the
+   transfers applied here. *)
 ResponderLegalFrame(f) ==
-    \/ f.t = "offer" /\ r.st = "Pinning"
-    \/ f.t = "context" /\ r.st \in {"Pinning", "Reconciling"} /\ ~r.captured
-    \/ f.t = "done" /\ r.st = "Reconciling" /\ r.captured
-    \/ f.t = "fetch" /\ r.st = "Resolving"
-    \/ f.t = "elements" /\ r.st = "Resolving"
-    \/ f.t = "drop" /\ r.st = "Resolving"
-    \/ f.t = "completion" /\ r.st = "Resolving" /\ f.n = r.cnt
+    CASE f.t = "offer" -> r.st = "Pinning"
+      [] f.t = "context" -> r.st \in {"Pinning", "Reconciling"} /\ ~r.captured
+      [] f.t = "done" -> r.st = "Reconciling" /\ r.captured
+      [] f.t = "fetch" -> r.st = "Resolving" /\ r.ph \in {"None", "ReceivingFetch"}
+      [] f.t = "elements" -> r.st = "Resolving" /\ r.ph \in {"None", "AnswerSent", "ReceivingPush"}
+      [] f.t = "continue" -> \/ r.st = "Resolving" /\ r.ph = "SendingAnswer"
+                             \/ Defect = "anyContinue"
+      [] f.t = "drop" -> /\ RemoveAware /\ r.st = "Resolving"
+                         /\ r.ph \notin {"ReceivingPush", "PushReceived"}
+                         /\ f.n <= r.served
+      [] f.t = "completion" -> /\ r.st = "Resolving" /\ r.ph \in {"None", "AnswerSent", "PushReceived"}
+                               /\ f.n = r.cnt
+      [] f.t = "answer" -> f.n = 0 /\ r.st \notin {"Completed", "Refused"}
+      [] OTHER -> FALSE
+
+ResponderReceives(kind) ==
+    /\ ResponderReceiveEnabled /\ Head(cIR).t = kind
+    /\ ~IgnoredAfterRefusal(Head(cIR)) /\ ResponderLegalFrame(Head(cIR))
+    /\ cIR' = Tail(cIR)
+    /\ UNCHANGED <<truth, irClosed, riClosed, strayed, i>>
 
 ResponderReceiveOffer ==
-    /\ ResponderReceiveEnabled /\ Head(cIR).t = "offer" /\ r.st = "Pinning"
+    /\ ResponderReceives("offer")
     /\ r' = [r EXCEPT !.st = "Reconciling"]
-    /\ cIR' = Tail(cIR)
-    /\ UNCHANGED <<diffs, cRI, irClosed, riClosed, i, pushApplied, trailApplied, answerApplied>>
+    /\ UNCHANGED cRI
 
 ResponderReceiveContext ==
-    /\ ResponderReceiveEnabled /\ Head(cIR).t = "context"
-    /\ r.st \in {"Pinning", "Reconciling"} /\ ~r.captured
+    /\ ResponderReceives("context")
     /\ r' = [r EXCEPT !.captured = TRUE]
-    /\ cIR' = Tail(cIR)
-    /\ UNCHANGED <<diffs, cRI, irClosed, riClosed, i, pushApplied, trailApplied, answerApplied>>
+    /\ UNCHANGED cRI
 
-\* Done attests the decode covered the whole difference; the responder converges here, pre-terminally (AES:895).
+\* Done attests the decode alone, so nothing folds or converges here: the transfers are still to come (HandleDone).
 ResponderReceiveDone ==
-    /\ ResponderReceiveEnabled /\ Head(cIR).t = "done" /\ r.st = "Reconciling" /\ r.captured
-    /\ r' = [r EXCEPT !.st = "Resolving", !.conv = TRUE]
-    /\ cIR' = Tail(cIR)
-    /\ UNCHANGED <<diffs, cRI, irClosed, riClosed, i, pushApplied, trailApplied, answerApplied>>
+    /\ ResponderReceives("done")
+    /\ r' = [r EXCEPT !.st = "Resolving",
+                      !.merges = IF RemoveAware /\ Defect = "doneMerges" THEN @ + 1 ELSE @]
+    /\ UNCHANGED cRI
 
+\* The next part of the answer (SendAnswerPartAsync).
+ResponderSendsAnswerPart ==
+    LET isLast == r.served + 1 = answerParts
+    IN ResponderSends(Part("elements", isLast),
+                      [r EXCEPT !.served = @ + 1, !.ph = IF isLast THEN "AnswerSent" ELSE "SendingAnswer"],
+                      r)
+
+\* A part of the fetch is asked after, and the last one is answered (HandleFetchAsync).
 ResponderReceiveFetch ==
-    /\ ResponderReceiveEnabled /\ Head(cIR).t = "fetch" /\ r.st = "Resolving"
-    /\ cRI' = IF riClosed THEN cRI ELSE Append(cRI, Fr("elements"))
-    /\ cIR' = Tail(cIR)
-    /\ UNCHANGED <<diffs, irClosed, riClosed, i, r, pushApplied, trailApplied, answerApplied>>
+    /\ ResponderReceives("fetch")
+    /\ IF Head(cIR).n = 1
+       THEN ResponderSendsAnswerPart
+       ELSE LET kept == [r EXCEPT !.ph = "ReceivingFetch"] IN ResponderSends(Continue, kept, kept)
 
-ResponderReceivePush ==
-    /\ ResponderReceiveEnabled /\ Head(cIR).t = "elements" /\ r.st = "Resolving"
-    /\ pushApplied' = TRUE
-    /\ r' = [r EXCEPT !.folded = TRUE, !.cnt = @ + 1]
-    /\ cIR' = Tail(cIR)
-    /\ UNCHANGED <<diffs, cRI, irClosed, riClosed, i, trailApplied, answerApplied>>
+\* The continue frame asks for the next part of the answer (HandleContinueAsync).
+ResponderReceiveContinue ==
+    /\ ResponderReceives("continue")
+    /\ IF r.st = "Resolving" /\ r.ph = "SendingAnswer"
+       THEN ResponderSendsAnswerPart
+       ELSE UNCHANGED <<r, cRI>>
 
+\* One part of the push, applied and folded in one call and asked after unless it is the last (HandleElementsAsync).
+ResponderReceiveElements ==
+    /\ ResponderReceives("elements")
+    /\ LET isLast == Head(cIR).n = 1
+           applied == [r EXCEPT !.applied = @ + 1, !.cnt = @ + 1,
+                                !.partial = IF RemoveAware THEN @ + 1 ELSE @,
+                                !.merges = IF RemoveAware /\ Defect = "everyPartMerges" THEN @ + 1 ELSE @,
+                                !.ph = IF isLast THEN "PushReceived" ELSE "ReceivingPush"]
+       IN \/ ResponderHostRefuses
+          \/ isLast /\ r' = applied /\ UNCHANGED cRI
+          \/ ~isLast /\ ResponderSends(Continue, applied, applied)
+
+\* A drop is applied and counted, and folds nothing (HandleDropAsync).
 ResponderReceiveDrop ==
-    /\ ResponderReceiveEnabled /\ Head(cIR).t = "drop" /\ r.st = "Resolving"
-    /\ trailApplied' = TRUE
-    /\ r' = [r EXCEPT !.folded = TRUE, !.cnt = @ + 1]
-    /\ cIR' = Tail(cIR)
-    /\ UNCHANGED <<diffs, cRI, irClosed, riClosed, i, pushApplied, answerApplied>>
+    /\ ResponderReceives("drop")
+    /\ \/ ResponderHostRefuses
+       \/ /\ r' = [r EXCEPT !.drops = @ + 1, !.cnt = @ + 1,
+                            !.partial = IF Defect = "dropFolds" THEN @ + 1 ELSE @]
+          /\ UNCHANGED cRI
 
-(* The licensed terminal fold (AES:1052-1099): add-only, role and phase guards
-   are structural here; the count check is the explicit guard. It has no
-   folded-already gate - the license is the count. *)
+(* The completion frame and its answer (HandleCompletionAsync). The phase and
+   count checks are the license for the merge. The responder merges, converges,
+   completes and answers landed, and no other shipped step converges it. A host
+   that refuses the merge, which only a remove-aware exchange has, refuses the
+   exchange. The lost arm is the stop between the terminal state and the send:
+   the state stands and no answer leaves. *)
 ResponderReceiveCompletion ==
-    /\ ResponderReceiveEnabled /\ Head(cIR).t = "completion" /\ r.st = "Resolving"
-    /\ Head(cIR).n = r.cnt
-    /\ r' = [r EXCEPT !.folded = TRUE, !.st = "Completed"]
+    /\ ResponderReceives("completion")
+    /\ \/ RemoveAware /\ ResponderHostRefuses
+       \/ \E lost \in BOOLEAN :
+            /\ lost => AllowCrash
+            /\ r' = [r EXCEPT !.merges = IF RemoveAware THEN @ + 1 ELSE @,
+                              !.conv = TRUE, !.st = "Completed", !.stopped = lost]
+            /\ cRI' = IF lost THEN cRI ELSE ToInitiator(Landed)
+
+(* The initiator's refusal (HandleCompletionAnswer). The responder ends Refused
+   and answers nothing; its loop runs on until its host winds it down. *)
+ResponderReceiveRefusal ==
+    /\ ResponderReceives("answer")
+    /\ r' = [r EXCEPT !.st = "Refused"]
+    /\ UNCHANGED cRI
+
+(* A frame that reaches a responder which has refused is taken and nothing comes
+   of it. The "refusedApplies" defect applies a part or a drop all the same. *)
+ResponderIgnore ==
+    /\ ResponderReceiveEnabled /\ IgnoredAfterRefusal(Head(cIR))
+    /\ r' = IF Defect = "refusedApplies" /\ Head(cIR).t = "elements"
+            THEN [r EXCEPT !.applied = @ + 1, !.partial = IF RemoveAware THEN @ + 1 ELSE @]
+            ELSE IF Defect = "refusedApplies" /\ Head(cIR).t = "drop"
+            THEN [r EXCEPT !.drops = @ + 1]
+            ELSE r
     /\ cIR' = Tail(cIR)
-    /\ UNCHANGED <<diffs, cRI, irClosed, riClosed, i, pushApplied, trailApplied, answerApplied>>
+    /\ UNCHANGED <<truth, cRI, irClosed, riClosed, strayed, i>>
+
+(* One symbol does not fit the responder's channel. Symbols go out on a host
+   trigger at any time while reconciling (HandleTriggerAsync). A frame of more
+   than one symbol is made smaller instead, and how many frames a run takes is
+   part of the symbols phase that is one step here. *)
+ResponderRefuseBatch(lost) ==
+    /\ AllowUnsendable /\ ~r.stopped /\ r.st = "Reconciling"
+    /\ lost => AllowCrash
+    /\ r' = [RefusingNow(r) EXCEPT !.stopped = TRUE]
+    /\ cRI' = IF lost THEN cRI ELSE ToInitiator(Refusal)
+    /\ UNCHANGED <<truth, cIR, irClosed, riClosed, strayed, i>>
 
 \* Count drift, misordered frames and duplicate completions fail closed before any fold runs.
 ResponderFailClosed ==
-    /\ ResponderReceiveEnabled /\ ~ResponderLegalFrame(Head(cIR))
-    /\ r' = [r EXCEPT !.stopped = TRUE]
-    /\ UNCHANGED <<diffs, cIR, cRI, irClosed, riClosed, i, pushApplied, trailApplied, answerApplied>>
+    /\ ResponderReceiveEnabled
+    /\ ~IgnoredAfterRefusal(Head(cIR)) /\ ~ResponderLegalFrame(Head(cIR))
+    /\ r' = [r EXCEPT !.rejected = TRUE, !.stopped = TRUE]
+    /\ UNCHANGED <<truth, wires, i>>
 
-(* The responder's drain (AES:1212-1224): past done it completes, otherwise it
-   is interrupted; a frame-earned Completed is preserved. The shipped epilogue
-   folds nothing. *)
+(* The responder's drain (DrainState): a terminal state reached before it is
+   preserved, past done without the completion frame it ends Incomplete, and
+   otherwise it is interrupted. It folds nothing and converges nothing. *)
 ResponderDrain ==
     /\ ~r.stopped /\ irClosed /\ cIR = <<>>
-    /\ r' = IF BuggyDrainFold
-            THEN [r EXCEPT !.st = "Completed", !.stopped = TRUE,
-                           !.folded = r.folded \/ r.captured]
-            ELSE [r EXCEPT !.st = IF r.st \in {"Resolving", "Completed"}
-                                  THEN "Completed" ELSE "Interrupted",
-                           !.stopped = TRUE]
-    /\ UNCHANGED <<diffs, cIR, cRI, irClosed, riClosed, i, pushApplied, trailApplied, answerApplied>>
+    /\ LET vouches == r.st = "Resolving" /\ Defect = "drainConverges"
+           merges == /\ Defect = "drainMerges" /\ RemoveAware /\ r.captured /\ r.merges = 0
+                     /\ r.st \notin {"Completed", "Refused"}
+       IN r' = [r EXCEPT !.st = CASE r.st \in {"Completed", "Refused"} -> r.st
+                                  [] r.st = "Resolving" -> IF vouches THEN "Completed" ELSE "Incomplete"
+                                  [] OTHER -> "Interrupted",
+                         !.conv = @ \/ vouches,
+                         !.merges = IF merges THEN 1 ELSE @,
+                         !.stopped = TRUE]
+    /\ UNCHANGED <<truth, wires, i>>
 
 -----------------------------------------------------------------------------
-(* Cut (c): the host actions. *)
+(* The host's and the connection's actions. *)
 
 WindDownInitiator ==
     /\ AllowWindDown /\ ~riClosed
     /\ riClosed' = TRUE
-    /\ UNCHANGED <<diffs, cIR, cRI, irClosed, i, r, pushApplied, trailApplied, answerApplied>>
+    /\ UNCHANGED <<truth, cIR, cRI, irClosed, strayed, i, r>>
 
 WindDownResponder ==
     /\ AllowWindDown /\ ~irClosed
     /\ irClosed' = TRUE
-    /\ UNCHANGED <<diffs, cIR, cRI, riClosed, i, r, pushApplied, trailApplied, answerApplied>>
+    /\ UNCHANGED <<truth, cIR, cRI, riClosed, strayed, i, r>>
+
+\* The connection ends with any prefix of the frames under way delivered in either direction.
+CutConnection ==
+    /\ AllowCut /\ ~(irClosed /\ riClosed)
+    /\ irClosed' = TRUE /\ riClosed' = TRUE
+    /\ \E there \in 0..Len(cIR), back \in 0..Len(cRI) :
+        /\ cIR' = SubSeq(cIR, 1, there)
+        /\ cRI' = SubSeq(cRI, 1, back)
+    /\ UNCHANGED <<truth, strayed, i, r>>
 
 CrashInitiator ==
     /\ AllowCrash /\ ~i.stopped
     /\ i' = [i EXCEPT !.stopped = TRUE]
-    /\ UNCHANGED <<diffs, cIR, cRI, irClosed, riClosed, r, pushApplied, trailApplied, answerApplied>>
+    /\ UNCHANGED <<truth, wires, r>>
 
 CrashResponder ==
     /\ AllowCrash /\ ~r.stopped
     /\ r' = [r EXCEPT !.stopped = TRUE]
-    /\ UNCHANGED <<diffs, cIR, cRI, irClosed, riClosed, i, pushApplied, trailApplied, answerApplied>>
+    /\ UNCHANGED <<truth, wires, i>>
+
+StrayToResponder ==
+    /\ AllowStray /\ ~strayed /\ ~irClosed
+    /\ strayed' = TRUE /\ cIR' = Append(cIR, Continue)
+    /\ UNCHANGED <<truth, cRI, irClosed, riClosed, i, r>>
+
+StrayToInitiator ==
+    /\ AllowStray /\ ~strayed /\ ~riClosed
+    /\ strayed' = TRUE /\ cRI' = Append(cRI, Continue)
+    /\ UNCHANGED <<truth, cIR, irClosed, riClosed, i, r>>
 
 -----------------------------------------------------------------------------
 
 Next ==
-    \/ InitiatorReceiveOffer \/ InitiatorReceiveContext \/ InitiatorReceiveAnswer \/ InitiatorFailClosed
-    \/ InitiatorDecode \/ InitiatorDecodeDrops \/ InitiatorDecodeFetch \/ InitiatorDecodePush \/ InitiatorDecodeMerge \/ InitiatorDecodeCompletion \/ InitiatorDecodeFinish
-    \/ InitiatorAnswerDeferredDrops \/ InitiatorAnswerApply \/ InitiatorAnswerTrailingDrop \/ InitiatorAnswerMerge \/ InitiatorAnswerCompletion \/ InitiatorAnswerFinish
+    \/ InitiatorReceiveOffer \/ InitiatorReceiveContext \/ InitiatorReceiveElements
+    \/ InitiatorReceiveContinue \/ InitiatorReceiveAnswer \/ InitiatorFailClosed
+    \/ InitiatorDecode \/ InitiatorLocalDrops \/ InitiatorSendFetchPart \/ InitiatorSendDrop
+    \/ InitiatorDropsSent \/ InitiatorAsk \/ InitiatorMerge \/ InitiatorSendPushPart \/ InitiatorSendCompletion
+    \/ (\E lost \in BOOLEAN : InitiatorRefuseSend(lost) \/ ResponderRefuseBatch(lost))
     \/ InitiatorDrain
-    \/ ResponderReceiveOffer \/ ResponderReceiveContext \/ ResponderReceiveDone \/ ResponderReceiveFetch \/ ResponderReceivePush
-    \/ ResponderReceiveDrop \/ ResponderReceiveCompletion \/ ResponderFailClosed \/ ResponderDrain
-    \/ WindDownInitiator \/ WindDownResponder \/ CrashInitiator \/ CrashResponder
+    \/ ResponderReceiveOffer \/ ResponderReceiveContext \/ ResponderReceiveDone \/ ResponderReceiveFetch
+    \/ ResponderReceiveContinue \/ ResponderReceiveElements \/ ResponderReceiveDrop
+    \/ ResponderReceiveCompletion \/ ResponderReceiveRefusal \/ ResponderIgnore
+    \/ ResponderFailClosed \/ ResponderDrain
+    \/ WindDownInitiator \/ WindDownResponder \/ CutConnection \/ CrashInitiator \/ CrashResponder
+    \/ StrayToResponder \/ StrayToInitiator
 
 Spec == Init /\ [][Next]_vars
 
 FairSpec == Spec /\ WF_vars(Next)
 
 -----------------------------------------------------------------------------
-(* The pinned contracts (AntiEntropySessionState.cs:23-41, map section 4.1). *)
+(* What each side is owed, against the ground truth. *)
 
-InterruptedZeroFolds ==
-    /\ i.st = "Interrupted" => ~i.folded
-    /\ r.st = "Interrupted" => ~r.folded
+\* The answer is whole at the initiator, which it is from the start when nothing is fetched.
+AnswerWhole == i.applied = answerParts
 
+\* Every push part and every drop is applied at the responder.
+PushWhole == r.applied = pushParts /\ r.drops = TotalDrops
+
+(* The pinned contracts of AntiEntropySessionState.cs. *)
+
+\* A side wound down before the done signal has applied no part and no drop, and folded nothing.
+InterruptedAppliedNothing ==
+    /\ i.st = "Interrupted" => i.applied = 0 /\ ~i.dropped /\ i.partial = 0 /\ i.merges = 0
+    /\ r.st = "Interrupted" => Held(r) = 0
+
+(* A side wound down after the done signal keeps the parts it applied. A
+   responder has not merged the whole context, and an initiator has only if its
+   answer was whole. *)
+IncompleteMergedBehindAnswer ==
+    /\ i.st = "Incomplete" => (i.merges > 0 => AnswerWhole)
+    /\ r.st = "Incomplete" => r.merges = 0
+
+\* Convergence is reported at Completed and in no other state, on either role.
 TerminalConverged ==
-    /\ i.st = "Completed" => i.conv
-    /\ r.st = "Completed" => r.conv
-    /\ i.st = "Interrupted" => ~i.conv
-    /\ r.st = "Interrupted" => ~r.conv
+    /\ i.st = "Completed" <=> i.conv
+    /\ r.st = "Completed" <=> r.conv
 
-(* The TC theorem, cut (b): a fold that covers an insert-bearing transfer is
-   sound only if that transfer is eventually applied by the folding side.
-   Checked under fairness so a mid-handler state is not a spurious stutter
-   witness; a genuinely dead session that folded early violates it. *)
+(* No side has merged the peer's whole context unless its incoming transfer was
+   whole. Every reachable state is one that a cut can leave behind. *)
+MergedOnlyWhole ==
+    /\ i.merges > 0 => AnswerWhole
+    /\ r.merges > 0 => PushWhole
+
+MergedAtMostOnce == i.merges <= 1 /\ r.merges <= 1
+
+\* An applied part is one fold in a remove-aware exchange and none in an add-only one, and a drop is none in either.
+OneFoldPerPart ==
+    /\ i.partial = IF RemoveAware THEN i.applied ELSE 0
+    /\ r.partial = IF RemoveAware THEN r.applied ELSE 0
+
+(* A side that completed stands behind an exchange whose every part was applied
+   at both ends, and whose contexts both ends merged. *)
+CompletedHoldsTransfers ==
+    (i.st = "Completed" \/ r.st = "Completed") =>
+        /\ AnswerWhole /\ PushWhole /\ i.dropped = localDrops
+        /\ RemoveAware => i.merges = 1 /\ r.merges = 1
+
+(* The answered completion. An initiator that says converged stands behind a
+   serving end that completed with every transfer applied and nothing
+   refused. *)
+ConvergedBehindLanded == i.conv => r.st = "Completed" /\ ~r.refused /\ PushWhole
+
+(* The serving end's half: one that says converged has applied everything its
+   peer had to transfer and refused none of it. The done signal cannot carry
+   this, because it precedes every transfer. *)
+ServingConvergedHoldsTransfers == r.conv => ~r.refused /\ PushWhole
+
+\* An exchange either end refused is converged at neither.
+RefusedNeverConverged == (i.refused \/ r.refused) => (~i.conv /\ ~r.conv)
+
+\* No end is Refused unless one of the two refused.
+RefusedBehindRefusal == (i.st = "Refused" \/ r.st = "Refused") => (i.refused \/ r.refused)
+
+(* A converged initiator never stands beside a serving end that has stopped
+   short of a transfer. It follows from ConvergedBehindLanded and is stated on
+   its own because it is not transient: the unanswered protocol breaks it only
+   by losing a transfer for good, never by merely running ahead of the peer. *)
+ConvergedNeverStranded == (i.conv /\ r.stopped) => PushWhole
+
+\* A responder that refused applies and folds nothing more, whatever is still on its way.
+RefusedAppliesNothingMore == r.refused => Held(r) = r.held
+
+(* The turn-taking. A part and the continue frame that asks for the next one
+   share one turn, so at most one of them is under way in either direction. *)
+TurnFrames(channel) == Len(SelectSeq(channel, LAMBDA f : f.t \in {"fetch", "elements", "continue"}))
+OnePartInFlight == TurnFrames(cIR) + TurnFrames(cRI) <= 1
+
+\* The push begins only once the answer is whole.
+PushBehindAnswer == i.pushed > 0 => AnswerWhole
+
+(* Between two honest ends no guard rejects a frame: every frame arrives in a
+   phase its handler accepts or after a refusal that has it ignored, and every
+   completion frame's count agrees. *)
+NoHonestFrameRejected == ~i.rejected /\ ~r.rejected
+
+(* The reachability witnesses. Each denies that an end occurs, so its run is
+   required to be red. The first is the drain that finds the done signal and no
+   completion frame. The second is a serving end told a refusal it did not
+   itself make. The last two are an end cut off between two parts of its
+   incoming transfer, with the first applied and folded. *)
+NobodyEndsIncomplete == r.st # "Incomplete"
+
+NoRefusalReachesTheServingEnd == ~(r.st = "Refused" /\ ~r.refused)
+
+NoServingEndCutBetweenParts ==
+    ~(r.st = "Incomplete" /\ r.applied > 0 /\ r.applied < pushParts /\ r.partial > 0)
+
+NoInitiatorCutBetweenParts ==
+    ~(i.st = "Incomplete" /\ i.applied > 0 /\ i.applied < answerParts /\ i.partial > 0)
+
+(* A merge that covers a transfer is sound only if that transfer is eventually
+   applied by the merging side. Checked under fairness; a dead session that
+   merged early violates it. *)
 FoldImpliesDelivery ==
-    /\ []((r.folded /\ diffPush) => <>pushApplied)
-    /\ []((i.folded /\ diffFetch) => <>answerApplied)
+    /\ []((r.merges > 0) => <>PushWhole)
+    /\ []((i.merges > 0) => <>AnswerWhole)
 
-(* Crash-free, wind-down-free liveness: one session converges both members -
-   both roles reach Completed with both contexts folded. *)
+(* Crash-free, wind-down-free, refusal-free liveness: one session converges
+   both members, with both contexts merged when the exchange is remove-aware. *)
 Convergence ==
     <>(/\ i.st = "Completed" /\ r.st = "Completed"
-       /\ i.folded /\ r.folded /\ i.conv /\ r.conv)
+       /\ i.conv /\ r.conv
+       /\ RemoveAware => (i.merges = 1 /\ r.merges = 1))
+
+(* Crash-free, wind-down-free liveness of the answer: every exchange ends at
+   the initiator with the serving end's word, a landed exchange is told as
+   converged and a refused one as refused. *)
+ExchangeAnswered == <>(i.st \in {"Completed", "Refused"})
+
+LandedToldConverged == (r.st = "Completed") ~> (i.st = "Completed" /\ i.conv)
+
+RefusedToldRefused == r.refused ~> (i.st = "Refused")
+
+\* The other direction: the initiator's refusal ends the serving end Refused.
+InitiatorRefusalTold == i.refused ~> (r.st = "Refused")
 
 =============================================================================

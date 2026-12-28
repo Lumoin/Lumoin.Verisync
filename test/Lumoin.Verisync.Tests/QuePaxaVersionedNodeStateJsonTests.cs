@@ -34,10 +34,10 @@ namespace Lumoin.Verisync.Tests;
 internal sealed class QuePaxaVersionedNodeStateJsonTests
 {
     private const string NodeStateTemplate = """{"host":$WHOSE,"committed":$COMMITTED,"recorderVersion":$SERVES,"configuredLeader":$LEADER,"activeConfiguration":$ACTIVE,"recorder":$REGISTER}""";
-    private const string RecordTemplate = """{"version":$AT,"writer":"$BY","configuration":$UNDER,"value":"$HELD"}""";
+    private const string RecordTemplate = """{"version":$AT,"writer":"$BY","writerEpoch":0,"writerLane":0,"configuration":$UNDER,"value":"$HELD"}""";
     private const string RegisterTemplate = """{"step":$STEP,"first":$FIRST,"currentAggregate":$AGGREGATE,"priorAggregate":$PRIOR}""";
-    private const string ProposalTemplate = """{"priority":$PRIORITY,"owner":{"replica":"$OWNER","lane":$ON},"value":$CARRIED}""";
-    private const string LaneTemplate = """{"replica":"$WHO","lane":$WHICH}""";
+    private const string ProposalTemplate = """{"priority":$PRIORITY,"owner":{"replica":"$OWNER","epoch":0,"lane":$ON},"value":$CARRIED}""";
+    private const string LaneTemplate = """{"replica":"$WHO","epoch":0,"lane":$WHICH}""";
 
     private static ReplicaId First { get; } = Replica(1);
     private static ReplicaId Second { get; } = Replica(2);
@@ -76,7 +76,7 @@ internal sealed class QuePaxaVersionedNodeStateJsonTests
     {
         QuePaxaVersionedNodeState<string> state = new(
             FirstHost,
-            new VersionedValue<string>(new RegisterVersion(4UL), Second, Configuration, "committed"),
+            new VersionedValue<string>(new RegisterVersion(4UL), Second, ProposerEpoch.First, 0, Configuration, "committed"),
             new RegisterVersion(5UL),
             ProposerLane.For(Second),
             Configuration,
@@ -125,7 +125,7 @@ internal sealed class QuePaxaVersionedNodeStateJsonTests
         //The two nulls are independent, so a host holding a record for a leaderless instance round-trips too.
         QuePaxaVersionedNodeState<string> leaderless = new(
             FirstHost,
-            new VersionedValue<string>(new RegisterVersion(4UL), Replica(9), Configuration, "committed"),
+            new VersionedValue<string>(new RegisterVersion(4UL), Replica(9), ProposerEpoch.First, 0, Configuration, "committed"),
             new RegisterVersion(5UL),
             null,
             Configuration,
@@ -144,7 +144,7 @@ internal sealed class QuePaxaVersionedNodeStateJsonTests
     {
         QuePaxaVersionedNodeState<string> state = new(
             FirstHost,
-            new VersionedValue<string>(new RegisterVersion(4UL), Second, Configuration, "committed"),
+            new VersionedValue<string>(new RegisterVersion(4UL), Second, ProposerEpoch.First, 0, Configuration, "committed"),
             new RegisterVersion(5UL),
             ProposerLane.For(Second),
             Configuration,
@@ -181,7 +181,7 @@ internal sealed class QuePaxaVersionedNodeStateJsonTests
 
         QuePaxaVersionedNodeState<string> state = new(
             FirstHost,
-            new VersionedValue<string>(new RegisterVersion(4UL), Second, Configuration, "committed"),
+            new VersionedValue<string>(new RegisterVersion(4UL), Second, ProposerEpoch.First, 0, Configuration, "committed"),
             new RegisterVersion(5UL),
             ProposerLane.For(Second),
             Configuration,
@@ -221,6 +221,10 @@ internal sealed class QuePaxaVersionedNodeStateJsonTests
             (NodeState(committed, "5", leader, register, active: $$"""{"cluster":"{{ClusterHex}}"}"""), "members", "A configuration"),
             (NodeState(committed, "5", leader, Register("4", proposal, proposal, omitPrior: true)), "priorAggregate", "A recorder state"),
             (NodeState(Record("4", SecondHex, "committed", omitWriter: true), "5", leader, register), "writer", "A versioned value"),
+            (NodeState(committed.Replace("\"writerEpoch\":0,", string.Empty, StringComparison.Ordinal), "5", leader, register), "writerEpoch", "A versioned value"),
+            (NodeState(committed.Replace("\"writerLane\":0,", string.Empty, StringComparison.Ordinal), "5", leader, register), "writerLane", "A versioned value"),
+            (NodeState(committed, "5", leader.Replace("\"epoch\":0,", string.Empty, StringComparison.Ordinal), register), "epoch", "A proposer lane"),
+            (NodeState(committed, "5", leader, register.Replace("\"epoch\":0,", string.Empty, StringComparison.Ordinal)), "epoch", "A proposer lane"),
             (NodeState(Record("4", SecondHex, "committed", omitConfiguration: true), "5", leader, register), "configuration", "A versioned value"),
             (NodeState(committed, "5", leader, register, active: $$"""{"cluster":"{{ClusterHex}}","members":[{"incarnation":"{{Convert.ToHexStringLower(FirstHost.Incarnation.AsSpan())}}"}]}"""), "replica", "A configuration"),
             (NodeState(committed, "5", leader, register, active: $$"""{"cluster":"{{ClusterHex}}","members":[{"replica":"{{FirstHex}}"}]}"""), "incarnation", "A configuration"),
@@ -238,9 +242,39 @@ internal sealed class QuePaxaVersionedNodeStateJsonTests
             MessageDeserializationException failure = Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize(json));
 
             Assert.IsInstanceOfType<JsonException>(failure.InnerException);
-            Assert.Contains(field, failure.InnerException!.Message);
+            //The name is matched with its quotes, because one field's name is a prefix of another's.
+            Assert.Contains($"'{field}'", failure.InnerException!.Message);
             Assert.Contains(label, failure.InnerException.Message);
         }
+    }
+
+
+    /// <summary>
+    /// The committed record's writer epoch, the configured leader's and a register slot's each cross the codec
+    /// exactly, and the decoded state restores a host led by that epoch.
+    /// </summary>
+    [TestMethod]
+    public void EveryEpochInAVersionedNodeStateRoundTripsExactly()
+    {
+        ProposerEpoch epoch = new(ulong.MaxValue - 1);
+        ProposerLane leader = ProposerLane.For(Second, epoch);
+        VersionedValue<string> carried = new(new RegisterVersion(5UL), Second, epoch, 0, Configuration, "v");
+        PrioritizedProposal<VersionedValue<string>> claim = new(new ProposalKey(ProposalPriority.Reserved, leader), carried);
+        QuePaxaVersionedNodeState<string> state = new(
+            FirstHost,
+            carried with { Version = new RegisterVersion(4UL) },
+            new RegisterVersion(5UL),
+            leader,
+            Configuration,
+            new QuePaxaRecorderState<VersionedValue<string>>(Four, claim, claim, null));
+
+        QuePaxaVersionedNodeState<string> back = RoundTrip(state);
+
+        Assert.AreEqual(state, back);
+        Assert.AreEqual(epoch, back.Committed!.WriterEpoch);
+        Assert.AreEqual(epoch, back.ConfiguredLeader!.Value.Epoch);
+        Assert.AreEqual(epoch, back.Recorder.First!.Key.Owner.Epoch);
+        Assert.AreEqual(leader, QuePaxaVersionedNode<string>.FromState(Configuration, FirstHost, back).Recorder.ConfiguredLeader);
     }
 
 
@@ -363,7 +397,7 @@ internal sealed class QuePaxaVersionedNodeStateJsonTests
     {
         return new PrioritizedProposal<VersionedValue<string>>(
             new ProposalKey(priority, owner),
-            new VersionedValue<string>(new RegisterVersion(version), writer, Configuration, value));
+            new VersionedValue<string>(new RegisterVersion(version), writer, ProposerEpoch.First, 0, Configuration, value));
     }
 
 
@@ -408,12 +442,12 @@ internal sealed class QuePaxaVersionedNodeStateJsonTests
     {
         if(omitWriter)
         {
-            return $$"""{"version":{{at}},"configuration":{{ConfigurationJson}},"value":"{{held}}"}""";
+            return $$"""{"version":{{at}},"writerEpoch":0,"writerLane":0,"configuration":{{ConfigurationJson}},"value":"{{held}}"}""";
         }
 
         if(omitConfiguration)
         {
-            return $$"""{"version":{{at}},"writer":"{{by}}","value":"{{held}}"}""";
+            return $$"""{"version":{{at}},"writer":"{{by}}","writerEpoch":0,"writerLane":0,"value":"{{held}}"}""";
         }
 
         return RecordTemplate

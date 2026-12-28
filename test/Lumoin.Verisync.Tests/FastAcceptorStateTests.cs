@@ -184,18 +184,26 @@ internal sealed class FastAcceptorStateTests
         FastAcceptorState<string> classicSnapshot = prepared.ToState();
 
         Assert.AreEqual(classicSnapshot, FastAcceptor<string>.FromState(classicSnapshot).ToState());
+    }
 
-        //A fast promise above the initial round with nothing accepted has exactly one route: a zero-ballot
-        //idempotent retry carrying the piggybacked next ballot, which raises the promise while leaving the
-        //accepted pair untouched. A rule reading "a fast promise above the initial round implies an accept"
-        //would refuse a state the type produces.
-        (FastAcceptor<string> raised, bool retried) = FastAcceptor<string>.Initial.Accept(FastBallot.Zero, default!, next: FastBallot.Fast(9));
-        FastAcceptorState<string> fastSnapshot = raised.ToState();
 
-        Assert.IsTrue(retried);
-        Assert.AreEqual(FastBallot.Fast(9), fastSnapshot.Promised);
-        Assert.AreEqual(FastBallot.Zero, fastSnapshot.AcceptedBallot);
-        Assert.AreEqual(fastSnapshot, FastAcceptor<string>.FromState(fastSnapshot).ToState());
+    /// <summary>
+    /// A later fast round is promised only by an accept that piggybacked it, so an acceptor that accepted
+    /// nothing cannot stand there. The same promise beside an accepted ballot restores.
+    /// </summary>
+    [TestMethod]
+    public void FromStateRefusesALaterFastPromiseWithNothingAccepted()
+    {
+        FastAcceptorState<string> unaccepted = FastAcceptor<string>.Initial.ToState() with { Promised = FastBallot.Fast(9) };
+
+        StateRestoreException refusal = Assert.ThrowsExactly<StateRestoreException>(() => FastAcceptor<string>.FromState(unaccepted));
+
+        Assert.AreEqual(StateRestoreRefusal.AcceptorFastPromiseWithoutAcceptedBallot, refusal.Refusal);
+        Assert.AreEqual("state", refusal.ParamName);
+
+        FastAcceptorState<string> armedByAnAccept = unaccepted with { AcceptedBallot = FastBallot.InitialFast() };
+
+        Assert.AreEqual(armedByAnAccept, FastAcceptor<string>.FromState(armedByAnAccept).ToState());
     }
 
 
@@ -239,7 +247,7 @@ internal sealed class FastAcceptorStateTests
 
         //Two distinct fast rounds in one state: a retry of the accepted fast pair carries a further next
         //ballot, raising the promise past the accepted round.
-        (FastAcceptor<string> lower, _) = FastAcceptor<string>.Initial.Accept(FastBallot.Zero, default!, next: FastBallot.Fast(3));
+        (FastAcceptor<string> lower, _) = FastAcceptor<string>.Initial.Accept(FastBallot.InitialFast(), "u", next: FastBallot.Fast(3));
         (FastAcceptor<string> lowerAccepted, _) = lower.Accept(FastBallot.Fast(3), "v");
         (FastAcceptor<string> raised, _) = lowerAccepted.Accept(FastBallot.Fast(3), "v", next: FastBallot.Fast(5));
         FastAcceptorState<string> twoRounds = raised.ToState();
@@ -289,8 +297,8 @@ internal sealed class FastAcceptorStateTests
     /// <summary>
     /// The over-refusal sweep: a fixed script drives an acceptor through a fast write, a recovery prepare,
     /// a classic accept, a piggybacked retry, a chained fast round and a classic piggyback, and drives a
-    /// second acceptor from initial through the zero-ballot retry that arms a fast round with nothing
-    /// accepted; after every step the state must restore and re-snapshot equal. Any rule that refuses a
+    /// second acceptor from initial through a fast write of the default value that arms a later fast round;
+    /// after every step the state must restore and re-snapshot equal. Any rule that refuses a
     /// reachable state fails here at the step that reaches it.
     /// </summary>
     [TestMethod]
@@ -316,8 +324,8 @@ internal sealed class FastAcceptorStateTests
         (FastAcceptor<string> classicPiggyback, _) = chainedFast.Accept(FastBallot.Classic(7, R2), "carried", next: FastBallot.Classic(9, R2));
         stops.Add(("classic piggyback raising the promise", classicPiggyback));
 
-        (FastAcceptor<string> zeroRetryRaised, _) = FastAcceptor<string>.Initial.Accept(FastBallot.Zero, default!, next: FastBallot.Fast(9));
-        stops.Add(("zero-ballot retry arming a fast round with nothing accepted", zeroRetryRaised));
+        (FastAcceptor<string> armedByDefault, _) = FastAcceptor<string>.Initial.Accept(FastBallot.InitialFast(), default!, next: FastBallot.Fast(9));
+        stops.Add(("fast write of the default value arming a later fast round", armedByDefault));
 
         foreach((string label, FastAcceptor<string> acceptor) in stops)
         {

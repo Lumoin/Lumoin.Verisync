@@ -323,6 +323,82 @@ internal sealed class ConsensusMessageJsonTests
     }
 
 
+    /// <summary>
+    /// Every consensus codec factory refuses a null value delegate when the codec is built, naming the argument.
+    /// </summary>
+    [TestMethod]
+    public void CodecFactoriesRejectNullValueDelegates()
+    {
+        Assert.AreEqual("writeValue", Assert.ThrowsExactly<ArgumentNullException>(() => ConsensusMessageJson.CreateRequestSerializer<string>(null!)).ParamName);
+        Assert.AreEqual("readValue", Assert.ThrowsExactly<ArgumentNullException>(() => ConsensusMessageJson.CreateRequestDeserializer<string>(null!)).ParamName);
+        Assert.AreEqual("writeValue", Assert.ThrowsExactly<ArgumentNullException>(() => ConsensusMessageJson.CreateReplySerializer<string>(null!)).ParamName);
+        Assert.AreEqual("readValue", Assert.ThrowsExactly<ArgumentNullException>(() => ConsensusMessageJson.CreateReplyDeserializer<string>(null!)).ParamName);
+        Assert.AreEqual("writeValue", Assert.ThrowsExactly<ArgumentNullException>(() => ConsensusMessageJson.CreateAcceptorStateSerializer<string>(null!)).ParamName);
+        Assert.AreEqual("readValue", Assert.ThrowsExactly<ArgumentNullException>(() => ConsensusMessageJson.CreateAcceptorStateDeserializer<string>(null!)).ParamName);
+    }
+
+
+    /// <summary>
+    /// A JSON null accepted value in a prepare reply is the absent value and is not handed to the value reader.
+    /// </summary>
+    [TestMethod]
+    public void ANullAcceptedValueIsNotHandedToTheValueReader()
+    {
+        int reads = 0;
+        string ReadCounted(JsonElement element)
+        {
+            reads++;
+
+            return element.GetString()!;
+        }
+
+        ConsensusReply<string> reply = Deserialize(
+            """{"kind":"prepare-reply","promised":true,"acceptedBallot":{"round":0,"proposer":null},"acceptedValue":null,"conflictingBallot":{"round":0,"proposer":null}}""",
+            ConsensusMessageJson.CreateReplyDeserializer<string>(ReadCounted));
+
+        Assert.AreEqual(0, reads);
+        Assert.IsNull(((PrepareReply<string>)reply).AcceptedValue);
+    }
+
+
+    /// <summary>
+    /// A JSON null accepted value in an acceptor state is the absent value and is not handed to the value reader.
+    /// </summary>
+    [TestMethod]
+    public void ANullAcceptorStateValueIsNotHandedToTheValueReader()
+    {
+        int reads = 0;
+        string ReadCounted(JsonElement element)
+        {
+            reads++;
+
+            return element.GetString()!;
+        }
+
+        FastAcceptorState<string> state = Deserialize(
+            """{"promised":{"round":1,"proposer":null},"acceptedBallot":{"round":0,"proposer":null},"acceptedValue":null}""",
+            ConsensusMessageJson.CreateAcceptorStateDeserializer<string>(ReadCounted));
+
+        Assert.AreEqual(0, reads);
+        Assert.IsNull(state.AcceptedValue);
+    }
+
+
+    /// <summary>
+    /// A payload lacking a required field is refused with a message that names the field.
+    /// </summary>
+    [TestMethod]
+    public void AMissingFieldIsRefusedByName()
+    {
+        MessageDeserializationException refusal = Assert.ThrowsExactly<MessageDeserializationException>(
+            () => Deserialize("""{"ballot":{"round":1,"proposer":null}}""", ConsensusMessageJson.CreateRequestDeserializer(ReadString)));
+
+        Assert.IsNotNull(refusal.InnerException);
+        Assert.AreEqual(typeof(JsonException), refusal.InnerException.GetType());
+        Assert.AreEqual("A consensus request must carry a 'kind' field.", refusal.InnerException.Message);
+    }
+
+
     private static ConsensusRequest<string> RoundTripRequest(ConsensusRequest<string> request)
     {
         var buffer = new ArrayBufferWriter<byte>();

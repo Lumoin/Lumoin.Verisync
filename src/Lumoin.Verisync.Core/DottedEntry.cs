@@ -9,4 +9,4 @@ namespace Lumoin.Verisync.Core;
 /// <param name="Replica">The dot replica's raw identifier bytes.</param>
 /// <param name="Counter">The dot's counter.</param>
 /// <param name="Value">The value the dot tags.</param>
-public sealed record DottedEntry<TValue>(ImmutableArray<byte> Replica, int Counter, TValue Value);
+public sealed record DottedEntry<TValue>(ImmutableArray<byte> Replica, long Counter, TValue Value);

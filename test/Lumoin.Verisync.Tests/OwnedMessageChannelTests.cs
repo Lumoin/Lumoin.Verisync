@@ -54,7 +54,7 @@ internal sealed class OwnedMessageChannelTests
         using BaseMemoryPool pool = new();
 
         Pipe pipe = new();
-        MessageChannelWriter<byte[]> writer = new(pipe.Writer, SerializeBytes);
+        MessageChannelWriter<byte[]> writer = new(pipe.Writer, SerializeBytes, BaseMemoryPool.Shared);
         OwnedMessageChannelReader<IMemoryOwner<byte>> reader = new(pipe.Reader, DeserializeOwned, pool);
 
         foreach(byte[] message in messages)
@@ -78,7 +78,7 @@ internal sealed class OwnedMessageChannelTests
         using BaseMemoryPool pool = new();
 
         Pipe pipe = new();
-        MessageChannelWriter<byte[]> writer = new(pipe.Writer, SerializeBytes);
+        MessageChannelWriter<byte[]> writer = new(pipe.Writer, SerializeBytes, BaseMemoryPool.Shared);
         OwnedMessageChannelReader<IMemoryOwner<byte>> reader = new(pipe.Reader, DeserializeOwned, pool);
 
         await writer.CompleteAsync().ConfigureAwait(false);
@@ -125,8 +125,10 @@ internal sealed class OwnedMessageChannelTests
         header.Span.Fill(0xFF);
         pipe.Writer.Advance(4);
         await pipe.Writer.FlushAsync(TestContext.CancellationToken).ConfigureAwait(false);
+        await pipe.Writer.CompleteAsync().ConfigureAwait(false);
 
-        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => ReadAllOwned(reader)).ConfigureAwait(false);
+        PeerProtocolException exception = await Assert.ThrowsExactlyAsync<PeerProtocolException>(() => ReadAllOwned(reader)).ConfigureAwait(false);
+        Assert.AreEqual(PeerProtocolViolation.FrameTooLong, exception.Violation);
     }
 
 
@@ -136,12 +138,14 @@ internal sealed class OwnedMessageChannelTests
         using BaseMemoryPool pool = new();
 
         Pipe pipe = new();
-        MessageChannelWriter<byte[]> writer = new(pipe.Writer, SerializeBytes);
+        MessageChannelWriter<byte[]> writer = new(pipe.Writer, SerializeBytes, BaseMemoryPool.Shared);
         OwnedMessageChannelReader<IMemoryOwner<byte>> reader = new(pipe.Reader, DeserializeOwned, pool, maxFrameLength: 8);
 
         await writer.WriteAsync([0, 1, 2, 3, 4, 5, 6, 7, 8], TestContext.CancellationToken).ConfigureAwait(false);
+        await writer.CompleteAsync().ConfigureAwait(false);
 
-        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => ReadAllOwned(reader)).ConfigureAwait(false);
+        PeerProtocolException exception = await Assert.ThrowsExactlyAsync<PeerProtocolException>(() => ReadAllOwned(reader)).ConfigureAwait(false);
+        Assert.AreEqual(PeerProtocolViolation.FrameTooLong, exception.Violation);
     }
 
 
@@ -161,7 +165,8 @@ internal sealed class OwnedMessageChannelTests
         await pipe.Writer.FlushAsync(TestContext.CancellationToken).ConfigureAwait(false);
         await pipe.Writer.CompleteAsync().ConfigureAwait(false);
 
-        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => ReadAllOwned(reader)).ConfigureAwait(false);
+        PeerProtocolException exception = await Assert.ThrowsExactlyAsync<PeerProtocolException>(() => ReadAllOwned(reader)).ConfigureAwait(false);
+        Assert.AreEqual(PeerProtocolViolation.TornFrame, exception.Violation);
     }
 
 
@@ -180,7 +185,7 @@ internal sealed class OwnedMessageChannelTests
         using BaseMemoryPool pool = new();
 
         Pipe pipe = new();
-        MessageChannelWriter<byte[]> writer = new(pipe.Writer, SerializeBytes, padding: padding);
+        MessageChannelWriter<byte[]> writer = new(pipe.Writer, SerializeBytes, BaseMemoryPool.Shared, padding: padding);
         OwnedMessageChannelReader<IMemoryOwner<byte>> reader = new(pipe.Reader, DeserializeOwned, pool, padding: padding);
 
         foreach(byte[] message in messages)
@@ -206,7 +211,7 @@ internal sealed class OwnedMessageChannelTests
         using BaseMemoryPool pool = new();
 
         Pipe pipe = new();
-        MessageChannelWriter<byte[]> writer = new(pipe.Writer, SerializeBytes);
+        MessageChannelWriter<byte[]> writer = new(pipe.Writer, SerializeBytes, BaseMemoryPool.Shared);
         OwnedMessageChannelReader<IMemoryOwner<byte>> reader = new(
             pipe.Reader,
             (payload, _) => throw new MessageDeserializationException("rejected by the test deserializer"),
@@ -239,7 +244,7 @@ internal sealed class OwnedMessageChannelTests
             using BaseMemoryPool pool = new();
 
             Pipe pipe = new();
-            MessageChannelWriter<byte[]> writer = new(pipe.Writer, SerializeBytes);
+            MessageChannelWriter<byte[]> writer = new(pipe.Writer, SerializeBytes, BaseMemoryPool.Shared);
             OwnedMessageChannelReader<IMemoryOwner<byte>> reader = new(pipe.Reader, DeserializeOwned, pool);
 
             foreach(byte[] message in messages)
@@ -273,14 +278,14 @@ internal sealed class OwnedMessageChannelTests
             using BaseMemoryPool pool = new();
 
             Pipe pipe = new();
-            MessageChannelWriter<byte[]> writer = new(pipe.Writer, SerializeBytes);
+            MessageChannelWriter<byte[]> writer = new(pipe.Writer, SerializeBytes, BaseMemoryPool.Shared);
             OwnedMessageChannelReader<IMemoryOwner<byte>> reader = new(pipe.Reader, DeserializeOwned, pool);
 
             await writer.WriteAsync([0x01, 0x02, 0x03], TestContext.CancellationToken).ConfigureAwait(false);
 
             IAsyncEnumerator<IMemoryOwner<byte>> messages = reader.ReadAllAsync(TestContext.CancellationToken).GetAsyncEnumerator(TestContext.CancellationToken);
 
-            Assert.IsTrue(await messages.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10), TestContext.CancellationToken).ConfigureAwait(false));
+            Assert.IsTrue(await messages.MoveNextAsync().AsTask().WaitAsync(TestContext.CancellationToken).ConfigureAwait(false));
             messages.Current.Dispose();
 
             //Nothing further is written, so this call is parked in the pipe's read when the cancel lands.
@@ -289,16 +294,109 @@ internal sealed class OwnedMessageChannelTests
 
             reader.CancelPendingRead();
 
+            //A frame follows the cancel, so a read that ignored it would deliver this one.
+            await writer.WriteAsync([0x04], TestContext.CancellationToken).ConfigureAwait(false);
+
             Assert.IsFalse(
-                await pending.WaitAsync(TimeSpan.FromSeconds(10), TestContext.CancellationToken).ConfigureAwait(false),
+                await pending.WaitAsync(TestContext.CancellationToken).ConfigureAwait(false),
                 "A canceled read yielded an owned value instead of ending the enumeration.");
 
-            await messages.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10), TestContext.CancellationToken).ConfigureAwait(false);
+            await messages.DisposeAsync().AsTask().WaitAsync(TestContext.CancellationToken).ConfigureAwait(false);
         }
 
         Assert.AreEqual(0L, accountant.NetActive);
         Assert.IsGreaterThan(0L, accountant.Rented);
         Assert.AreEqual(accountant.Rented, accountant.Returned);
+    }
+
+
+    /// <summary>A canceled read is answered with an advance, as the pipe reader's contract asks of every read.</summary>
+    [TestMethod]
+    public async Task ACancelledReadIsAnsweredWithAnAdvance()
+    {
+        using BaseMemoryPool pool = new();
+
+        Pipe pipe = new();
+        ObservingPipeReader observed = new(pipe.Reader);
+        OwnedMessageChannelReader<IMemoryOwner<byte>> reader = new(observed, DeserializeOwned, pool);
+        reader.CancelPendingRead();
+
+        List<byte[]> received = await ReadAllOwned(reader).ConfigureAwait(false);
+
+        Assert.IsEmpty(received);
+        Assert.AreEqual(1, observed.Reads);
+        Assert.AreEqual(1, observed.Advances);
+    }
+
+
+    /// <summary>The enumeration stays pending after the frames in hand while the writer keeps the channel open.</summary>
+    [TestMethod]
+    public async Task TheEnumerationStaysPendingWhileTheChannelIsOpen()
+    {
+        using BaseMemoryPool pool = new();
+
+        Pipe pipe = new();
+        MessageChannelWriter<byte[]> writer = new(pipe.Writer, SerializeBytes, BaseMemoryPool.Shared);
+        OwnedMessageChannelReader<IMemoryOwner<byte>> reader = new(pipe.Reader, DeserializeOwned, pool);
+        await writer.WriteAsync([0x01], TestContext.CancellationToken).ConfigureAwait(false);
+        IAsyncEnumerator<IMemoryOwner<byte>> messages = reader.ReadAllAsync(TestContext.CancellationToken).GetAsyncEnumerator(TestContext.CancellationToken);
+        Assert.IsTrue(await messages.MoveNextAsync().AsTask().WaitAsync(TestContext.CancellationToken).ConfigureAwait(false));
+        messages.Current.Dispose();
+
+        Task<bool> next = messages.MoveNextAsync().AsTask();
+
+        Assert.IsFalse(next.IsCompleted, "The enumeration ended although the channel is still open.");
+
+        await writer.CompleteAsync().ConfigureAwait(false);
+        Assert.IsFalse(await next.WaitAsync(TestContext.CancellationToken).ConfigureAwait(false));
+        await messages.DisposeAsync().AsTask().WaitAsync(TestContext.CancellationToken).ConfigureAwait(false);
+    }
+
+
+    /// <summary>The result that carries the end of the channel is the last one read.</summary>
+    [TestMethod]
+    public async Task NoReadFollowsTheEndOfTheChannel()
+    {
+        using BaseMemoryPool pool = new();
+
+        Pipe pipe = new();
+        MessageChannelWriter<byte[]> writer = new(pipe.Writer, SerializeBytes, BaseMemoryPool.Shared);
+        ObservingPipeReader observed = new(pipe.Reader);
+        OwnedMessageChannelReader<IMemoryOwner<byte>> reader = new(observed, DeserializeOwned, pool);
+        await writer.WriteAsync([0x01], TestContext.CancellationToken).ConfigureAwait(false);
+        await writer.CompleteAsync().ConfigureAwait(false);
+
+        List<byte[]> received = await ReadAllOwned(reader).ConfigureAwait(false);
+
+        Assert.HasCount(1, received);
+        Assert.AreEqual(1, observed.Reads);
+    }
+
+
+    /// <summary>A completion of the pipe reader that is still pending resumes off the caller's captured context.</summary>
+    [TestMethod]
+    public async Task ReadAllAsyncDoesNotResumeOnTheCallersContextAfterAPendingCompletion()
+    {
+        using BaseMemoryPool pool = new();
+
+        Pipe pipe = new();
+        TaskCompletionSource completion = new();
+        ObservingPipeReader observed = new(pipe.Reader) { PendingCompletion = completion };
+        OwnedMessageChannelReader<IMemoryOwner<byte>> reader = new(observed, DeserializeOwned, pool);
+        await pipe.Writer.CompleteAsync().ConfigureAwait(false);
+        PostCountingSynchronizationContext context = new();
+        IAsyncEnumerator<IMemoryOwner<byte>> messages = reader.ReadAllAsync(TestContext.CancellationToken).GetAsyncEnumerator(TestContext.CancellationToken);
+
+        Task<bool> moveNext = context.Start(() => messages.MoveNextAsync().AsTask());
+
+        Assert.IsFalse(moveNext.IsCompleted, "The read had to park on the completion of the pipe reader.");
+
+        completion.SetResult();
+
+        Assert.IsFalse(await moveNext.WaitAsync(TestContext.CancellationToken).ConfigureAwait(false));
+        Assert.AreEqual(0, context.Posts);
+
+        await messages.DisposeAsync().AsTask().WaitAsync(TestContext.CancellationToken).ConfigureAwait(false);
     }
 
 
@@ -334,7 +432,7 @@ internal sealed class OwnedMessageChannelTests
         using BaseMemoryPool pool = new();
 
         Pipe pipe = new();
-        MessageChannelWriter<byte[]> writer = new(pipe.Writer, SerializeBytes);
+        MessageChannelWriter<byte[]> writer = new(pipe.Writer, SerializeBytes, BaseMemoryPool.Shared);
         OwnedMessageChannelReader<IMemoryOwner<byte>> reader = new(pipe.Reader, DeserializeOwned, pool);
 
         PostCountingSynchronizationContext context = new();
@@ -366,7 +464,7 @@ internal sealed class OwnedMessageChannelTests
         using BaseMemoryPool pool = new();
 
         Pipe pipe = new();
-        MessageChannelWriter<byte[]> writer = new(pipe.Writer, SerializeBytes);
+        MessageChannelWriter<byte[]> writer = new(pipe.Writer, SerializeBytes, BaseMemoryPool.Shared);
         OwnedMessageChannelReader<IMemoryOwner<byte>> reader = new(
             pipe.Reader,
             (payload, _) => throw new MessageDeserializationException("rejected by the test deserializer"),

@@ -115,7 +115,7 @@ internal sealed class OffsetAnchoredSequenceStateTests
 
 
     /// <summary>
-    /// Gate 9: legacy (v1-loaded, empty remove-dot set) removals on BOTH axes round-trip, stay hidden, and are
+    /// Gate 9: legacy (empty remove-dot set) removals on BOTH axes round-trip, stay hidden, and are
     /// retained forever — a compaction converts the legacy tombstone pending-removed with its EMPTY set and
     /// keeps the legacy base slot, because an empty set can never be certified.
     /// </summary>
@@ -134,7 +134,7 @@ internal sealed class OffsetAnchoredSequenceStateTests
         int[] hidden = [10, 20];
         Assert.AreSequenceEqual(hidden, back.Values.ToArray());
         Assert.AreEqual(back, OffsetAnchoredSequence<int>.FromState(back.ToState()));
-        Assert.AreEqual(x, back.TranslateAnchor(x));
+        Assert.AreEqual(Translated.Exact(x), back.TranslateAnchor(x));
 
         //The state's own context certifies every dot it covers, yet neither legacy removal is
         //reclaimable: the tombstone converts pending-removed carrying its empty set, the slot stays.
@@ -278,6 +278,22 @@ internal sealed class OffsetAnchoredSequenceStateTests
     }
 
 
+    /// <summary>
+    /// Of several vertices anchored beyond the base, the refusal names the offset of the one the state lists first.
+    /// </summary>
+    [TestMethod]
+    public void FromStateNamesTheFirstListedBaseAnchorBeyondTheBase()
+    {
+        OffsetVertexEntry<int> first = new(new DotState(R1Bytes, 1), new OffsetAnchorState(BaseValues.Length + 4, null), 1);
+        OffsetVertexEntry<int> second = new(new DotState(R1Bytes, 2), new OffsetAnchorState(BaseValues.Length + 6, null), 2);
+        OffsetAnchoredSequenceState<int> state = Edited().ToState() with { Vertices = [first, second] };
+
+        ArgumentException refusal = Assert.ThrowsExactly<ArgumentException>(() => OffsetAnchoredSequence<int>.FromState(state));
+
+        Assert.Contains($"A base anchor offset {BaseValues.Length + 4} is at or beyond the base", refusal.Message);
+    }
+
+
     [TestMethod]
     public void FromStateRejectsALiveAnchorNamingANonVertexDot()
     {
@@ -321,13 +337,66 @@ internal sealed class OffsetAnchoredSequenceStateTests
     }
 
 
+    /// <summary>
+    /// Restoring a chain that arrives head first allocates no more than restoring as many vertices that are all
+    /// anchored at one, so the check of the live anchors holds no path to the head for a vertex whose anchor has
+    /// already been checked.
+    /// </summary>
+    /// <remarks>
+    /// The two states differ only in which vertex each anchor names, so everything else restoring allocates is
+    /// the same for both. A set that held the path would take at least a reference for each vertex, and the bound
+    /// is one byte for each. The smallest of several readings is compared, because an allocation unrelated to the
+    /// walk can only add to a reading. The walk visits the vertices in the order the state lists them, so a state
+    /// listed head first holds no path.
+    /// </remarks>
+    [TestMethod]
+    public void RestoringAHeadFirstChainOfLiveAnchorsHoldsNoPathToTheHead()
+    {
+        const int count = 1024;
+        OffsetAnchoredSequenceState<int> chain = StateOf(isChain: true);
+        OffsetAnchoredSequenceState<int> star = StateOf(isChain: false);
+
+        long chainBytes = long.MaxValue;
+        long starBytes = long.MaxValue;
+        for(int reading = 0; reading < 5; reading++)
+        {
+            chainBytes = Math.Min(chainBytes, AllocatedByRestoring(chain));
+            starBytes = Math.Min(starBytes, AllocatedByRestoring(star));
+        }
+
+        Assert.IsLessThan(count, chainBytes - starBytes, "Restoring a chain of live anchors allocated for the path to its head.");
+
+        static OffsetAnchoredSequenceState<int> StateOf(bool isChain)
+        {
+            return OffsetAnchoredSequence<int>.Empty.ToState() with
+            {
+                Context = ClockState((R1, count)),
+                Vertices = [.. Enumerable.Range(1, count).Select(counter => new OffsetVertexEntry<int>(
+                    new DotState(R1Bytes, counter),
+                    counter == 1 ? new OffsetAnchorState(-1, null) : new OffsetAnchorState(-1, new DotState(R1Bytes, isChain ? counter - 1 : 1)),
+                    counter))]
+            };
+        }
+
+        static long AllocatedByRestoring(OffsetAnchoredSequenceState<int> state)
+        {
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            OffsetAnchoredSequence<int> restored = OffsetAnchoredSequence<int>.FromState(state);
+            long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+            Assert.HasCount(count, restored.Values);
+
+            return allocated;
+        }
+    }
+
+
     [TestMethod]
     public void FromStateRejectsACompactedBaseOffsetWithNegativePrevious()
     {
         OffsetAnchoredSequenceState<int> valid = CompactedWithBothMaps().ToState();
         OffsetAnchoredSequenceState<int> state = valid with
         {
-            CompactedBaseOffsets = [new OffsetBaseAnchorEntry(-1, new OffsetAnchorState(0, null))]
+            CompactedBaseOffsets = [new OffsetBaseAnchorEntry(-1, new OffsetAnchorState(0, null), AnchorTranslationKind.Exact)]
         };
 
         Assert.ThrowsExactly<ArgumentException>(() => OffsetAnchoredSequence<int>.FromState(state));
@@ -340,7 +409,7 @@ internal sealed class OffsetAnchoredSequenceStateTests
         OffsetAnchoredSequenceState<int> valid = CompactedWithBothMaps().ToState();
         OffsetAnchoredSequenceState<int> state = valid with
         {
-            CompactedBaseOffsets = [new OffsetBaseAnchorEntry(0, new OffsetAnchorState(valid.Base.Length, null))]
+            CompactedBaseOffsets = [new OffsetBaseAnchorEntry(0, new OffsetAnchorState(valid.Base.Length, null), AnchorTranslationKind.Exact)]
         };
 
         Assert.ThrowsExactly<ArgumentException>(() => OffsetAnchoredSequence<int>.FromState(state));
@@ -353,7 +422,7 @@ internal sealed class OffsetAnchoredSequenceStateTests
         OffsetAnchoredSequenceState<int> valid = CompactedWithBothMaps().ToState();
         OffsetAnchoredSequenceState<int> state = valid with
         {
-            CompactedBaseOffsets = [new OffsetBaseAnchorEntry(0, new OffsetAnchorState(0, new DotState(R1Bytes, 1)))]
+            CompactedBaseOffsets = [new OffsetBaseAnchorEntry(0, new OffsetAnchorState(0, new DotState(R1Bytes, 1)), AnchorTranslationKind.Exact)]
         };
 
         Assert.ThrowsExactly<ArgumentException>(() => OffsetAnchoredSequence<int>.FromState(state));
@@ -368,8 +437,8 @@ internal sealed class OffsetAnchoredSequenceStateTests
         {
             CompactedBaseOffsets =
             [
-                new OffsetBaseAnchorEntry(3, new OffsetAnchorState(0, null)),
-                new OffsetBaseAnchorEntry(3, new OffsetAnchorState(1, null))
+                new OffsetBaseAnchorEntry(3, new OffsetAnchorState(0, null), AnchorTranslationKind.Exact),
+                new OffsetBaseAnchorEntry(3, new OffsetAnchorState(1, null), AnchorTranslationKind.Exact)
             ]
         };
 
@@ -393,36 +462,136 @@ internal sealed class OffsetAnchoredSequenceStateTests
 
         OffsetAnchoredSequenceState<int> liveTarget = valid with
         {
-            CompactedBaseOffsets = [new OffsetBaseAnchorEntry(0, new OffsetAnchorState(-1, new DotState(R2Bytes, 3)))]
+            CompactedBaseOffsets = [new OffsetBaseAnchorEntry(0, new OffsetAnchorState(-1, new DotState(R2Bytes, 3)), AnchorTranslationKind.Nearest)]
         };
         Assert.ThrowsExactly<ArgumentException>(() => OffsetAnchoredSequence<int>.FromState(liveTarget));
 
         OffsetAnchoredSequenceState<int> baseTarget = valid with
         {
-            CompactedBaseOffsets = [new OffsetBaseAnchorEntry(0, new OffsetAnchorState(0, null))]
+            CompactedBaseOffsets = [new OffsetBaseAnchorEntry(0, new OffsetAnchorState(0, null), AnchorTranslationKind.Nearest)]
         };
         Assert.IsNotNull(OffsetAnchoredSequence<int>.FromState(baseTarget));
 
         OffsetAnchoredSequenceState<int> headTarget = valid with
         {
-            CompactedBaseOffsets = [new OffsetBaseAnchorEntry(0, new OffsetAnchorState(-1, null))]
+            CompactedBaseOffsets = [new OffsetBaseAnchorEntry(0, new OffsetAnchorState(-1, null), AnchorTranslationKind.Nearest)]
         };
         Assert.IsNotNull(OffsetAnchoredSequence<int>.FromState(headTarget));
     }
 
 
     /// <summary>
-    /// The CompactedDotAnchors duplicate posture is unified to TryAdd-throw; the duplicated dropped dot is
-    /// neither live nor tombstoned, so the W-shape guard cannot mask the duplicate.
+    /// A consumed dot listed twice is refused. The duplicated entry is the dropped dot's: it is neither live nor
+    /// tombstoned and its kind is nearest, so neither the W-shape guard nor the shared-target guard over exact
+    /// entries can mask the duplicate.
     /// </summary>
     [TestMethod]
     public void FromStateRejectsADuplicatedCompactedDotAnchor()
     {
         OffsetAnchoredSequenceState<int> valid = CompactedWithBothMaps().ToState();
-        OffsetTranslationEntry entry = valid.CompactedDotAnchors[0];
+        OffsetTranslationEntry entry = valid.CompactedDotAnchors[1];
+        Assert.AreEqual(AnchorTranslationKind.Nearest, entry.Kind);
         OffsetAnchoredSequenceState<int> state = valid with { CompactedDotAnchors = [entry, entry] };
 
-        Assert.ThrowsExactly<ArgumentException>(() => OffsetAnchoredSequence<int>.FromState(state));
+        ArgumentException thrown = Assert.ThrowsExactly<ArgumentException>(() => OffsetAnchoredSequence<int>.FromState(state));
+
+        Assert.Contains("consumed dot is duplicated", thrown.Message);
+    }
+
+
+    /// <summary>
+    /// A consumed dot must be a dot compaction can have consumed: its counter is positive and the context covers
+    /// it. Each refused state differs from the loadable fixture in the dropped entry's counter alone.
+    /// </summary>
+    /// <param name="counter">The forged counter.</param>
+    /// <param name="message">The words of the rule that refuses it.</param>
+    [TestMethod]
+    [DataRow(0, "consumed dot counter must be positive")]
+    [DataRow(3, "consumed dot is not covered by the context")]
+    public void FromStateRejectsAConsumedDotNoCompactionConsumed(int counter, string message)
+    {
+        OffsetAnchoredSequenceState<int> valid = CompactedWithBothMaps().ToState();
+        Assert.IsNotNull(OffsetAnchoredSequence<int>.FromState(valid));
+        OffsetTranslationEntry forged = valid.CompactedDotAnchors[1] with { Consumed = new DotState(R1Bytes, counter) };
+
+        ArgumentException thrown = Assert.ThrowsExactly<ArgumentException>(() => OffsetAnchoredSequence<int>.FromState(valid with { CompactedDotAnchors = [valid.CompactedDotAnchors[0], forged] }));
+
+        Assert.Contains(message, thrown.Message);
+    }
+
+
+    /// <summary>
+    /// An entry of either map whose kind is neither exact nor nearest is refused, so an absent distinction is
+    /// never read as one of the two.
+    /// </summary>
+    /// <param name="kind">The undefined kind.</param>
+    [TestMethod]
+    [DataRow(AnchorTranslationKind.None)]
+    [DataRow((AnchorTranslationKind)3)]
+    public void FromStateRejectsAnUndefinedTranslationKindOnEitherMap(AnchorTranslationKind kind)
+    {
+        OffsetAnchoredSequenceState<int> valid = CompactedWithBothMaps().ToState();
+        OffsetAnchoredSequenceState<int> dot = valid with { CompactedDotAnchors = valid.CompactedDotAnchors.SetItem(0, valid.CompactedDotAnchors[0] with { Kind = kind }) };
+        OffsetAnchoredSequenceState<int> offset = valid with { CompactedBaseOffsets = valid.CompactedBaseOffsets.SetItem(0, valid.CompactedBaseOffsets[0] with { Kind = kind }) };
+
+        Assert.Contains("either exact or nearest", Assert.ThrowsExactly<ArgumentException>(() => OffsetAnchoredSequence<int>.FromState(dot)).Message);
+        Assert.Contains("either exact or nearest", Assert.ThrowsExactly<ArgumentException>(() => OffsetAnchoredSequence<int>.FromState(offset)).Message);
+    }
+
+
+    /// <summary>
+    /// An exact entry names a base element: the head and a live anchor are refused, and each loads as a nearest
+    /// position.
+    /// </summary>
+    /// <param name="live">Whether the target is the fixture's live vertex rather than the head.</param>
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void FromStateRejectsAnExactEntryThatNamesNoBaseElement(bool live)
+    {
+        OffsetAnchoredSequenceState<int> valid = CompactedWithBothMaps().ToState();
+        OffsetAnchorState target = new(-1, live ? new DotState(R2Bytes, 3) : null);
+        OffsetTranslationEntry nearest = valid.CompactedDotAnchors[1] with { Target = target };
+        OffsetTranslationEntry exact = nearest with { Kind = AnchorTranslationKind.Exact };
+
+        Assert.IsNotNull(OffsetAnchoredSequence<int>.FromState(valid with { CompactedDotAnchors = [valid.CompactedDotAnchors[0], nearest] }));
+        ArgumentException thrown = Assert.ThrowsExactly<ArgumentException>(() => OffsetAnchoredSequence<int>.FromState(valid with { CompactedDotAnchors = [valid.CompactedDotAnchors[0], exact] }));
+
+        Assert.Contains("must target a base element", thrown.Message);
+    }
+
+
+    /// <summary>
+    /// Two exact entries of one map cannot name one base element; a second entry there loads as nearest.
+    /// </summary>
+    [TestMethod]
+    public void FromStateRejectsTwoExactEntriesNamingOneBaseElement()
+    {
+        OffsetAnchoredSequenceState<int> valid = CompactedWithBothMaps().ToState();
+        OffsetTranslationEntry nearest = valid.CompactedDotAnchors[1] with { Target = valid.CompactedDotAnchors[0].Target };
+        OffsetBaseAnchorEntry shared = valid.CompactedBaseOffsets[1] with { Target = valid.CompactedBaseOffsets[0].Target };
+
+        Assert.IsNotNull(OffsetAnchoredSequence<int>.FromState(valid with { CompactedDotAnchors = [valid.CompactedDotAnchors[0], nearest] }));
+        ArgumentException dot = Assert.ThrowsExactly<ArgumentException>(() => OffsetAnchoredSequence<int>.FromState(valid with { CompactedDotAnchors = [valid.CompactedDotAnchors[0], nearest with { Kind = AnchorTranslationKind.Exact }] }));
+        ArgumentException offset = Assert.ThrowsExactly<ArgumentException>(() => OffsetAnchoredSequence<int>.FromState(valid with { CompactedBaseOffsets = valid.CompactedBaseOffsets.SetItem(1, shared) }));
+
+        Assert.Contains("Two exact translation entries", dot.Message);
+        Assert.Contains("Two exact translation entries", offset.Message);
+    }
+
+
+    /// <summary>
+    /// A converted dot is no tombstone target, because the tombstone would hide nothing; a dropped dot may be one.
+    /// </summary>
+    [TestMethod]
+    public void FromStateRejectsATombstoneForAConvertedDot()
+    {
+        OffsetAnchoredSequenceState<int> valid = CompactedWithBothMaps().ToState();
+
+        Assert.IsNotNull(OffsetAnchoredSequence<int>.FromState(valid with { Tombstones = [new OffsetTombstoneEntry(valid.CompactedDotAnchors[1].Consumed, [])] }));
+        ArgumentException thrown = Assert.ThrowsExactly<ArgumentException>(() => OffsetAnchoredSequence<int>.FromState(valid with { Tombstones = [new OffsetTombstoneEntry(valid.CompactedDotAnchors[0].Consumed, [])] }));
+
+        Assert.Contains("also a tombstone target", thrown.Message);
     }
 
 
@@ -444,7 +613,7 @@ internal sealed class OffsetAnchoredSequenceStateTests
             CompactedDotAnchors =
             [
                 .. valid.CompactedDotAnchors,
-                new OffsetTranslationEntry(new DotState(R2Bytes, 3), new OffsetAnchorState(0, null))
+                new OffsetTranslationEntry(new DotState(R2Bytes, 3), new OffsetAnchorState(0, null), AnchorTranslationKind.Nearest)
             ]
         };
 
@@ -453,7 +622,7 @@ internal sealed class OffsetAnchoredSequenceStateTests
 
 
     /// <summary>
-    /// Invariant CC over vertex dots — new for offset in v2.
+    /// Invariant CC over vertex dots.
     /// </summary>
     [TestMethod]
     public void FromStateRejectsAVertexDotNotCoveredByTheContext()
@@ -670,6 +839,80 @@ internal sealed class OffsetAnchoredSequenceStateTests
 
 
     /// <summary>
+    /// A null in any array of entries or remove-dots is refused by the rule naming that array, and the state
+    /// that differs by the null alone restores.
+    /// </summary>
+    [TestMethod]
+    public void FromStateRejectsANullInAnyArray()
+    {
+        //No one generation fills every section, so the edited one carries the removes and the compacted one the maps.
+        OffsetAnchoredSequenceState<int> edited = Edited().ToState();
+        OffsetAnchoredSequenceState<int> compacted = CompactedWithBothMaps().ToState();
+        OffsetTombstoneEntry tombstone = edited.Tombstones[0];
+        OffsetBaseRemovalEntry removal = edited.RemovedBaseOffsets[0];
+
+        Assert.AreEqual(Edited(), OffsetAnchoredSequence<int>.FromState(edited));
+        Assert.AreEqual(CompactedWithBothMaps(), OffsetAnchoredSequence<int>.FromState(compacted));
+
+        (OffsetAnchoredSequenceState<int> State, string Rule)[] refused =
+        [
+            (edited with { Vertices = edited.Vertices.Add(null!) }, "cannot carry a null vertex entry"),
+            (edited with { Tombstones = edited.Tombstones.Add(null!) }, "cannot carry a null tombstone entry"),
+            (edited with { Tombstones = [tombstone with { RemoveDots = tombstone.RemoveDots.Add(null!) }] }, "A tombstone cannot carry a null remove dot"),
+            (edited with { RemovedBaseOffsets = edited.RemovedBaseOffsets.Add(null!) }, "cannot carry a null base removal entry"),
+            (edited with { RemovedBaseOffsets = [removal with { RemoveDots = removal.RemoveDots.Add(null!) }] }, "A base removal cannot carry a null remove dot"),
+            (compacted with { CompactedDotAnchors = compacted.CompactedDotAnchors.Add(null!) }, "cannot carry a null dot-translation entry"),
+            (compacted with { CompactedBaseOffsets = compacted.CompactedBaseOffsets.Add(null!) }, "cannot carry a null base-offset translation entry")
+        ];
+
+        foreach((OffsetAnchoredSequenceState<int> state, string rule) in refused)
+        {
+            ArgumentException thrown = Assert.ThrowsExactly<ArgumentException>(() => OffsetAnchoredSequence<int>.FromState(state), rule);
+
+            Assert.AreEqual("state", thrown.ParamName);
+            Assert.Contains(rule, thrown.Message);
+        }
+    }
+
+
+    /// <summary>
+    /// A null in place of a required dot or anchor inside an entry is refused by the rule naming that reference,
+    /// and the state that differs by the null alone restores.
+    /// </summary>
+    [TestMethod]
+    public void FromStateRejectsANullRequiredReferenceInsideAnEntry()
+    {
+        OffsetAnchoredSequenceState<int> edited = Edited().ToState();
+        OffsetAnchoredSequenceState<int> compacted = CompactedWithBothMaps().ToState();
+        OffsetVertexEntry<int> vertex = edited.Vertices[0];
+        OffsetTombstoneEntry tombstone = edited.Tombstones[0];
+        OffsetTranslationEntry dotTranslation = compacted.CompactedDotAnchors[0];
+        OffsetBaseAnchorEntry offsetTranslation = compacted.CompactedBaseOffsets[0];
+
+        Assert.AreEqual(Edited(), OffsetAnchoredSequence<int>.FromState(edited));
+        Assert.AreEqual(CompactedWithBothMaps(), OffsetAnchoredSequence<int>.FromState(compacted));
+
+        (OffsetAnchoredSequenceState<int> State, string Rule)[] refused =
+        [
+            (edited with { Vertices = edited.Vertices.SetItem(0, vertex with { Id = null! }) }, "A vertex cannot carry a null id"),
+            (edited with { Vertices = edited.Vertices.SetItem(0, vertex with { Anchor = null! }) }, "A vertex cannot carry a null anchor"),
+            (edited with { Tombstones = edited.Tombstones.SetItem(0, tombstone with { Target = null! }) }, "A tombstone cannot carry a null target"),
+            (compacted with { CompactedDotAnchors = compacted.CompactedDotAnchors.SetItem(0, dotTranslation with { Consumed = null! }) }, "A dot-translation entry cannot carry a null consumed dot"),
+            (compacted with { CompactedDotAnchors = compacted.CompactedDotAnchors.SetItem(0, dotTranslation with { Target = null! }) }, "A dot-translation entry cannot carry a null target"),
+            (compacted with { CompactedBaseOffsets = compacted.CompactedBaseOffsets.SetItem(0, offsetTranslation with { Target = null! }) }, "A base-offset translation entry cannot carry a null target")
+        ];
+
+        foreach((OffsetAnchoredSequenceState<int> state, string rule) in refused)
+        {
+            ArgumentException thrown = Assert.ThrowsExactly<ArgumentException>(() => OffsetAnchoredSequence<int>.FromState(state), rule);
+
+            Assert.AreEqual("state", thrown.ParamName);
+            Assert.StartsWith(rule, thrown.Message);
+        }
+    }
+
+
+    /// <summary>
     /// §12.2: the generation-fence field cannot arrive inconsistent with the context that certifies the
     /// generation — the context must dominate the base frontier element-wise.
     /// </summary>
@@ -877,6 +1120,20 @@ internal sealed class OffsetAnchoredSequenceStateTests
         []);
 
 
+    /// <summary>
+    /// The canonical state holding the given vertices and one nearest translation of the dot (R2,1) to
+    /// <paramref name="target"/>.
+    /// </summary>
+    private static OffsetAnchoredSequence<int> WithNearestTranslation(OffsetAnchorState target, ImmutableArray<OffsetVertexEntry<int>> vertices)
+    {
+        return OffsetAnchoredSequence<int>.FromState(CanonicalMinimalState with
+        {
+            Vertices = vertices,
+            CompactedDotAnchors = [new OffsetTranslationEntry(new DotState(R2Bytes, 1), target, AnchorTranslationKind.Nearest)]
+        });
+    }
+
+
     /// <summary>A typed null sequence, so the Equals overload under test is the IEquatable one.</summary>
     private static OffsetAnchoredSequence<int>? NullSequence() => null;
 
@@ -939,11 +1196,11 @@ internal sealed class OffsetAnchoredSequenceStateTests
     {
         OffsetAnchoredSequenceState<int> stateA = CanonicalMinimalState with
         {
-            CompactedBaseOffsets = [new OffsetBaseAnchorEntry(0, new OffsetAnchorState(-1, null))]
+            CompactedBaseOffsets = [new OffsetBaseAnchorEntry(0, new OffsetAnchorState(-1, null), AnchorTranslationKind.Nearest)]
         };
         OffsetAnchoredSequenceState<int> stateB = CanonicalMinimalState with
         {
-            CompactedBaseOffsets = [new OffsetBaseAnchorEntry(0, new OffsetAnchorState(1, null))]
+            CompactedBaseOffsets = [new OffsetBaseAnchorEntry(0, new OffsetAnchorState(1, null), AnchorTranslationKind.Nearest)]
         };
 
         OffsetAnchoredSequence<int> a = OffsetAnchoredSequence<int>.FromState(stateA);
@@ -954,8 +1211,8 @@ internal sealed class OffsetAnchoredSequenceStateTests
 
 
     /// <summary>
-    /// ToState orders one tombstone's remove-dots by (Replica, Counter): merging five concurrent removes from
-    /// distinct replicas must serialize them ascending, not in the backing set's own enumeration order.
+    /// ToState orders one tombstone's remove-dots by (Replica, Counter): merging thirty-two concurrent removes
+    /// from distinct replicas must serialize them ascending, not in the backing set's own enumeration order.
     /// </summary>
     [TestMethod]
     public void ToStateOrdersTombstoneRemoveDotsByReplicaThenCounter()
@@ -963,21 +1220,24 @@ internal sealed class OffsetAnchoredSequenceStateTests
         OffsetAnchoredSequence<int> shared = OffsetAnchoredSequence<int>.WithBase(BaseValues);
         (OffsetAnchoredSequence<int> withInsert, OffsetAddress address) = shared.InsertAfter(new OffsetAddress(OffsetAnchor.AtBase(0), 0), 99, R1);
 
-        ReplicaId[] removers = [Replica(9), Replica(4), Replica(7), Replica(3), Replica(6)];
+        //The set's enumeration order differs from process to process, so the removers are many: a short set
+        //enumerates in ascending order by chance in a fraction of the runs.
+        const int RemoverCount = 32;
         OffsetAnchoredSequence<int> merged = withInsert;
-        foreach(ReplicaId remover in removers)
+        for(int i = 0; i < RemoverCount; i++)
         {
-            merged = merged.Merge(withInsert.Remove(address, remover));
+            //Thirteen is coprime to thirty-two, so the removers arrive scrambled and each of 2..33 arrives once.
+            byte remover = (byte)(2 + (i * 13 % RemoverCount));
+            merged = merged.Merge(withInsert.Remove(address, Replica(remover)));
         }
 
         OffsetTombstoneEntry tombstone = merged.ToState().Tombstones[0];
-        Assert.HasCount(5, tombstone.RemoveDots);
+        Assert.HasCount(RemoverCount, tombstone.RemoveDots);
 
-        byte[] expectedOrder = [3, 4, 6, 7, 9];
-        for(int i = 0; i < expectedOrder.Length; i++)
+        for(int i = 0; i < RemoverCount; i++)
         {
             Assert.AreEqual(1, tombstone.RemoveDots[i].Counter);
-            Assert.AreEqual(expectedOrder[i], tombstone.RemoveDots[i].Replica[0]);
+            Assert.AreEqual((byte)(2 + i), tombstone.RemoveDots[i].Replica[0]);
         }
     }
 
@@ -1080,22 +1340,26 @@ internal sealed class OffsetAnchoredSequenceStateTests
         OffsetTranslationEntry existing = valid.CompactedDotAnchors[0];
 
         OffsetAnchorState head = new(-1, null);
-        OffsetTranslationEntry low = new(new DotState(ImmutableArray.Create(Replica(4).AsSpan()), 1), head);
-        OffsetTranslationEntry highEarly = new(new DotState(ImmutableArray.Create(Replica(9).AsSpan()), 1), head);
-        OffsetTranslationEntry highLate = new(new DotState(ImmutableArray.Create(Replica(9).AsSpan()), 5), head);
+        OffsetTranslationEntry low = new(new DotState(ImmutableArray.Create(Replica(4).AsSpan()), 1), head, AnchorTranslationKind.Nearest);
+        OffsetTranslationEntry highEarly = new(new DotState(ImmutableArray.Create(Replica(9).AsSpan()), 1), head, AnchorTranslationKind.Nearest);
+        OffsetTranslationEntry highLate = new(new DotState(ImmutableArray.Create(Replica(9).AsSpan()), 5), head, AnchorTranslationKind.Nearest);
 
-        OffsetAnchoredSequenceState<int> state = valid with { CompactedDotAnchors = [highLate, existing, low, highEarly] };
+        OffsetAnchoredSequenceState<int> state = valid with
+        {
+            Context = VectorClock.FromState(valid.Context).Merge(VectorClock.FromState(ClockState((Replica(4), 1), (Replica(9), 5)))).ToState(),
+            CompactedDotAnchors = [highLate, existing, low, highEarly]
+        };
 
         OffsetAnchoredSequence<int> back = OffsetAnchoredSequence<int>.FromState(state);
         ImmutableArray<OffsetTranslationEntry> reordered = back.ToState().CompactedDotAnchors;
 
         Assert.HasCount(4, reordered);
-        Assert.AreEqual(1, reordered[0].Dropped.Replica[0]);
-        Assert.AreEqual(4, reordered[1].Dropped.Replica[0]);
-        Assert.AreEqual(9, reordered[2].Dropped.Replica[0]);
-        Assert.AreEqual(1, reordered[2].Dropped.Counter);
-        Assert.AreEqual(9, reordered[3].Dropped.Replica[0]);
-        Assert.AreEqual(5, reordered[3].Dropped.Counter);
+        Assert.AreEqual(1, reordered[0].Consumed.Replica[0]);
+        Assert.AreEqual(4, reordered[1].Consumed.Replica[0]);
+        Assert.AreEqual(9, reordered[2].Consumed.Replica[0]);
+        Assert.AreEqual(1, reordered[2].Consumed.Counter);
+        Assert.AreEqual(9, reordered[3].Consumed.Replica[0]);
+        Assert.AreEqual(5, reordered[3].Consumed.Counter);
     }
 
 
@@ -1112,12 +1376,48 @@ internal sealed class OffsetAnchoredSequenceStateTests
 
         //(R2,3) is the post-seal retained live vertex per CompactedWithBothMaps's own remark, so only the
         //base-offset-must-be-negative-one guard, not the "not a vertex" guard, can reject this shape.
-        OffsetTranslationEntry malformed = entry with { Target = new OffsetAnchorState(0, new DotState(R2Bytes, 3)) };
+        //The entry is nearest, so the exact-entry rule, which also refuses a live target, does not apply.
+        OffsetTranslationEntry malformed = entry with { Target = new OffsetAnchorState(0, new DotState(R2Bytes, 3)), Kind = AnchorTranslationKind.Nearest };
         OffsetAnchoredSequenceState<int> state = valid with { CompactedDotAnchors = [malformed] };
 
         ArgumentException thrown = Assert.ThrowsExactly<ArgumentException>(() => OffsetAnchoredSequence<int>.FromState(state));
 
         Assert.AreEqual("state", thrown.ParamName);
+        Assert.Contains("A live anchor must carry base offset -1", thrown.Message);
+    }
+
+
+    /// <summary>
+    /// Two nearest translations of one dot that name the same position merge to the anchor instance the merging
+    /// sequence already holds.
+    /// </summary>
+    [TestMethod]
+    public void MergeKeepsItsOwnAnchorWhenTwoNearestTranslationsTie()
+    {
+        OffsetAddress consumed = new(OffsetAnchor.AtLive(new Dot(R2, 1)), 0);
+        OffsetAnchoredSequence<int> left = WithNearestTranslation(new OffsetAnchorState(0, null), []);
+        OffsetAnchoredSequence<int> right = WithNearestTranslation(new OffsetAnchorState(0, null), []);
+
+        OffsetAnchoredSequence<int> merged = left.Merge(right);
+
+        Assert.AreSame(left.TranslateAnchor(consumed)!.Anchor.Anchor, merged.TranslateAnchor(consumed)!.Anchor.Anchor);
+    }
+
+
+    /// <summary>
+    /// A live anchor orders after a base anchor, so of two nearest translations of one dot the merge keeps the
+    /// live one in either operand order.
+    /// </summary>
+    [TestMethod]
+    public void MergeKeepsALiveNearestAnchorOverABaseAnchorInEitherOrder()
+    {
+        OffsetAddress consumed = new(OffsetAnchor.AtLive(new Dot(R2, 1)), 0);
+        OffsetAnchor live = OffsetAnchor.AtLive(new Dot(R1, 1));
+        OffsetAnchoredSequence<int> onLive = WithNearestTranslation(new OffsetAnchorState(-1, new DotState(R1Bytes, 1)), [new OffsetVertexEntry<int>(new DotState(R1Bytes, 1), new OffsetAnchorState(-1, null), 10)]);
+        OffsetAnchoredSequence<int> onBase = WithNearestTranslation(new OffsetAnchorState(0, null), []);
+
+        Assert.AreEqual(live, onLive.Merge(onBase).TranslateAnchor(consumed)!.Anchor.Anchor);
+        Assert.AreEqual(live, onBase.Merge(onLive).TranslateAnchor(consumed)!.Anchor.Anchor);
     }
 
 
@@ -1144,11 +1444,11 @@ internal sealed class OffsetAnchoredSequenceStateTests
     {
         OffsetAnchoredSequenceState<int> stateA = CanonicalMinimalState with
         {
-            CompactedDotAnchors = [new OffsetTranslationEntry(new DotState(R3Bytes, 1), new OffsetAnchorState(-1, null))]
+            CompactedDotAnchors = [new OffsetTranslationEntry(new DotState(R3Bytes, 1), new OffsetAnchorState(-1, null), AnchorTranslationKind.Nearest)]
         };
         OffsetAnchoredSequenceState<int> stateB = CanonicalMinimalState with
         {
-            CompactedDotAnchors = [new OffsetTranslationEntry(new DotState(R3Bytes, 1), new OffsetAnchorState(0, null))]
+            CompactedDotAnchors = [new OffsetTranslationEntry(new DotState(R3Bytes, 1), new OffsetAnchorState(0, null), AnchorTranslationKind.Nearest)]
         };
 
         OffsetAnchoredSequence<int> a = OffsetAnchoredSequence<int>.FromState(stateA);
@@ -1208,7 +1508,7 @@ internal sealed class OffsetAnchoredSequenceStateTests
         OffsetAnchoredSequence<int> a = OffsetAnchoredSequence<int>.FromState(CanonicalMinimalState);
         OffsetAnchoredSequenceState<int> withTranslation = CanonicalMinimalState with
         {
-            CompactedDotAnchors = [new OffsetTranslationEntry(new DotState(R3Bytes, 1), new OffsetAnchorState(-1, null))]
+            CompactedDotAnchors = [new OffsetTranslationEntry(new DotState(R3Bytes, 1), new OffsetAnchorState(-1, null), AnchorTranslationKind.Nearest)]
         };
         OffsetAnchoredSequence<int> b = OffsetAnchoredSequence<int>.FromState(withTranslation);
 

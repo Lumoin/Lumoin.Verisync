@@ -20,9 +20,9 @@ namespace Lumoin.Verisync.Core;
 /// The downgrade rule obliges the deployment to keep the recorders in agreement on
 /// <see cref="ConfiguredLeader"/>, because recorders that honour different leaders admit two reserved
 /// claims at the step the fast path reads, which is the reserved-priority divergence hazard. The agreement
-/// needs no message: a deterministic function of committed state such as
-/// <see cref="HedgingSchedule.RotateTo(ReplicaId)"/> over the previously committed writer lets every
-/// recorder derive the same leader for the next version independently.
+/// needs no message: <see cref="QuePaxaLeaderSchedule.LeaderFor(ReplicaId?, ProposerEpoch?)"/> over the
+/// previously committed writer and its epoch is a deterministic function of committed state, so every recorder
+/// derives the same leader for the next version independently.
 /// </para>
 /// </remarks>
 [DebuggerDisplay("{DebuggerDisplay,nq}")]
@@ -46,8 +46,9 @@ public sealed class QuePaxaRecorder<TValue>
     /// <param name="leader">The lane whose reserved-priority claims this recorder honours.</param>
     /// <returns>A new recorder.</returns>
     /// <remarks>
-    /// The leader is a lane rather than a replica, because two lanes of one replica each claiming the
-    /// reserved priority would reproduce the divergence hazard from inside that replica.
+    /// The leader is a whole proposer identity rather than a replica, because two lanes or two epochs of one
+    /// replica each claiming the reserved priority would reproduce the divergence hazard from inside that
+    /// replica.
     /// </remarks>
     public static QuePaxaRecorder<TValue> LedBy(ProposerLane leader) => new(leader, IntervalSummaryRegister<TValue>.Initial);
 
@@ -150,8 +151,8 @@ public sealed class QuePaxaRecorder<TValue>
     /// the instance is leaderless. It comes before the state because it is configuration rather than durable
     /// protocol state, as identity and membership come before the state in
     /// <see cref="RaftNode{TCommand}.FromState"/>. A host derives it from the record it has learned, through
-    /// <see cref="QuePaxaLeaderSchedule.LeaderFor(ReplicaId?)"/>, and
-    /// <see cref="QuePaxaLeaderSchedule.RecorderFor{TValue}(ReplicaId?, QuePaxaRecorderState{TValue})"/> does
+    /// <see cref="QuePaxaLeaderSchedule.LeaderFor(ReplicaId?, ProposerEpoch?)"/>, and
+    /// <see cref="QuePaxaLeaderSchedule.RecorderFor{TValue}(ReplicaId?, ProposerEpoch?, QuePaxaRecorderState{TValue})"/> does
     /// the derivation and the restore in one call so that the recorder and the proposer's belief cannot come
     /// from two different expressions. A null lane means the instance is deliberately leaderless and never
     /// that the leader is unknown: a state whose first proposal is ordinary restores under any lane, so a

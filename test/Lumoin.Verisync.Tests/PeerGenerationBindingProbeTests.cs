@@ -51,7 +51,7 @@ internal sealed class PeerGenerationBindingProbeTests
 
         using ReconciliationEncoder left = Encoder(ContractG, [.. shared, .. leftOnly]);
         using ReconciliationEncoder right = Encoder(ContractG, [.. shared, .. rightOnly]);
-        using ReconciliationDecoder decoder = new(ContractG, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+        using ReconciliationDecoder decoder = new(ContractG, ReconciliationTestLimits.MaxAbsorbedSymbols, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
 
         int d = leftOnly.Length + rightOnly.Length;
         int cap = 200 + (20 * d);
@@ -82,7 +82,7 @@ internal sealed class PeerGenerationBindingProbeTests
 
         using ReconciliationEncoder local = Encoder(ContractG, content);
         using ReconciliationEncoder peer = Encoder(ContractGPrime, content);
-        using ReconciliationDecoder decoder = new(ContractG, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+        using ReconciliationDecoder decoder = new(ContractG, ReconciliationTestLimits.MaxAbsorbedSymbols, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
 
         int cap = 500;
         int absorbed = 0;
@@ -106,7 +106,7 @@ internal sealed class PeerGenerationBindingProbeTests
 
         using ReconciliationEncoder local = Encoder(ContractG, [.. shared, .. leftOnly]);
         using ReconciliationEncoder peer = Encoder(ContractGPrime, [.. shared, .. rightOnly]);
-        using ReconciliationDecoder decoder = new(ContractG, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+        using ReconciliationDecoder decoder = new(ContractG, ReconciliationTestLimits.MaxAbsorbedSymbols, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
 
         int cap = 500;
         int absorbed = 0;

@@ -5,9 +5,9 @@ The duplicated identity, which no other consensus model here can express.
 Every other model in this directory ranges over a set of replicas whose
 elements ARE the hosts, so one identity is one host by construction and a
 state in which two hosts answer under one identity is outside the alphabet.
-That is exactly the hazard the operator documentation concedes and cannot
-enforce: a store wiped and restarted under the same replica identity, or one
-identity provisioned twice, is undetectable by any host. Both answer as that
+That is exactly the hazard a membership naming identities alone cannot see: a
+store wiped and restarted under the same replica identity, or one identity
+provisioned twice, is undetectable by any host there. Both answer as that
 member while holding divergent state, so two quorums can form that intersect
 only at an identity two hosts disagree about.
 

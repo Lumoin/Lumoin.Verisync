@@ -51,7 +51,7 @@ public static class LogCommitmentJson
     {
         return JsonMessageGuard.FailClosed<LogHead>(payload =>
         {
-            using JsonDocument document = JsonDocument.Parse(payload);
+            using JsonDocument document = JsonDocument.Parse(payload, JsonMessageGuard.DocumentOptions);
             JsonElement root = document.RootElement;
             int treeSize = RequireProperty(root, "treeSize", "A log head").GetInt32();
             ReadOnlyMemory<byte> rootHash = ReadHex(RequireProperty(root, "root", "A log head").GetString()!);
@@ -83,7 +83,7 @@ public static class LogCommitmentJson
     {
         return JsonMessageGuard.FailClosed<MerkleInclusionProof>(payload =>
         {
-            using JsonDocument document = JsonDocument.Parse(payload);
+            using JsonDocument document = JsonDocument.Parse(payload, JsonMessageGuard.DocumentOptions);
             JsonElement root = document.RootElement;
             int leafIndex = RequireProperty(root, "leafIndex", "An inclusion proof").GetInt32();
             int treeSize = RequireProperty(root, "treeSize", "An inclusion proof").GetInt32();
@@ -116,7 +116,7 @@ public static class LogCommitmentJson
     {
         return JsonMessageGuard.FailClosed<MerkleConsistencyProof>(payload =>
         {
-            using JsonDocument document = JsonDocument.Parse(payload);
+            using JsonDocument document = JsonDocument.Parse(payload, JsonMessageGuard.DocumentOptions);
             JsonElement root = document.RootElement;
             int oldTreeSize = RequireProperty(root, "oldTreeSize", "A consistency proof").GetInt32();
             int newTreeSize = RequireProperty(root, "newTreeSize", "A consistency proof").GetInt32();
@@ -184,7 +184,7 @@ public static class LogCommitmentJson
 
         return JsonMessageGuard.FailClosed<SegmentSeal<TProof>>(payload =>
         {
-            using JsonDocument document = JsonDocument.Parse(payload);
+            using JsonDocument document = JsonDocument.Parse(payload, JsonMessageGuard.DocumentOptions);
             JsonElement root = document.RootElement;
 
             ulong firstIndex = RequireProperty(root, "firstIndex", "A segment seal").GetUInt64();
