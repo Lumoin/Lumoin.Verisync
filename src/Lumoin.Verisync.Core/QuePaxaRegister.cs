@@ -212,7 +212,7 @@ public sealed class QuePaxaRegister<TValue>
     /// <summary>
     /// Drives a proposal against every recorder until it decides or the round can no longer make progress.
     /// </summary>
-    /// <param name="proposer">The lane to propose on.</param>
+    /// <param name="proposer">The lane to propose on, whose replica, epoch and lane the caller has never used together at this instance.</param>
     /// <param name="believedLeader">The lane this proposer believes leads round one, or <see langword="null"/> for none.</param>
     /// <param name="value">The value to propose.</param>
     /// <param name="drawPriority">The source of the phase-zero priority draw.</param>

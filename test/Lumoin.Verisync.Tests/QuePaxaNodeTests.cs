@@ -402,7 +402,7 @@ internal sealed class QuePaxaNodeTests
         requests.Writer.Complete();
 
         await Assert.ThrowsExactlyAsync<IOException>(
-            async () => await node.RunAsync(requests.Reader.ReadAllAsync(TestContext.CancellationToken), SendReply, cancellationToken: TestContext.CancellationToken).ConfigureAwait(false)).ConfigureAwait(false);
+            async () => await node.RunAsync(requests.Reader.ReadAllAsync(TestContext.CancellationToken), SendReply, EphemeralPersistence.Recorder<string>(), TestContext.CancellationToken).ConfigureAwait(false)).ConfigureAwait(false);
 
         Assert.AreEqual(Four, node.Recorder.Step);
     }
@@ -418,10 +418,10 @@ internal sealed class QuePaxaNodeTests
         static ValueTask SendReply(RecordReply<string> reply, CancellationToken token) => ValueTask.CompletedTask;
 
         await Assert.ThrowsExactlyAsync<ArgumentNullException>(
-            async () => await node.RunAsync(null!, SendReply, cancellationToken: TestContext.CancellationToken).ConfigureAwait(false)).ConfigureAwait(false);
+            async () => await node.RunAsync(null!, SendReply, EphemeralPersistence.Recorder<string>(), TestContext.CancellationToken).ConfigureAwait(false)).ConfigureAwait(false);
 
         await Assert.ThrowsExactlyAsync<ArgumentNullException>(
-            async () => await node.RunAsync(requests.Reader.ReadAllAsync(TestContext.CancellationToken), null!, cancellationToken: TestContext.CancellationToken).ConfigureAwait(false)).ConfigureAwait(false);
+            async () => await node.RunAsync(requests.Reader.ReadAllAsync(TestContext.CancellationToken), null!, EphemeralPersistence.Recorder<string>(), TestContext.CancellationToken).ConfigureAwait(false)).ConfigureAwait(false);
     }
 
 
@@ -488,7 +488,7 @@ internal sealed class QuePaxaNodeTests
     /// <remarks>
     /// Each half parks the loop at exactly one await while the counting context is current. The first half parks
     /// it on the write, with a reply sink that completes at once; the second parks it on the reply, with no
-    /// durability hook. Both request streams are filled and completed before the loop starts, so reading them
+    /// durable write at all. Both request streams are filled and completed before the loop starts, so reading them
     /// never parks it.
     /// </remarks>
     [TestMethod]
@@ -547,7 +547,7 @@ internal sealed class QuePaxaNodeTests
         await replyingRequests.Writer.WriteAsync(new RecordRequest<string>(Four, Ordinary(5, LeaderLane, "a")), TestContext.CancellationToken).ConfigureAwait(false);
         replyingRequests.Writer.Complete();
 
-        Task replyingRun = replyContext.Start(() => replying.RunAsync(replyingRequests.Reader.ReadAllAsync(TestContext.CancellationToken), SendWhenReleased, cancellationToken: TestContext.CancellationToken));
+        Task replyingRun = replyContext.Start(() => replying.RunAsync(replyingRequests.Reader.ReadAllAsync(TestContext.CancellationToken), SendWhenReleased, EphemeralPersistence.Recorder<string>(), TestContext.CancellationToken));
 
         //The loop is parked on the reply: the sink holds it and has not released it.
         Assert.HasCount(1, replyingReplies);
@@ -566,7 +566,7 @@ internal sealed class QuePaxaNodeTests
     /// first request read is what parks it, and the loop must resume off the context rather than posting back.
     /// </summary>
     /// <remarks>
-    /// The persist hook is omitted and the reply sink completes at once, so the request read is the only await
+    /// The persist hook keeps nothing and the reply sink completes at once, so the request read is the only await
     /// that can park the loop, and only a continuation captured there can post back to the context.
     /// </remarks>
     [TestMethod]
@@ -585,7 +585,7 @@ internal sealed class QuePaxaNodeTests
         }
 
         //Nothing has been written yet, so the loop parks on the request read itself.
-        Task run = context.Start(() => node.RunAsync(requests.Reader.ReadAllAsync(TestContext.CancellationToken), SendReply, cancellationToken: TestContext.CancellationToken));
+        Task run = context.Start(() => node.RunAsync(requests.Reader.ReadAllAsync(TestContext.CancellationToken), SendReply, EphemeralPersistence.Recorder<string>(), TestContext.CancellationToken));
 
         Assert.IsFalse(run.IsCompleted);
         Assert.IsEmpty(replies);

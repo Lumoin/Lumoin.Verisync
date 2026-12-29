@@ -11,7 +11,7 @@ does the rest of the CRDT data plane.
 
 One lost identity suffices. Each member holds either nothing or a tagged copy
 of it; copies spread by pairwise merge. The shipped detector
-(OffsetAnchoredSequence.cs:370-373 and the Rga.Merge twin) fails a merge
+(OffsetAnchoredSequence.Merge and its twin Rga.Merge) fails a merge
 closed when the operands carry the identity with unequal content - modeled as
 the conflicting merge simply not being an available transition (the loud
 throw changes no state). The negative variant DetectorOn = FALSE is

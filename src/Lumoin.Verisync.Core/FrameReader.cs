@@ -26,7 +26,7 @@ internal static class FrameReader
     /// <param name="maxFrameLength">The largest payload accepted, in bytes — the declared length is attacker-controlled and is never trusted past this bound.</param>
     /// <param name="frame">The framed payload bytes, set only when this returns <see langword="true"/>.</param>
     /// <returns><see langword="true"/> when a whole frame was available; <see langword="false"/> when more bytes are needed.</returns>
-    /// <exception cref="InvalidOperationException">Thrown when a frame declares a payload longer than <paramref name="maxFrameLength"/>.</exception>
+    /// <exception cref="PeerProtocolException">Thrown when a frame declares a payload longer than <paramref name="maxFrameLength"/>.</exception>
     public static bool TryReadFrame(ref ReadOnlySequence<byte> buffer, int maxFrameLength, out ReadOnlySequence<byte> frame)
     {
         frame = default;
@@ -41,7 +41,7 @@ internal static class FrameReader
 
         if(payloadLength > (uint)maxFrameLength)
         {
-            throw new InvalidOperationException($"A frame declares a payload of {payloadLength} bytes, above the maximum of {maxFrameLength}; the peer is faulty, hostile, or speaking another protocol.");
+            throw new PeerProtocolException(PeerProtocolViolation.FrameTooLong, $"A frame declares a payload of {payloadLength} bytes, above the maximum of {maxFrameLength}; the peer is faulty, hostile, or speaking another protocol.");
         }
 
         if(buffer.Length < FrameHeaderLength + payloadLength)
@@ -64,7 +64,7 @@ internal static class FrameReader
     /// <param name="frame">The framed payload bytes from <see cref="TryReadFrame"/>.</param>
     /// <param name="padding">The padding policy shared with the writing peer, or <see langword="null"/> for the unpadded format.</param>
     /// <returns>The real payload to hand to the deserializer.</returns>
-    /// <exception cref="InvalidOperationException">Thrown when a padded frame is shorter than its inner prefix, or its inner length reaches past the frame bounds.</exception>
+    /// <exception cref="PeerProtocolException">Thrown when a padded frame is shorter than its inner prefix, or its inner length reaches past the frame bounds.</exception>
     public static ReadOnlySequence<byte> RealPayload(ReadOnlySequence<byte> frame, FramePadding? padding)
     {
         if(padding is null)
@@ -76,7 +76,7 @@ internal static class FrameReader
         //carries it, so a frame too short even for the prefix is a faulty or unpadding peer.
         if(frame.Length < FrameHeaderLength)
         {
-            throw new InvalidOperationException("A padded frame is shorter than its inner length prefix; the peer is faulty, hostile, or not padding.");
+            throw new PeerProtocolException(PeerProtocolViolation.PaddingOutOfBounds, "A padded frame is shorter than its inner length prefix; the peer is faulty, hostile, or not padding.");
         }
 
         Span<byte> header = stackalloc byte[FrameHeaderLength];
@@ -86,7 +86,7 @@ internal static class FrameReader
         //The inner length is attacker-influenced and is never trusted past the frame bounds.
         if(realLength > frame.Length - FrameHeaderLength)
         {
-            throw new InvalidOperationException("The inner length exceeds the padded frame; the peer is faulty, hostile, or not padding.");
+            throw new PeerProtocolException(PeerProtocolViolation.PaddingOutOfBounds, "The inner length exceeds the padded frame; the peer is faulty, hostile, or not padding.");
         }
 
         return frame.Slice(FrameHeaderLength, realLength);

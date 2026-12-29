@@ -71,7 +71,7 @@ internal static class Program
         Report.Text("COMPUTED CELLS - uncontended cost by quorum-distance arithmetic, no simulation");
         Report.Text("Every figure below is exact. Nothing here is measured and nothing here is contention-shaped.");
         Report.Blank();
-        Report.Text("columns: replicas, topology, site, region, quePaxaLeaderMs, quePaxaOtherMs, fastQuorumMs, fastShippedMs, classicMs, fast/classic, shipped/quorum");
+        Report.Text("columns: replicas, topology, site, region, quePaxaLeaderMs, quePaxaOtherMs, fastQuorumMs, classicMs, fast/classic");
 
         foreach(int replicaCount in Topologies.ReplicaCounts)
         {
@@ -79,7 +79,7 @@ internal static class Program
             {
                 foreach(ComputedSiteCost cost in QuorumDistance.For(placement))
                 {
-                    Report.Line($"{replicaCount}, {placement.Name}, {cost.Site}, {cost.Region}, {VirtualTimePump.ToMilliseconds(cost.QuePaxaLeaderRoundTrip):F3}, {VirtualTimePump.ToMilliseconds(cost.QuePaxaNonLeaderRoundTrip):F3}, {VirtualTimePump.ToMilliseconds(cost.FastQuorumRoundTrip):F3}, {VirtualTimePump.ToMilliseconds(cost.FastShippedRoundTrip):F3}, {VirtualTimePump.ToMilliseconds(cost.ClassicRoundTrip):F3}, {cost.FastOverClassic:F2}, {cost.ShippedOverQuorum:F2}");
+                    Report.Line($"{replicaCount}, {placement.Name}, {cost.Site}, {cost.Region}, {VirtualTimePump.ToMilliseconds(cost.QuePaxaLeaderRoundTrip):F3}, {VirtualTimePump.ToMilliseconds(cost.QuePaxaNonLeaderRoundTrip):F3}, {VirtualTimePump.ToMilliseconds(cost.FastQuorumRoundTrip):F3}, {VirtualTimePump.ToMilliseconds(cost.ClassicRoundTrip):F3}, {cost.FastOverClassic:F2}");
                 }
             }
         }

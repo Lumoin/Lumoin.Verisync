@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 
 namespace Lumoin.Verisync.Core;
 
@@ -14,7 +15,9 @@ namespace Lumoin.Verisync.Core;
 /// splitmix64 step fed through an inverse cumulative distribution. The walk depends on item bytes only — not
 /// on the reconciliation contract, the checksum key, or call history — so two replicas derive identical
 /// streams for the same item, which is exactly what makes the symbol-wise XOR of two streams the stream of
-/// their symmetric difference.
+/// their symmetric difference. The walk uses only integer arithmetic, conversions between integers and IEEE 754
+/// doubles, and double addition, subtraction, multiplication, division, square root and ceiling, each exact or
+/// correctly rounded, so it gives the same indices on every conforming platform.
 /// </remarks>
 public static class ReconciliationIndexWalk
 {
@@ -49,6 +52,7 @@ public static class ReconciliationIndexWalk
     /// <param name="position">The current walk position.</param>
     /// <returns>The next position, at a strictly greater index.</returns>
     /// <exception cref="OverflowException">Thrown when the next index would exceed <see cref="long.MaxValue"/>.</exception>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static ReconciliationWalkPosition Next(ReconciliationWalkPosition position)
     {
         ulong state = unchecked(position.State + 0x9E3779B97F4A7C15UL);

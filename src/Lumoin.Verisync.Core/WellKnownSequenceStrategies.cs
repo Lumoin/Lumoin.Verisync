@@ -5,6 +5,18 @@ namespace Lumoin.Verisync.Core;
 /// document's replication contract — see <see cref="SequenceCrdtContext{TSequence, TValue, TAnchor}"/> —
 /// so identifiers here are stable, versioned strings that never change meaning once published.
 /// </summary>
+/// <remarks>
+/// <para>
+/// The version in an identifier covers the strategy's semantics and the shape of its serialized state
+/// together: <see cref="RgaState{TValue}"/>, <see cref="OffsetAnchoredSequenceState{TValue}"/>, or
+/// <see cref="RgaRunState{TValue}"/>. Every shape carries 64-bit counters, and a member that reads fewer bits
+/// could not load a document whose counters pass them, so a change to either half is a new identifier. The three strategies
+/// share the counter plane and carry one version.
+/// </para>
+/// <para>
+/// Containers refuse to merge across identifiers, and no conversion between versions is offered.
+/// </para>
+/// </remarks>
 public static class WellKnownSequenceStrategies
 {
     /// <summary>
@@ -12,7 +24,7 @@ public static class WellKnownSequenceStrategies
     /// Lamport-assigned insert identities, and dotted removal — each remove is an event on the shared
     /// counter axis that the stability frontier certifies — with no compaction.
     /// </summary>
-    public const string RgaV2 = "verisync.sequence.rga.v2";
+    public const string RgaV3 = "verisync.sequence.rga.v3";
 
     /// <summary>
     /// The identifier of the checkpoint-offset strategy: edits over an immutable consensus-agreed base
@@ -36,33 +48,34 @@ public static class WellKnownSequenceStrategies
     /// identity — the consensus-agreed frontier the base was materialized at, stamped only by
     /// base-changing compactions. The addressing type is <see cref="OffsetAddress"/>: the structural
     /// <see cref="OffsetAnchor"/> paired with the base generation it was read at, so a base address is
-    /// served exactly by its generation and a stale one fails closed rather than being guessed. The
-    /// strategy identifier does not change — offset.v2 is unreleased, and this is its first shipped shape.
+    /// served exactly by its generation and a stale one fails closed rather than being guessed. Each
+    /// translation entry of the serialized state says whether its target is the consumed element itself or
+    /// the nearest retained position, so a stale address acts on an element only when it still names one.
     /// </remarks>
-    public const string OffsetV2 = "verisync.sequence.offset.v2";
+    public const string OffsetV3 = "verisync.sequence.offset.v3";
 
     /// <summary>
     /// The identifier of the compactable RGA strategy: the same dot-identity anchors, Lamport-assigned
-    /// insert identities, and dotted removal as <see cref="RgaV2"/>, plus ghost-based waterline
+    /// insert identities, and dotted removal as <see cref="RgaV3"/>, plus ghost-based waterline
     /// compaction and a run-length serialized state. A tombstone drops only when its insert and a
     /// remove-dot are both certified at the frontier; a stable tombstone with any retained descendant, or
     /// whose remove is not yet certified, persists as a ghost, and the dots a drop leaves behind are
-    /// served from a translation map. This is a distinct replication contract from <see cref="RgaV2"/>; the
+    /// served from a translation map. This is a distinct replication contract from <see cref="RgaV3"/>; the
     /// two identifiers never mix.
     /// </summary>
-    public const string RgaRleV2 = "verisync.sequence.rga-rle.v2";
+    public const string RgaRleV3 = "verisync.sequence.rga-rle.v3";
 
 
     /// <summary>
     /// Creates the <see cref="Rga{TValue}"/>-backed strategy context.
     /// </summary>
     /// <typeparam name="TValue">The element type.</typeparam>
-    /// <returns>A context carrying <see cref="RgaV2"/> and the RGA operations.</returns>
+    /// <returns>A context carrying <see cref="RgaV3"/> and the RGA operations.</returns>
     public static SequenceCrdtContext<Rga<TValue>, TValue, Dot> CreateRga<TValue>()
     {
         return new SequenceCrdtContext<Rga<TValue>, TValue, Dot>
         {
-            StrategyId = RgaV2,
+            StrategyId = RgaV3,
             Empty = Rga<TValue>.Empty,
             InsertAtHead = static (sequence, value, replica) => sequence.InsertAtHead(value, replica),
             InsertAfter = static (sequence, after, value, replica) => sequence.InsertAfter(after, value, replica),
@@ -78,7 +91,7 @@ public static class WellKnownSequenceStrategies
     /// Creates the compactable RGA strategy context.
     /// </summary>
     /// <typeparam name="TValue">The element type.</typeparam>
-    /// <returns>A context carrying <see cref="RgaRleV2"/>, the RGA operations, and the compaction and anchor-translation delegates.</returns>
+    /// <returns>A context carrying <see cref="RgaRleV3"/>, the RGA operations, and the compaction and anchor-translation delegates.</returns>
     /// <remarks>
     /// The sequence type and the RGA operations are identical to <see cref="CreateRga{TValue}"/>; only the
     /// strategy identifier differs and the compaction seams are wired. Because the two identifiers name
@@ -88,7 +101,7 @@ public static class WellKnownSequenceStrategies
     {
         return new SequenceCrdtContext<Rga<TValue>, TValue, Dot>
         {
-            StrategyId = RgaRleV2,
+            StrategyId = RgaRleV3,
             Empty = Rga<TValue>.Empty,
             InsertAtHead = static (sequence, value, replica) => sequence.InsertAtHead(value, replica),
             InsertAfter = static (sequence, after, value, replica) => sequence.InsertAfter(after, value, replica),
@@ -107,7 +120,7 @@ public static class WellKnownSequenceStrategies
     /// Creates the checkpoint-offset strategy context.
     /// </summary>
     /// <typeparam name="TValue">The element type.</typeparam>
-    /// <returns>A context carrying <see cref="OffsetV2"/>, the offset-anchored operations, and the compaction, anchor-translation, and certification delegates.</returns>
+    /// <returns>A context carrying <see cref="OffsetV3"/>, the offset-anchored operations, and the compaction, anchor-translation, and certification delegates.</returns>
     /// <remarks>
     /// The offset strategy certifies a projection — both removal kinds are dotted events the frontier
     /// certifies — so <see cref="SequenceCrdtContext{TSequence, TValue, TAnchor}.CertifyProjection"/> is
@@ -120,7 +133,7 @@ public static class WellKnownSequenceStrategies
     {
         return new SequenceCrdtContext<OffsetAnchoredSequence<TValue>, TValue, OffsetAddress>
         {
-            StrategyId = OffsetV2,
+            StrategyId = OffsetV3,
             Empty = OffsetAnchoredSequence<TValue>.Empty,
             InsertAtHead = static (sequence, value, replica) => sequence.InsertAtHead(value, replica),
             InsertAfter = static (sequence, after, value, replica) => sequence.InsertAfter(after, value, replica),

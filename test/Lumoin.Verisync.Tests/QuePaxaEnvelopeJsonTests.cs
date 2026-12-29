@@ -33,9 +33,9 @@ namespace Lumoin.Verisync.Tests;
 [TestClass]
 internal sealed class QuePaxaEnvelopeJsonTests
 {
-    private const string EnvelopedRequestTemplate = """{"version":$VERSION,"request":{"step":4,"proposal":{"priority":1,"owner":{"replica":"$REPLICA","lane":0},"value":$VALUE}}}""";
-    private const string RecordTemplate = """{"version":$VERSION,"writer":"$WRITER","configuration":$CONFIGURATION,"value":"v"}""";
-    private const string EnvelopedReplyTemplate = """{"version":7,$RECORDER"reply":{"step":4,"first":{"priority":1,"owner":{"replica":"$REPLICA","lane":0},"value":"v"},"priorAggregate":null}}""";
+    private const string EnvelopedRequestTemplate = """{"version":$VERSION,"request":{"step":4,"proposal":{"priority":1,"owner":{"replica":"$REPLICA","epoch":0,"lane":0},"value":$VALUE}}}""";
+    private const string RecordTemplate = """{"version":$VERSION,"writer":"$WRITER","writerEpoch":0,"writerLane":0,"configuration":$CONFIGURATION,"value":"v"}""";
+    private const string EnvelopedReplyTemplate = """{"version":7,$RECORDER"reply":{"step":4,"first":{"priority":1,"owner":{"replica":"$REPLICA","epoch":0,"lane":0},"value":"v"},"priorAggregate":null}}""";
     private const string RecordLabel = "A versioned value";
     private const string ConfigurationLabel = "A configuration";
     private const string VersionedReplyLabel = "A versioned record reply";
@@ -159,7 +159,7 @@ internal sealed class QuePaxaEnvelopeJsonTests
     public void AMissingEnvelopeFieldIsRefusedByName()
     {
         MessageDeserializationException withoutVersion = Assert.Throws<MessageDeserializationException>(
-            () => DeserializeRequest("""{"request":{"step":4,"proposal":{"priority":1,"owner":{"replica":"0000","lane":0},"value":"v"}}}"""));
+            () => DeserializeRequest("""{"request":{"step":4,"proposal":{"priority":1,"owner":{"replica":"0000","epoch":0,"lane":0},"value":"v"}}}"""));
 
         Assert.Contains("version", withoutVersion.InnerException!.Message);
 
@@ -192,7 +192,7 @@ internal sealed class QuePaxaEnvelopeJsonTests
     [TestMethod]
     public void TheComposedEncodingIsPinned()
     {
-        VersionedValue<string> record = new(new RegisterVersion(9UL), Replica(2), Configuration, "v");
+        VersionedValue<string> record = new(new RegisterVersion(9UL), Replica(2), ProposerEpoch.First, 0, Configuration, "v");
         VersionedRecordRequest<VersionedValue<string>> request = new(
             new RegisterVersion(5UL),
             new RecordRequest<VersionedValue<string>>(Four, new PrioritizedProposal<VersionedValue<string>>(new ProposalKey(ProposalPriority.Lowest, LaneA), record)));
@@ -215,7 +215,7 @@ internal sealed class QuePaxaEnvelopeJsonTests
     [TestMethod]
     public void TheDecidedRecordRoundTripsInsideAProposal()
     {
-        VersionedValue<string> record = new(new RegisterVersion(3UL), Replica(2), Configuration, "v");
+        VersionedValue<string> record = new(new RegisterVersion(3UL), Replica(2), ProposerEpoch.First, 0, Configuration, "v");
         VersionedRecordRequest<VersionedValue<string>> request = new(
             new RegisterVersion(3UL),
             new RecordRequest<VersionedValue<string>>(Four, new PrioritizedProposal<VersionedValue<string>>(new ProposalKey(ProposalPriority.Reserved, LaneA), record)));
@@ -252,19 +252,21 @@ internal sealed class QuePaxaEnvelopeJsonTests
 
         (string Record, string Field, string Label)[] vectors =
         [
-            ($$"""{"writer":"{{WriterHex}}","configuration":{{ConfigurationJson}},"value":"v"}""", "version", RecordLabel),
-            ($$"""{"version":3,"configuration":{{ConfigurationJson}},"value":"v"}""", "writer", RecordLabel),
-            ($$"""{"version":3,"writer":"{{WriterHex}}","value":"v"}""", "configuration", RecordLabel),
-            ($$"""{"version":3,"writer":"{{WriterHex}}","configuration":{{ConfigurationJson}}}""", "value", RecordLabel),
-            ($$"""{"version":3,"writer":"{{WriterHex}}","configuration":{"members":{{members}}},"value":"v"}""", "cluster", ConfigurationLabel),
-            ($$"""{"version":3,"writer":"{{WriterHex}}","configuration":{"cluster":"{{cluster}}"},"value":"v"}""", "members", ConfigurationLabel),
-            ($$"""{"version":3,"writer":"{{WriterHex}}","configuration":{"cluster":"{{cluster}}","members":[{"incarnation":"{{incarnationHex}}"}]},"value":"v"}""", "replica", ConfigurationLabel),
-            ($$"""{"version":3,"writer":"{{WriterHex}}","configuration":{"cluster":"{{cluster}}","members":[{"replica":"{{ReplicaHex}}"}]},"value":"v"}""", "incarnation", ConfigurationLabel),
+            ($$"""{"writer":"{{WriterHex}}","writerEpoch":0,"writerLane":0,"configuration":{{ConfigurationJson}},"value":"v"}""", "version", RecordLabel),
+            ($$"""{"version":3,"writerEpoch":0,"writerLane":0,"configuration":{{ConfigurationJson}},"value":"v"}""", "writer", RecordLabel),
+            ($$"""{"version":3,"writer":"{{WriterHex}}","writerLane":0,"configuration":{{ConfigurationJson}},"value":"v"}""", "writerEpoch", RecordLabel),
+            ($$"""{"version":3,"writer":"{{WriterHex}}","writerEpoch":0,"configuration":{{ConfigurationJson}},"value":"v"}""", "writerLane", RecordLabel),
+            ($$"""{"version":3,"writer":"{{WriterHex}}","writerEpoch":0,"writerLane":0,"value":"v"}""", "configuration", RecordLabel),
+            ($$"""{"version":3,"writer":"{{WriterHex}}","writerEpoch":0,"writerLane":0,"configuration":{{ConfigurationJson}}}""", "value", RecordLabel),
+            ($$"""{"version":3,"writer":"{{WriterHex}}","writerEpoch":0,"writerLane":0,"configuration":{"members":{{members}}},"value":"v"}""", "cluster", ConfigurationLabel),
+            ($$"""{"version":3,"writer":"{{WriterHex}}","writerEpoch":0,"writerLane":0,"configuration":{"cluster":"{{cluster}}"},"value":"v"}""", "members", ConfigurationLabel),
+            ($$"""{"version":3,"writer":"{{WriterHex}}","writerEpoch":0,"writerLane":0,"configuration":{"cluster":"{{cluster}}","members":[{"incarnation":"{{incarnationHex}}"}]},"value":"v"}""", "replica", ConfigurationLabel),
+            ($$"""{"version":3,"writer":"{{WriterHex}}","writerEpoch":0,"writerLane":0,"configuration":{"cluster":"{{cluster}}","members":[{"replica":"{{ReplicaHex}}"}]},"value":"v"}""", "incarnation", ConfigurationLabel),
 
             //A member written as a bare identity is the shape this codec used to carry, and it is malformed
             //input rather than a wrong-kind access: a member names a replica and the store admitted for it,
             //and a payload that states only the first has left the second out.
-            ($$"""{"version":3,"writer":"{{WriterHex}}","configuration":{"cluster":"{{cluster}}","members":["{{ReplicaHex}}"]},"value":"v"}""", "replica", ConfigurationLabel)
+            ($$"""{"version":3,"writer":"{{WriterHex}}","writerEpoch":0,"writerLane":0,"configuration":{"cluster":"{{cluster}}","members":["{{ReplicaHex}}"]},"value":"v"}""", "replica", ConfigurationLabel)
         ];
 
         DeserializeMessageDelegate<VersionedRecordRequest<VersionedValue<string>>> deserialize =
@@ -279,9 +281,85 @@ internal sealed class QuePaxaEnvelopeJsonTests
                     Fill(EnvelopedRequestTemplate, "3", ReplicaHex, record)))));
 
             Assert.IsInstanceOfType<JsonException>(failure.InnerException);
-            Assert.Contains(field, failure.InnerException!.Message);
+            //The name is matched with its quotes, because one field's name is a prefix of another's.
+            Assert.Contains($"'{field}'", failure.InnerException!.Message);
             Assert.Contains(label, failure.InnerException.Message);
         }
+    }
+
+
+    /// <summary>
+    /// The writer's epoch and the owner's epoch cross every enveloped message exactly, at the top of the range
+    /// and one below it, which a reader that parses numbers as doubles cannot tell apart.
+    /// </summary>
+    [TestMethod]
+    public void TheEpochsOfTheOwnerAndOfTheWriterRoundTripExactly()
+    {
+        foreach(ulong value in (ulong[])[1UL, ulong.MaxValue - 1, ulong.MaxValue])
+        {
+            ProposerEpoch epoch = new(value);
+
+            //The owner and the writer carry different epochs, so a reader that crossed the two fields fails.
+            ProposerEpoch writerEpoch = new(value - 1);
+            ProposerLane owner = ProposerLane.For(Replica(1), epoch);
+            VersionedValue<string> record = new(new RegisterVersion(3UL), Replica(2), writerEpoch, 0, Configuration, "v");
+            PrioritizedProposal<VersionedValue<string>> proposal = new(new ProposalKey(ProposalPriority.Reserved, owner), record);
+
+            VersionedRecordRequest<VersionedValue<string>> request = new(new RegisterVersion(3UL), new RecordRequest<VersionedValue<string>>(Four, proposal));
+            VersionedRecordRequest<VersionedValue<string>> decodedRequest = Roundtrip(
+                request,
+                QuePaxaMessageJson.CreateVersionedRequestSerializer(QuePaxaMessageJson.CreateVersionedValueWriter<string>(WriteValue)),
+                QuePaxaMessageJson.CreateVersionedRequestDeserializer(QuePaxaMessageJson.CreateVersionedValueReader<string>(ReadValue)));
+
+            Assert.AreEqual(request, decodedRequest);
+            Assert.AreEqual(epoch, decodedRequest.Request.Proposal.Key.Owner.Epoch);
+            Assert.AreEqual(writerEpoch, decodedRequest.Request.Proposal.Value.WriterEpoch);
+
+            VersionedRecordReply<VersionedValue<string>> reply = new(new RegisterVersion(3UL), Membership.Member(Replica(3)), new RecordReply<VersionedValue<string>>(Four, proposal, proposal));
+            VersionedRecordReply<VersionedValue<string>> decodedReply = Roundtrip(
+                reply,
+                QuePaxaMessageJson.CreateVersionedReplySerializer(QuePaxaMessageJson.CreateVersionedValueWriter<string>(WriteValue)),
+                QuePaxaMessageJson.CreateVersionedReplyDeserializer(QuePaxaMessageJson.CreateVersionedValueReader<string>(ReadValue)));
+
+            Assert.AreEqual(reply, decodedReply);
+        }
+    }
+
+
+    /// <summary>
+    /// The writer's lane crosses the codec as its own field: it differs from the owner's lane here, so a reader
+    /// that took one for the other fails, and a negative lane is refused by the record's own rule.
+    /// </summary>
+    [TestMethod]
+    public void TheWritersLaneCrossesTheCodecAndANegativeOneIsRefused()
+    {
+        SerializeMessageDelegate<VersionedRecordRequest<VersionedValue<string>>> serialize =
+            QuePaxaMessageJson.CreateVersionedRequestSerializer(QuePaxaMessageJson.CreateVersionedValueWriter<string>(WriteValue));
+        DeserializeMessageDelegate<VersionedRecordRequest<VersionedValue<string>>> deserialize =
+            QuePaxaMessageJson.CreateVersionedRequestDeserializer(QuePaxaMessageJson.CreateVersionedValueReader<string>(ReadValue));
+
+        ProposerLane owner = new(Replica(1), ProposerEpoch.First, 2);
+        VersionedValue<string> record = new(new RegisterVersion(3UL), Replica(2), ProposerEpoch.First, int.MaxValue, Configuration, "v");
+        VersionedRecordRequest<VersionedValue<string>> request = new(
+            new RegisterVersion(3UL),
+            new RecordRequest<VersionedValue<string>>(Four, new PrioritizedProposal<VersionedValue<string>>(new ProposalKey(ProposalPriority.Lowest, owner), record)));
+
+        VersionedRecordRequest<VersionedValue<string>> decoded = Roundtrip(request, serialize, deserialize);
+
+        Assert.AreEqual(request, decoded);
+        Assert.AreEqual(int.MaxValue, decoded.Request.Proposal.Value.WriterLane);
+        Assert.AreEqual(2, decoded.Request.Proposal.Key.Owner.Lane);
+
+        string accepted = Fill(EnvelopedRequestTemplate, "9", ReplicaHex, FillRecord(RecordTemplate, "9", WriterHex, ConfigurationJson));
+
+        Assert.AreEqual(0, deserialize(new ReadOnlySequence<byte>(Encoding.UTF8.GetBytes(accepted))).Request.Proposal.Value.WriterLane);
+
+        string negative = accepted.Replace("\"writerLane\":0", "\"writerLane\":-1", StringComparison.Ordinal);
+        MessageDeserializationException failure = Assert.Throws<MessageDeserializationException>(
+            () => deserialize(new ReadOnlySequence<byte>(Encoding.UTF8.GetBytes(negative))));
+
+        Assert.IsInstanceOfType<ArgumentOutOfRangeException>(failure.InnerException!.InnerException);
+        Assert.AreEqual("WriterLane", ((ArgumentOutOfRangeException)failure.InnerException.InnerException!).ParamName);
     }
 
 

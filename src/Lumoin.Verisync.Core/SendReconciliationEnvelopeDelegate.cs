@@ -14,9 +14,17 @@ namespace Lumoin.Verisync.Core;
 /// <param name="cancellationToken">The cancellation token.</param>
 /// <returns>A task that completes once the envelope has been handed to the transport.</returns>
 /// <remarks>
+/// <para>
 /// The session awaits this sink only from its single consumer loop, so every send is serialized by
 /// construction and an implementation needs no write synchronization of its own. Throwing fails closed: the
 /// exception propagates out of <see cref="AntiEntropySession{TElement}.RunAsync"/> and ends the loop, since a
 /// session whose transport has failed cannot keep serving.
+/// </para>
+/// <para>
+/// A transport that limits a message's size throws <see cref="MessageTooLargeException"/> before it writes any
+/// byte, as <see cref="MessageChannelWriter{TMessage}"/> does. The session then sends a smaller part when the
+/// message is a part of a transfer that carries more than one entry. Otherwise it still owes the peer a refusal,
+/// so it calls the sink once more, and reports a <see cref="ReconciliationTransferTooLargeException"/>.
+/// </para>
 /// </remarks>
 public delegate ValueTask SendReconciliationEnvelopeDelegate<TElement>(ReconciliationEnvelope<TElement> envelope, CancellationToken cancellationToken);

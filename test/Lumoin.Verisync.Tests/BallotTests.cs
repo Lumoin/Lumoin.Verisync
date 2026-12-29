@@ -50,10 +50,26 @@ internal sealed class BallotTests
     [TestMethod]
     public void RejectsRoundBelowOne()
     {
-        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => new Ballot(0, R1));
+        ArgumentOutOfRangeException zero = Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => new Ballot(0, R1));
 
         //A negative round, as an overflowed counter would produce, must be rejected at construction.
-        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => new Ballot(-1, R1));
+        ArgumentOutOfRangeException negative = Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => new Ballot(-1, R1));
+
+        Assert.AreEqual("Round", zero.ParamName);
+        Assert.AreEqual("Round", negative.ParamName);
+    }
+
+
+    /// <summary>A copy cannot carry a round the constructor refuses, so the default value is the only zero ballot.</summary>
+    [TestMethod]
+    public void ACopyRejectsRoundBelowOne()
+    {
+        Ballot ballot = new(2, R1);
+
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => ballot with { Round = 0 });
+        Assert.AreEqual(new Ballot(1, R1), ballot with { Round = 1 });
+        Assert.IsTrue(default(Ballot).IsZero);
+        Assert.IsFalse(ballot.IsZero);
     }
 
 

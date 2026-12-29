@@ -93,6 +93,78 @@ internal sealed class AcceptorTests
     }
 
 
+    /// <summary>A second value at the accepted ballot is refused, and a retransmission of the accepted pair succeeds.</summary>
+    [TestMethod]
+    public void AcceptOfADifferentValueAtTheAcceptedBallotIsRejected()
+    {
+        (Acceptor<string> accepted, _) = Acceptor<string>.Initial.Accept(new Ballot(1, R1), "x");
+
+        (Acceptor<string> afterOther, bool otherAccepted) = accepted.Accept(new Ballot(1, R1), "y");
+
+        Assert.IsFalse(otherAccepted);
+        Assert.AreEqual("x", afterOther.AcceptedValue);
+
+        (Acceptor<string> afterRetry, bool retryAccepted) = accepted.Accept(new Ballot(1, R1), "x");
+
+        Assert.IsTrue(retryAccepted);
+        Assert.AreEqual("x", afterRetry.AcceptedValue);
+        Assert.AreEqual(new Ballot(1, R1), afterRetry.AcceptedBallot);
+    }
+
+
+    /// <summary>
+    /// The accepted pair is confirmed under a later promise and changes nothing, while a pair the acceptor never
+    /// took is refused there.
+    /// </summary>
+    [TestMethod]
+    public void ARetryOfTheAcceptedPairSucceedsUnderALaterPromise()
+    {
+        (Acceptor<string> accepted, _) = Acceptor<string>.Initial.Accept(new Ballot(2, R1), "x");
+        (Acceptor<string> promised, _) = accepted.Prepare(new Ballot(3, R1));
+
+        (Acceptor<string> afterRetry, bool retryAccepted) = promised.Accept(new Ballot(2, R1), "x");
+
+        Assert.IsTrue(retryAccepted);
+        Assert.AreSame(promised, afterRetry);
+        Assert.AreEqual(new Ballot(3, R1), afterRetry.Promise);
+
+        (Acceptor<string> afterOther, bool otherAccepted) = promised.Accept(new Ballot(2, R1), "y");
+
+        Assert.IsFalse(otherAccepted);
+        Assert.AreSame(promised, afterOther);
+    }
+
+
+    /// <summary>The zero ballot is refused by an acceptor that has promised nothing, and round one is promised.</summary>
+    [TestMethod]
+    public void PrepareOfTheZeroBallotIsRejected()
+    {
+        (Acceptor<string> after, PrepareResponse<string> refused) = Acceptor<string>.Initial.Prepare(default);
+
+        Assert.IsFalse(refused.Promised);
+        Assert.AreSame(Acceptor<string>.Initial, after);
+
+        (_, PrepareResponse<string> promised) = Acceptor<string>.Initial.Prepare(new Ballot(1, default));
+
+        Assert.IsTrue(promised.Promised);
+    }
+
+
+    /// <summary>The zero ballot is refused by an acceptor that has promised nothing, and round one is accepted.</summary>
+    [TestMethod]
+    public void AcceptOfTheZeroBallotIsRejected()
+    {
+        (Acceptor<string> after, bool refused) = Acceptor<string>.Initial.Accept(default, "x");
+
+        Assert.IsFalse(refused);
+        Assert.AreSame(Acceptor<string>.Initial, after);
+
+        (_, bool accepted) = Acceptor<string>.Initial.Accept(new Ballot(1, default), "x");
+
+        Assert.IsTrue(accepted);
+    }
+
+
     private static ReplicaId Replica(byte id)
     {
         Span<byte> buffer = stackalloc byte[ReplicaId.Size];

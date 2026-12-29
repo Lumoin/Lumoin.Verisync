@@ -18,6 +18,11 @@
     <EnableSerializationBan>false</EnableSerializationBan>
   </PropertyGroup>
 
+  <!-- The banlist for tests alone, beside the repository-wide lists wired in Directory.Build.props. -->
+  <ItemGroup>
+    <AdditionalFiles Include="BannedSymbols.Tests.txt" />
+  </ItemGroup>
+
   <ItemGroup>
     <PackageReference Include="CsCheck" />
     <PackageReference Include="LiquidTestReports.Markdown" />

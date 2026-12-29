@@ -376,12 +376,253 @@ internal sealed class DottedReconciliationProjectionTests
     }
 
 
+    /// <summary>A refused rent while growing the scratch propagates, and the scratch already held is returned exactly once.</summary>
+    [TestMethod]
+    public void ARefusedGrowthRentReturnsEveryOwnerExactlyOnce()
+    {
+        //The value makes the frame longer than the header-only scratch, so the second rent is the growth.
+        DottedVersionVectorSetState<string> state = DottedVersionVectorSet<string>.Empty.Add(R1, "alpha").ToState();
+        using DisposalCountingPool pool = new(refusedRent: 2);
+
+        InvalidOperationException refusal = Assert.ThrowsExactly<InvalidOperationException>(
+            () => new DottedReconciliationProjection<string>(state, ContentHashContract, Sha256Digest, CanonicalizeUtf8, pool));
+
+        Assert.AreSame(pool.Refusal, refusal);
+        Assert.AreSequenceEqual([1], pool.Owners.Select(owner => owner.Disposals).ToArray());
+    }
+
+
+    /// <summary>
+    /// The frame an entry is digested over carries its counter as eight little-endian bytes, whole above 2^32, and
+    /// the item stays the contract's width at every counter.
+    /// </summary>
+    [TestMethod]
+    public void TheFrameCarriesTheWholeCounterInEightLittleEndianBytes()
+    {
+        const long counter = 0x0102030405060708;
+        List<byte[]> frames = [];
+        ComputeDigestDelegate recording = frame =>
+        {
+            frames.Add(frame.ToArray());
+
+            return SHA256.HashData(frame.Span);
+        };
+
+        DottedReconciliationProjection<string> projection = new(StateAt(counter), ContentHashContract, recording, CanonicalizeUtf8, BaseMemoryPool.Shared);
+
+        byte[] expected = [.. R1.AsSpan(), 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, (byte)'v'];
+        Assert.AreSequenceEqual(expected, Assert.ContainsSingle(frames));
+        Assert.HasCount(ContentHashContract.ItemWidth, projection.Items[0]);
+        Assert.IsTrue(projection.TryResolve(projection.Items[0], out DottedEntry<string>? entry));
+        Assert.AreEqual(counter, entry?.Counter);
+
+        //Counters that share their low 32 bits project to different items, and the top of the range projects.
+        ReadOnlyMemory<byte> one = ItemFor(ProjectionAt(1), R1, 1, "v");
+        ReadOnlyMemory<byte> alias = ItemFor(ProjectionAt((1L << 32) + 1), R1, (1L << 32) + 1, "v");
+        ReadOnlyMemory<byte> last = ItemFor(ProjectionAt(long.MaxValue), R1, long.MaxValue, "v");
+        Assert.IsFalse(one.Span.SequenceEqual(alias.Span));
+        Assert.HasCount(ContentHashContract.ItemWidth, last);
+
+        static DottedReconciliationProjection<string> ProjectionAt(long at)
+        {
+            return new DottedReconciliationProjection<string>(StateAt(at), ContentHashContract, Sha256Digest, CanonicalizeUtf8, BaseMemoryPool.Shared);
+        }
+
+        static DottedVersionVectorSetState<string> StateAt(long at)
+        {
+            return new DottedVersionVectorSetState<string>(new VectorClockState([new ReplicaCounterEntry(Bytes(R1), at)]), [new DottedEntry<string>(Bytes(R1), at, "v")]);
+        }
+    }
+
+
+    /// <summary>
+    /// The item computed for one entry is the item the projection produced for it, and it resolves to that entry,
+    /// over values shorter and longer than the scratch held when the entry is framed.
+    /// </summary>
+    [TestMethod]
+    public void AComputedItemEqualsTheProjectionsItemAndResolvesToItsEntry()
+    {
+        DottedVersionVectorSetState<string> state = DottedVersionVectorSet<string>.Empty
+            .Add(R1, "")
+            .Add(R1, "alpha")
+            .Add(R2, new string('x', 1000))
+            .Add(R3, "delta")
+            .ToState();
+        DottedReconciliationProjection<string> projection = new(state, ContentHashContract, Sha256Digest, CanonicalizeUtf8, BaseMemoryPool.Shared);
+
+        Assert.HasCount(4, projection.Items);
+        for(int i = 0; i < state.Entries.Length; i++)
+        {
+            ReadOnlyMemory<byte> item = DottedReconciliationProjection<string>.ComputeItem(state.Entries[i], ContentHashContract, Sha256Digest, CanonicalizeUtf8, BaseMemoryPool.Shared);
+
+            Assert.AreSequenceEqual(projection.Items[i].ToArray(), item.ToArray());
+            Assert.IsTrue(projection.TryResolve(item, out DottedEntry<string>? entry));
+            Assert.AreSame(state.Entries[i], entry);
+        }
+    }
+
+
+    /// <summary>A computed item is an owned copy, so reusing the digest's buffer does not change it.</summary>
+    [TestMethod]
+    public void AComputedItemIsNotAViewOverTheDigestBuffer()
+    {
+        byte[] reused = new byte[ContentHashContract.ItemWidth];
+        Array.Fill(reused, (byte)0x5A);
+        byte[] expected = [.. reused];
+
+        ReadOnlyMemory<byte> item = DottedReconciliationProjection<string>.ComputeItem(Entry(1), ContentHashContract, _ => reused, CanonicalizeUtf8, BaseMemoryPool.Shared);
+        Array.Clear(reused);
+
+        Assert.AreSequenceEqual(expected, item.ToArray());
+    }
+
+
+    /// <summary>Every null dependency of a computed item is refused by the name of its parameter.</summary>
+    [TestMethod]
+    public void AComputedItemRefusesNullDependencies()
+    {
+        DottedEntry<string> entry = Entry(1);
+
+        Assert.AreEqual("contract", Assert.ThrowsExactly<ArgumentNullException>(() => DottedReconciliationProjection<string>.ComputeItem(entry, null!, Sha256Digest, CanonicalizeUtf8, BaseMemoryPool.Shared)).ParamName);
+        Assert.AreEqual("computeDigest", Assert.ThrowsExactly<ArgumentNullException>(() => DottedReconciliationProjection<string>.ComputeItem(entry, ContentHashContract, null!, CanonicalizeUtf8, BaseMemoryPool.Shared)).ParamName);
+        Assert.AreEqual("canonicalizeValue", Assert.ThrowsExactly<ArgumentNullException>(() => DottedReconciliationProjection<string>.ComputeItem(entry, ContentHashContract, Sha256Digest, null!, BaseMemoryPool.Shared)).ParamName);
+        Assert.AreEqual("pool", Assert.ThrowsExactly<ArgumentNullException>(() => DottedReconciliationProjection<string>.ComputeItem(entry, ContentHashContract, Sha256Digest, CanonicalizeUtf8, null!)).ParamName);
+    }
+
+
+    /// <summary>A computed item refuses a contract whose items are not digests, although the digest has the contract's width.</summary>
+    [TestMethod]
+    public void AComputedItemRefusesAStructuralContract()
+    {
+        ReconciliationContract structural = new(ReconciliationItemDomain.Structural, 32, 8, ReconciliationContract.WellKnownChecksumKeyLow, ReconciliationContract.WellKnownChecksumKeyHigh);
+
+        ArgumentException refusal = Assert.ThrowsExactly<ArgumentException>(
+            () => DottedReconciliationProjection<string>.ComputeItem(Entry(1), structural, Sha256Digest, CanonicalizeUtf8, BaseMemoryPool.Shared));
+
+        Assert.AreEqual("contract", refusal.ParamName);
+    }
+
+
+    /// <summary>A computed item refuses a null entry with the exception type the constructor refuses it with.</summary>
+    [TestMethod]
+    public void AComputedItemRefusesANullEntry()
+    {
+        AssertEntryRefused(null!, "must be present");
+    }
+
+
+    /// <summary>A computed item refuses an entry whose replica is a default array.</summary>
+    [TestMethod]
+    public void AComputedItemRefusesADefaultReplica()
+    {
+        AssertEntryRefused(new DottedEntry<string>(default, 1, "alpha"), "must be present");
+    }
+
+
+    /// <summary>A computed item refuses a replica one byte shorter or longer than an identifier.</summary>
+    /// <param name="length">The replica's length in bytes.</param>
+    [TestMethod]
+    [DataRow(ReplicaId.Size - 1)]
+    [DataRow(ReplicaId.Size + 1)]
+    public void AComputedItemRefusesAReplicaOfTheWrongWidth(int length)
+    {
+        AssertEntryRefused(new DottedEntry<string>([.. Enumerable.Repeat((byte)0x01, length)], 1, "alpha"), "must be present");
+    }
+
+
+    /// <summary>A computed item refuses a counter below one.</summary>
+    [TestMethod]
+    public void AComputedItemRefusesACounterBelowOne()
+    {
+        AssertEntryRefused(Entry(0), "counter must be at least one; got 0");
+    }
+
+
+    /// <summary>A computed item refuses a digest narrower or wider than the contract's item width.</summary>
+    /// <param name="width">The digest's width in bytes.</param>
+    [TestMethod]
+    [DataRow(31)]
+    [DataRow(33)]
+    public void AComputedItemRefusesADigestOfTheWrongWidth(int width)
+    {
+        ArgumentException refusal = Assert.ThrowsExactly<ArgumentException>(
+            () => DottedReconciliationProjection<string>.ComputeItem(Entry(1), ContentHashContract, _ => new byte[width], CanonicalizeUtf8, BaseMemoryPool.Shared));
+
+        Assert.AreEqual("computeDigest", refusal.ParamName);
+    }
+
+
+    /// <summary>Every scratch rental of a computed item is returned once, after a success and after a throw before and after the scratch grew.</summary>
+    [TestMethod]
+    public void AComputedItemReturnsEveryRentalOnEveryPath()
+    {
+        using DisposalCountingPool succeeding = new(refusedRent: 0);
+        _ = DottedReconciliationProjection<string>.ComputeItem(Entry(1), ContentHashContract, Sha256Digest, CanonicalizeUtf8, succeeding);
+        Assert.AreSequenceEqual([1, 1], succeeding.Owners.Select(owner => owner.Disposals).ToArray());
+
+        using DisposalCountingPool refusedEntry = new(refusedRent: 0);
+        _ = Assert.ThrowsExactly<ArgumentException>(() => DottedReconciliationProjection<string>.ComputeItem(Entry(0), ContentHashContract, Sha256Digest, CanonicalizeUtf8, refusedEntry));
+        Assert.AreSequenceEqual([1], refusedEntry.Owners.Select(owner => owner.Disposals).ToArray());
+
+        using DisposalCountingPool refusedDigest = new(refusedRent: 0);
+        _ = Assert.ThrowsExactly<ArgumentException>(() => DottedReconciliationProjection<string>.ComputeItem(Entry(1), ContentHashContract, _ => new byte[16], CanonicalizeUtf8, refusedDigest));
+        Assert.AreSequenceEqual([1, 1], refusedDigest.Owners.Select(owner => owner.Disposals).ToArray());
+
+        using DisposalCountingPool refusedGrowth = new(refusedRent: 2);
+        InvalidOperationException refusal = Assert.ThrowsExactly<InvalidOperationException>(() => DottedReconciliationProjection<string>.ComputeItem(Entry(1), ContentHashContract, Sha256Digest, CanonicalizeUtf8, refusedGrowth));
+        Assert.AreSame(refusedGrowth.Refusal, refusal);
+        Assert.AreSequenceEqual([1], refusedGrowth.Owners.Select(owner => owner.Disposals).ToArray());
+    }
+
+
+    /// <summary>The constructor keeps one scratch across its entries and rents again only for a frame that does not fit.</summary>
+    [TestMethod]
+    public void TheConstructorReusesOneScratchAcrossEntries()
+    {
+        DottedVersionVectorSetState<string> state = DottedVersionVectorSet<string>.Empty
+            .Add(R1, "longest")
+            .Add(R2, "short")
+            .Add(R3, "a")
+            .ToState();
+        using DisposalCountingPool pool = new(refusedRent: 0);
+
+        DottedReconciliationProjection<string> projection = new(state, ContentHashContract, Sha256Digest, CanonicalizeUtf8, pool);
+
+        //One header-sized rental and one growth for the first entry; the two shorter frames fit the grown scratch.
+        Assert.AreEqual("longest", state.Entries[0].Value);
+        Assert.AreEqual(3, projection.Count);
+        Assert.AreSequenceEqual([1, 1], pool.Owners.Select(owner => owner.Disposals).ToArray());
+    }
+
+
+    /// <summary>Asserts that a computed item refuses an entry against the entry parameter with the given words.</summary>
+    /// <param name="entry">The entry to refuse.</param>
+    /// <param name="words">The words only the expected rule produces.</param>
+    private static void AssertEntryRefused(DottedEntry<string> entry, string words)
+    {
+        ArgumentException refusal = Assert.ThrowsExactly<ArgumentException>(
+            () => DottedReconciliationProjection<string>.ComputeItem(entry, ContentHashContract, Sha256Digest, CanonicalizeUtf8, BaseMemoryPool.Shared));
+
+        Assert.AreEqual("entry", refusal.ParamName);
+        Assert.Contains(words, refusal.Message);
+    }
+
+
+    /// <summary>Creates an entry of the first replica at a counter, with a value whose frame outgrows the header scratch.</summary>
+    /// <param name="counter">The entry's counter.</param>
+    /// <returns>The entry.</returns>
+    private static DottedEntry<string> Entry(long counter)
+    {
+        return new DottedEntry<string>(Bytes(R1), counter, "alpha");
+    }
+
+
     /// <summary>
     /// Resolves the projection's item for the given dot and value by framing the same pinned layout the
     /// projection commits to — replica(32) || counterU64LE(8) || UTF-8 value — and SHA-256-ing it, then
     /// confirming the projection produced exactly that item and resolves it back to the matching entry.
     /// </summary>
-    private static ReadOnlyMemory<byte> ItemFor(DottedReconciliationProjection<string> projection, ReplicaId replica, int counter, string value)
+    private static ReadOnlyMemory<byte> ItemFor(DottedReconciliationProjection<string> projection, ReplicaId replica, long counter, string value)
     {
         byte[] valueBytes = Encoding.UTF8.GetBytes(value);
         byte[] frame = new byte[ReplicaId.Size + sizeof(ulong) + valueBytes.Length];
@@ -436,4 +677,64 @@ internal sealed class DottedReconciliationProjectionTests
     }
 
 
+    /// <summary>A pool that refuses one selected rent and counts every disposal of each owner it handed out.</summary>
+    /// <param name="refusedRent">The one-based rent call number to refuse.</param>
+    private sealed class DisposalCountingPool(int refusedRent): MemoryPool<byte>
+    {
+        private int rentCalls;
+
+
+        /// <summary>The exception the refused rent threw.</summary>
+        public InvalidOperationException Refusal { get; } = new("The rental cannot be made.");
+
+        /// <summary>The owners handed out, in rent order.</summary>
+        public List<CountingOwner> Owners { get; } = [];
+
+        /// <inheritdoc/>
+        public override int MaxBufferSize => int.MaxValue;
+
+
+        /// <inheritdoc/>
+        public override IMemoryOwner<byte> Rent(int minBufferSize = -1)
+        {
+            rentCalls++;
+            if(rentCalls == refusedRent)
+            {
+                throw Refusal;
+            }
+
+            CountingOwner owner = new(minBufferSize);
+            Owners.Add(owner);
+
+            return owner;
+        }
+
+
+        /// <inheritdoc/>
+        protected override void Dispose(bool disposing)
+        {
+        }
+    }
+
+
+    /// <summary>An owner of an exactly sized buffer that counts every call to its disposal.</summary>
+    /// <param name="length">The buffer length.</param>
+    private sealed class CountingOwner(int length): IMemoryOwner<byte>
+    {
+        private readonly byte[] buffer = new byte[length];
+
+
+        /// <summary>How many times this owner has been disposed.</summary>
+        public int Disposals { get; private set; }
+
+        /// <inheritdoc/>
+        public Memory<byte> Memory => buffer;
+
+
+        /// <inheritdoc/>
+        public void Dispose()
+        {
+            Disposals++;
+        }
+    }
 }

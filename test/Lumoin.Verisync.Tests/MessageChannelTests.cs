@@ -1,3 +1,4 @@
+using Lumoin.Base;
 using Lumoin.Verisync.Core;
 using System.Buffers;
 using System.IO.Pipelines;
@@ -21,7 +22,7 @@ internal sealed class MessageChannelTests
     public async Task RoundTripsFramedMessagesOverInMemoryPipe()
     {
         Pipe pipe = new();
-        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8);
+        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8, BaseMemoryPool.Shared);
         MessageChannelReader<string> reader = new(pipe.Reader, DeserializeUtf8);
 
         await writer.WriteAsync("alpha", TestContext.CancellationToken).ConfigureAwait(false);
@@ -40,7 +41,7 @@ internal sealed class MessageChannelTests
     public async Task EmptyChannelYieldsNoMessages()
     {
         Pipe pipe = new();
-        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8);
+        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8, BaseMemoryPool.Shared);
         MessageChannelReader<string> reader = new(pipe.Reader, DeserializeUtf8);
 
         await writer.CompleteAsync().ConfigureAwait(false);
@@ -58,7 +59,7 @@ internal sealed class MessageChannelTests
         //MoveNextAsync completes false and neither buffered frame is delivered. A consumer that wants the
         //buffered tail does not cancel.
         Pipe pipe = new();
-        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8);
+        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8, BaseMemoryPool.Shared);
         MessageChannelReader<string> reader = new(pipe.Reader, DeserializeUtf8);
 
         await writer.WriteAsync("alpha", TestContext.CancellationToken).ConfigureAwait(false);
@@ -69,10 +70,10 @@ internal sealed class MessageChannelTests
         IAsyncEnumerator<string> messages = reader.ReadAllAsync(TestContext.CancellationToken).GetAsyncEnumerator(TestContext.CancellationToken);
 
         Assert.IsFalse(
-            await messages.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10), TestContext.CancellationToken).ConfigureAwait(false),
+            await messages.MoveNextAsync().AsTask().WaitAsync(TestContext.CancellationToken).ConfigureAwait(false),
             "A canceled read delivered a buffered frame instead of ending the enumeration.");
 
-        await messages.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10), TestContext.CancellationToken).ConfigureAwait(false);
+        await messages.DisposeAsync().AsTask().WaitAsync(TestContext.CancellationToken).ConfigureAwait(false);
     }
 
 
@@ -84,7 +85,7 @@ internal sealed class MessageChannelTests
         //so the frames in hand are yielded first and the enumeration ends only at that next read. A consumer
         //that must observe nothing further stops enumerating rather than relying on the cancel.
         Pipe pipe = new();
-        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8);
+        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8, BaseMemoryPool.Shared);
         MessageChannelReader<string> reader = new(pipe.Reader, DeserializeUtf8);
 
         await writer.WriteAsync("alpha", TestContext.CancellationToken).ConfigureAwait(false);
@@ -93,26 +94,29 @@ internal sealed class MessageChannelTests
 
         IAsyncEnumerator<string> messages = reader.ReadAllAsync(TestContext.CancellationToken).GetAsyncEnumerator(TestContext.CancellationToken);
 
-        Assert.IsTrue(await messages.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10), TestContext.CancellationToken).ConfigureAwait(false));
+        Assert.IsTrue(await messages.MoveNextAsync().AsTask().WaitAsync(TestContext.CancellationToken).ConfigureAwait(false));
         Assert.AreEqual("alpha", messages.Current);
 
         reader.CancelPendingRead();
 
         Assert.IsTrue(
-            await messages.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10), TestContext.CancellationToken).ConfigureAwait(false),
+            await messages.MoveNextAsync().AsTask().WaitAsync(TestContext.CancellationToken).ConfigureAwait(false),
             "The cancel dropped a frame the read had already taken into hand.");
         Assert.AreEqual("beta", messages.Current);
 
         Assert.IsTrue(
-            await messages.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10), TestContext.CancellationToken).ConfigureAwait(false),
+            await messages.MoveNextAsync().AsTask().WaitAsync(TestContext.CancellationToken).ConfigureAwait(false),
             "The cancel dropped a frame the read had already taken into hand.");
         Assert.AreEqual("gamma", messages.Current);
 
+        //A frame waits behind the cancel, so a read that ignored it would deliver this one.
+        await writer.WriteAsync("delta", TestContext.CancellationToken).ConfigureAwait(false);
+
         Assert.IsFalse(
-            await messages.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10), TestContext.CancellationToken).ConfigureAwait(false),
+            await messages.MoveNextAsync().AsTask().WaitAsync(TestContext.CancellationToken).ConfigureAwait(false),
             "The buffer in hand was exhausted, so the next read had to be the canceled one that ends the enumeration.");
 
-        await messages.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10), TestContext.CancellationToken).ConfigureAwait(false);
+        await messages.DisposeAsync().AsTask().WaitAsync(TestContext.CancellationToken).ConfigureAwait(false);
     }
 
 
@@ -122,7 +126,7 @@ internal sealed class MessageChannelTests
         //A teardown cancels every reader it holds without asking whether that reader's stream already ended,
         //so a cancel on a finished enumeration must be a no-op rather than a fault.
         Pipe pipe = new();
-        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8);
+        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8, BaseMemoryPool.Shared);
         MessageChannelReader<string> reader = new(pipe.Reader, DeserializeUtf8);
 
         await writer.WriteAsync("alpha", TestContext.CancellationToken).ConfigureAwait(false);
@@ -130,13 +134,13 @@ internal sealed class MessageChannelTests
 
         IAsyncEnumerator<string> messages = reader.ReadAllAsync(TestContext.CancellationToken).GetAsyncEnumerator(TestContext.CancellationToken);
 
-        Assert.IsTrue(await messages.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10), TestContext.CancellationToken).ConfigureAwait(false));
+        Assert.IsTrue(await messages.MoveNextAsync().AsTask().WaitAsync(TestContext.CancellationToken).ConfigureAwait(false));
         Assert.AreEqual("alpha", messages.Current);
-        Assert.IsFalse(await messages.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10), TestContext.CancellationToken).ConfigureAwait(false));
+        Assert.IsFalse(await messages.MoveNextAsync().AsTask().WaitAsync(TestContext.CancellationToken).ConfigureAwait(false));
 
         reader.CancelPendingRead();
 
-        await messages.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10), TestContext.CancellationToken).ConfigureAwait(false);
+        await messages.DisposeAsync().AsTask().WaitAsync(TestContext.CancellationToken).ConfigureAwait(false);
     }
 
 
@@ -145,8 +149,9 @@ internal sealed class MessageChannelTests
     {
         Pipe pipe = new();
 
-        Assert.ThrowsExactly<ArgumentNullException>(() => new MessageChannelWriter<string>(null!, SerializeUtf8));
-        Assert.ThrowsExactly<ArgumentNullException>(() => new MessageChannelWriter<string>(pipe.Writer, null!));
+        Assert.ThrowsExactly<ArgumentNullException>(() => new MessageChannelWriter<string>(null!, SerializeUtf8, BaseMemoryPool.Shared));
+        Assert.ThrowsExactly<ArgumentNullException>(() => new MessageChannelWriter<string>(pipe.Writer, null!, BaseMemoryPool.Shared));
+        Assert.ThrowsExactly<ArgumentNullException>(() => new MessageChannelWriter<string>(pipe.Writer, SerializeUtf8, null!));
         Assert.ThrowsExactly<ArgumentNullException>(() => new MessageChannelReader<string>(null!, DeserializeUtf8));
         Assert.ThrowsExactly<ArgumentNullException>(() => new MessageChannelReader<string>(pipe.Reader, null!));
     }
@@ -157,7 +162,7 @@ internal sealed class MessageChannelTests
     {
         Pipe pipe = new();
 
-        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => new MessageChannelWriter<string>(pipe.Writer, SerializeUtf8, 0));
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => new MessageChannelWriter<string>(pipe.Writer, SerializeUtf8, BaseMemoryPool.Shared, 0));
         Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => new MessageChannelReader<string>(pipe.Reader, DeserializeUtf8, 0));
     }
 
@@ -174,8 +179,10 @@ internal sealed class MessageChannelTests
         header.Span.Fill(0xFF);
         pipe.Writer.Advance(4);
         await pipe.Writer.FlushAsync(TestContext.CancellationToken).ConfigureAwait(false);
+        await pipe.Writer.CompleteAsync().ConfigureAwait(false);
 
-        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => ReadAll(reader)).ConfigureAwait(false);
+        PeerProtocolException exception = await Assert.ThrowsExactlyAsync<PeerProtocolException>(() => ReadAll(reader)).ConfigureAwait(false);
+        Assert.AreEqual(PeerProtocolViolation.FrameTooLong, exception.Violation);
     }
 
 
@@ -183,12 +190,14 @@ internal sealed class MessageChannelTests
     public async Task FrameAboveTheConfiguredMaximumIsRejected()
     {
         Pipe pipe = new();
-        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8);
+        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8, BaseMemoryPool.Shared);
         MessageChannelReader<string> reader = new(pipe.Reader, DeserializeUtf8, maxFrameLength: 8);
 
         await writer.WriteAsync("nine bytes", TestContext.CancellationToken).ConfigureAwait(false);
+        await writer.CompleteAsync().ConfigureAwait(false);
 
-        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => ReadAll(reader)).ConfigureAwait(false);
+        PeerProtocolException exception = await Assert.ThrowsExactlyAsync<PeerProtocolException>(() => ReadAll(reader)).ConfigureAwait(false);
+        Assert.AreEqual(PeerProtocolViolation.FrameTooLong, exception.Violation);
     }
 
 
@@ -197,10 +206,125 @@ internal sealed class MessageChannelTests
     {
         //Failing locally is friendlier than having a compliant peer kill the connection on receipt.
         Pipe pipe = new();
-        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8, maxFrameLength: 4);
+        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8, BaseMemoryPool.Shared, maxFrameLength: 4);
 
-        await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+        MessageTooLargeException exception = await Assert.ThrowsExactlyAsync<MessageTooLargeException>(
             async () => await writer.WriteAsync("alpha", TestContext.CancellationToken).ConfigureAwait(false)).ConfigureAwait(false);
+        Assert.AreEqual(5, exception.Length);
+        Assert.AreEqual(4, exception.MaxFrameLength);
+
+        //Nothing of the refused message reached the pipe, so the writer still carries the next one.
+        await writer.WriteAsync("beta", TestContext.CancellationToken).ConfigureAwait(false);
+        await writer.CompleteAsync().ConfigureAwait(false);
+
+        List<string> received = await ReadAll(new MessageChannelReader<string>(pipe.Reader, DeserializeUtf8)).ConfigureAwait(false);
+        Assert.HasCount(1, received);
+        Assert.AreEqual("beta", received[0]);
+    }
+
+
+    /// <summary>
+    /// A write cancelled while its flush is parked ends the channel: the next write is refused with the first
+    /// failure and puts nothing on the pipe, and the reader never sees a clean end.
+    /// </summary>
+    [TestMethod]
+    public async Task AWriteCancelledMidFlushFaultsTheWriter()
+    {
+        Pipe pipe = new(new PipeOptions(pauseWriterThreshold: 16, resumeWriterThreshold: 8));
+        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8, BaseMemoryPool.Shared);
+        using CancellationTokenSource cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+
+        Task<FlushResult> parked = writer.WriteAsync(new string('x', 32), cancellation.Token).AsTask();
+        Assert.IsFalse(parked.IsCompleted, "The flush had to park for the cancel to land inside it.");
+
+        await cancellation.CancelAsync().ConfigureAwait(false);
+        OperationCanceledException first = await Assert.ThrowsAsync<OperationCanceledException>(() => parked).ConfigureAwait(false);
+
+        Task<FlushResult> second = writer.WriteAsync("beta", TestContext.CancellationToken).AsTask();
+        Assert.IsTrue(second.IsCompleted, "A write on a faulted writer must not reach the pipe, which is still full.");
+        MessageChannelFaultedException refused = await Assert.ThrowsExactlyAsync<MessageChannelFaultedException>(() => second).ConfigureAwait(false);
+        Assert.IsInstanceOfType<OperationCanceledException>(refused.InnerException);
+        Assert.AreEqual(first.Message, refused.InnerException.Message);
+
+        Assert.IsTrue(pipe.Reader.TryRead(out ReadResult buffered));
+        Assert.AreEqual(4 + 32, buffered.Buffer.Length, "The refused write put bytes on the pipe.");
+        pipe.Reader.AdvanceTo(buffered.Buffer.End);
+
+        await writer.CompleteAsync().ConfigureAwait(false);
+        await Assert.ThrowsAsync<OperationCanceledException>(async () => await pipe.Reader.ReadAsync(TestContext.CancellationToken).ConfigureAwait(false)).ConfigureAwait(false);
+    }
+
+
+    /// <summary>
+    /// A write that starts while another is parked in its flush is refused and puts nothing on the pipe. The first
+    /// write finishes and the writer carries the next one, so the refusal is not a fault.
+    /// </summary>
+    [TestMethod]
+    public async Task AWriteStartedDuringAnotherIsRefusedAndLeavesTheWriterUsable()
+    {
+        Pipe pipe = new(new PipeOptions(pauseWriterThreshold: 16, resumeWriterThreshold: 8));
+        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8, BaseMemoryPool.Shared);
+
+        Task<FlushResult> parked = writer.WriteAsync(new string('x', 32), TestContext.CancellationToken).AsTask();
+        Assert.IsFalse(parked.IsCompleted, "The flush had to park for a second write to start during it.");
+
+        Task<FlushResult> second = writer.WriteAsync("beta", TestContext.CancellationToken).AsTask();
+        Assert.IsTrue(second.IsCompleted, "A write started during another was queued instead of refused.");
+        InvalidOperationException refused = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => second).ConfigureAwait(false);
+        Assert.Contains("Another write is in progress", refused.Message);
+
+        ReadResult buffered = await pipe.Reader.ReadAsync(TestContext.CancellationToken).ConfigureAwait(false);
+        Assert.AreEqual(4 + 32, buffered.Buffer.Length, "The refused write put bytes on the pipe.");
+        pipe.Reader.AdvanceTo(buffered.Buffer.End);
+
+        FlushResult first = await parked.WaitAsync(TestContext.CancellationToken).ConfigureAwait(false);
+        Assert.IsFalse(first.IsCanceled);
+
+        await writer.WriteAsync("gamma", TestContext.CancellationToken).ConfigureAwait(false);
+        await writer.CompleteAsync().ConfigureAwait(false);
+        List<string> received = await ReadAll(new MessageChannelReader<string>(pipe.Reader, DeserializeUtf8)).ConfigureAwait(false);
+
+        Assert.AreSequenceEqual(["gamma"], received);
+    }
+
+
+    /// <summary>
+    /// A flush cancelled through the pipe itself throws, so a caller that ignores the flush result cannot count the
+    /// frame as sent, and it ends the channel as well.
+    /// </summary>
+    [TestMethod]
+    public async Task AFlushCancelledThroughThePipeFaultsTheWriter()
+    {
+        Pipe pipe = new(new PipeOptions(pauseWriterThreshold: 16, resumeWriterThreshold: 8));
+        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8, BaseMemoryPool.Shared);
+
+        Task<FlushResult> parked = writer.WriteAsync(new string('x', 32), TestContext.CancellationToken).AsTask();
+        pipe.Writer.CancelPendingFlush();
+
+        OperationCanceledException cancelled = await Assert.ThrowsAsync<OperationCanceledException>(() => parked, "A write whose flush was cancelled returned as if its frame had been sent.").ConfigureAwait(false);
+        Task<FlushResult> second = writer.WriteAsync("beta", TestContext.CancellationToken).AsTask();
+        Assert.IsTrue(second.IsCompleted, "A write on a faulted writer must not reach the pipe, which is still full.");
+        MessageChannelFaultedException refused = await Assert.ThrowsExactlyAsync<MessageChannelFaultedException>(() => second).ConfigureAwait(false);
+        Assert.AreEqual(cancelled.Message, refused.InnerException?.Message);
+    }
+
+
+    /// <summary>A token cancelled before the write commits a byte refuses that write alone.</summary>
+    [TestMethod]
+    public async Task AWriteCancelledBeforeItsFirstByteLeavesTheWriterUsable()
+    {
+        Pipe pipe = new();
+        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8, BaseMemoryPool.Shared);
+
+        await Assert.ThrowsAsync<OperationCanceledException>(
+            async () => await writer.WriteAsync("alpha", new CancellationToken(canceled: true)).ConfigureAwait(false)).ConfigureAwait(false);
+
+        await writer.WriteAsync("beta", TestContext.CancellationToken).ConfigureAwait(false);
+        await writer.CompleteAsync().ConfigureAwait(false);
+
+        List<string> received = await ReadAll(new MessageChannelReader<string>(pipe.Reader, DeserializeUtf8)).ConfigureAwait(false);
+        Assert.HasCount(1, received);
+        Assert.AreEqual("beta", received[0]);
     }
 
 
@@ -218,7 +342,8 @@ internal sealed class MessageChannelTests
         await pipe.Writer.FlushAsync(TestContext.CancellationToken).ConfigureAwait(false);
         await pipe.Writer.CompleteAsync().ConfigureAwait(false);
 
-        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => ReadAll(reader)).ConfigureAwait(false);
+        PeerProtocolException exception = await Assert.ThrowsExactlyAsync<PeerProtocolException>(() => ReadAll(reader)).ConfigureAwait(false);
+        Assert.AreEqual(PeerProtocolViolation.TornFrame, exception.Violation);
     }
 
 
@@ -239,7 +364,7 @@ internal sealed class MessageChannelTests
         FramePadding padding = FramePadding.PowersOfTwo(64);
 
         Pipe pipe = new();
-        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8, padding: padding);
+        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8, BaseMemoryPool.Shared, padding: padding);
         foreach(string message in messages)
         {
             await writer.WriteAsync(message, TestContext.CancellationToken).ConfigureAwait(false);
@@ -257,7 +382,7 @@ internal sealed class MessageChannelTests
 
         //The same bytes round-trip through a configured reader back to the original messages.
         Pipe roundTrip = new();
-        MessageChannelWriter<string> roundTripWriter = new(roundTrip.Writer, SerializeUtf8, padding: padding);
+        MessageChannelWriter<string> roundTripWriter = new(roundTrip.Writer, SerializeUtf8, BaseMemoryPool.Shared, padding: padding);
         MessageChannelReader<string> roundTripReader = new(roundTrip.Reader, DeserializeUtf8, padding: padding);
         foreach(string message in messages)
         {
@@ -279,7 +404,7 @@ internal sealed class MessageChannelTests
         FramePadding padding = FramePadding.PowersOfTwo(64);
 
         Pipe pipe = new();
-        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8, padding: padding);
+        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8, BaseMemoryPool.Shared, padding: padding);
         await writer.WriteAsync(new string('a', 3), TestContext.CancellationToken).ConfigureAwait(false);
         await writer.WriteAsync(new string('b', 40), TestContext.CancellationToken).ConfigureAwait(false);
         await writer.CompleteAsync().ConfigureAwait(false);
@@ -315,7 +440,8 @@ internal sealed class MessageChannelTests
         await pipe.Writer.FlushAsync(TestContext.CancellationToken).ConfigureAwait(false);
         await pipe.Writer.CompleteAsync().ConfigureAwait(false);
 
-        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => ReadAll(reader)).ConfigureAwait(false);
+        PeerProtocolException exception = await Assert.ThrowsExactlyAsync<PeerProtocolException>(() => ReadAll(reader)).ConfigureAwait(false);
+        Assert.AreEqual(PeerProtocolViolation.PaddingOutOfBounds, exception.Violation);
     }
 
 
@@ -328,7 +454,7 @@ internal sealed class MessageChannelTests
         FramePadding padding = FramePadding.PowersOfTwo(64);
 
         Pipe pipe = new();
-        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8, padding: padding);
+        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8, BaseMemoryPool.Shared, padding: padding);
         MessageChannelReader<string> reader = new(pipe.Reader, DeserializeUtf8);
 
         await writer.WriteAsync(original, TestContext.CancellationToken).ConfigureAwait(false);
@@ -366,6 +492,18 @@ internal sealed class MessageChannelTests
         Assert.AreEqual(100, fixedBuckets.PaddedLength(0));
         Assert.AreEqual(100, fixedBuckets.PaddedLength(100 - 4));
         Assert.AreEqual(200, fixedBuckets.PaddedLength(100 - 3));
+    }
+
+
+    [TestMethod]
+    public void PaddedLengthRefusesAPayloadWhoseBucketExceedsAnInt()
+    {
+        FramePadding powers = FramePadding.PowersOfTwo(8);
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => powers.PaddedLength(1 << 30));
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => powers.PaddedLength(int.MaxValue));
+
+        FramePadding fixedBuckets = FramePadding.FixedBuckets(8);
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => fixedBuckets.PaddedLength(int.MaxValue));
     }
 
 
@@ -434,7 +572,7 @@ internal sealed class MessageChannelTests
     public async Task PayloadExactlyAtTheConfiguredMaximumIsAccepted()
     {
         Pipe pipe = new();
-        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8, maxFrameLength: 5);
+        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8, BaseMemoryPool.Shared, maxFrameLength: 5);
 
         await writer.WriteAsync("alpha", TestContext.CancellationToken).ConfigureAwait(false);
         await writer.CompleteAsync().ConfigureAwait(false);
@@ -470,7 +608,7 @@ internal sealed class MessageChannelTests
     public async Task AFrameExactlyAtTheConfiguredMaximumIsAccepted()
     {
         Pipe pipe = new();
-        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8, maxFrameLength: 8);
+        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8, BaseMemoryPool.Shared, maxFrameLength: 8);
         MessageChannelReader<string> reader = new(pipe.Reader, DeserializeUtf8, maxFrameLength: 8);
 
         await writer.WriteAsync("12345678", TestContext.CancellationToken).ConfigureAwait(false);
@@ -491,7 +629,7 @@ internal sealed class MessageChannelTests
     public async Task AZeroLengthPayloadFrameCompletesFromExactlyItsHeaderBytes()
     {
         Pipe pipe = new();
-        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8);
+        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8, BaseMemoryPool.Shared);
         MessageChannelReader<string> reader = new(pipe.Reader, DeserializeUtf8);
 
         await writer.WriteAsync("", TestContext.CancellationToken).ConfigureAwait(false);
@@ -526,12 +664,13 @@ internal sealed class MessageChannelTests
         await pipe.Writer.FlushAsync(TestContext.CancellationToken).ConfigureAwait(false);
         await pipe.Writer.CompleteAsync().ConfigureAwait(false);
 
-        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => ReadAll(reader)).ConfigureAwait(false);
+        PeerProtocolException exception = await Assert.ThrowsExactlyAsync<PeerProtocolException>(() => ReadAll(reader)).ConfigureAwait(false);
+        Assert.AreEqual(PeerProtocolViolation.PaddingOutOfBounds, exception.Violation);
     }
 
 
     /// <summary>
-    /// Pins that a padded frame above the configured maximum throws InvalidOperationException: the writer fails
+    /// Pins that a padded frame above the configured maximum is refused with the padded length: the writer fails
     /// locally rather than emitting a bucket the reading peer's limit would reject.
     /// </summary>
     [TestMethod]
@@ -539,10 +678,12 @@ internal sealed class MessageChannelTests
     {
         FramePadding padding = FramePadding.PowersOfTwo(64);
         Pipe pipe = new();
-        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8, maxFrameLength: 63, padding: padding);
+        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8, BaseMemoryPool.Shared, maxFrameLength: 63, padding: padding);
 
-        await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+        MessageTooLargeException exception = await Assert.ThrowsExactlyAsync<MessageTooLargeException>(
             async () => await writer.WriteAsync("", TestContext.CancellationToken).ConfigureAwait(false)).ConfigureAwait(false);
+        Assert.AreEqual(64, exception.Length);
+        Assert.AreEqual(63, exception.MaxFrameLength);
     }
 
 
@@ -555,7 +696,7 @@ internal sealed class MessageChannelTests
     {
         FramePadding padding = FramePadding.PowersOfTwo(64);
         Pipe pipe = new();
-        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8, maxFrameLength: 64, padding: padding);
+        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8, BaseMemoryPool.Shared, maxFrameLength: 64, padding: padding);
 
         await writer.WriteAsync("", TestContext.CancellationToken).ConfigureAwait(false);
         await writer.CompleteAsync().ConfigureAwait(false);
@@ -576,7 +717,7 @@ internal sealed class MessageChannelTests
     public async Task APendingReadResumesOffTheCallersSynchronizationContext()
     {
         Pipe pipe = new();
-        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8);
+        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8, BaseMemoryPool.Shared);
         MessageChannelReader<string> reader = new(pipe.Reader, DeserializeUtf8);
         PostCountingSynchronizationContext context = new();
 
@@ -607,7 +748,7 @@ internal sealed class MessageChannelTests
     public async Task APendingFlushResumesOffTheCallersSynchronizationContext()
     {
         Pipe pipe = new(new PipeOptions(pauseWriterThreshold: 16, resumeWriterThreshold: 8));
-        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8);
+        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8, BaseMemoryPool.Shared);
         PostCountingSynchronizationContext context = new();
 
         Task write = context.Start(() => writer.WriteAsync(new string('x', 32), TestContext.CancellationToken).AsTask());
@@ -626,6 +767,25 @@ internal sealed class MessageChannelTests
     }
 
 
+    /// <summary>A write reports whether the peer still reads: neither flag while it does, completed once it has stopped.</summary>
+    [TestMethod]
+    public async Task AWriteAnswersWhetherTheReaderHasCompleted()
+    {
+        Pipe pipe = new();
+        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8, BaseMemoryPool.Shared);
+
+        FlushResult whileReading = await writer.WriteAsync("alpha", TestContext.CancellationToken).ConfigureAwait(false);
+
+        await pipe.Reader.CompleteAsync().ConfigureAwait(false);
+        FlushResult afterReading = await writer.WriteAsync("beta", TestContext.CancellationToken).ConfigureAwait(false);
+
+        Assert.IsFalse(whileReading.IsCompleted);
+        Assert.IsFalse(whileReading.IsCanceled);
+        Assert.IsTrue(afterReading.IsCompleted);
+        Assert.IsFalse(afterReading.IsCanceled);
+    }
+
+
     /// <summary>
     /// Pins that the padding fill region is committed to the pipe, not merely written into an unadvanced span:
     /// the total raw bytes on the wire for a padded frame equal the outer prefix plus the full padded length.
@@ -635,7 +795,7 @@ internal sealed class MessageChannelTests
     {
         FramePadding padding = FramePadding.PowersOfTwo(64);
         Pipe pipe = new();
-        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8, padding: padding);
+        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8, BaseMemoryPool.Shared, padding: padding);
 
         await writer.WriteAsync("alpha", TestContext.CancellationToken).ConfigureAwait(false);
         await writer.CompleteAsync().ConfigureAwait(false);
@@ -663,6 +823,92 @@ internal sealed class MessageChannelTests
 
         Assert.AreEqual(expectedPadded, outerLength);
         Assert.AreEqual(4 + expectedPadded, raw.WrittenCount);
+    }
+
+
+    /// <summary>A canceled read is answered with an advance, as the pipe reader's contract asks of every read.</summary>
+    [TestMethod]
+    public async Task ACancelledReadIsAnsweredWithAnAdvance()
+    {
+        Pipe pipe = new();
+        ObservingPipeReader observed = new(pipe.Reader);
+        MessageChannelReader<string> reader = new(observed, DeserializeUtf8);
+        reader.CancelPendingRead();
+
+        List<string> received = await ReadAll(reader).ConfigureAwait(false);
+
+        Assert.IsEmpty(received);
+        Assert.AreEqual(1, observed.Reads);
+        Assert.AreEqual(1, observed.Advances);
+    }
+
+
+    /// <summary>An enumeration that has ended completes the pipe reader, so the writing side is told that it is no longer read.</summary>
+    [TestMethod]
+    public async Task TheReaderIsCompletedWhenTheEnumerationEnds()
+    {
+        Pipe pipe = new();
+        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8, BaseMemoryPool.Shared);
+        MessageChannelReader<string> reader = new(pipe.Reader, DeserializeUtf8);
+        reader.CancelPendingRead();
+        _ = await ReadAll(reader).ConfigureAwait(false);
+
+        FlushResult result = await writer.WriteAsync("alpha", TestContext.CancellationToken).ConfigureAwait(false);
+
+        Assert.IsTrue(result.IsCompleted);
+    }
+
+
+    /// <summary>The result that carries the end of the channel is the last one read.</summary>
+    [TestMethod]
+    public async Task NoReadFollowsTheEndOfTheChannel()
+    {
+        Pipe pipe = new();
+        MessageChannelWriter<string> writer = new(pipe.Writer, SerializeUtf8, BaseMemoryPool.Shared);
+        ObservingPipeReader observed = new(pipe.Reader);
+        MessageChannelReader<string> reader = new(observed, DeserializeUtf8);
+        await writer.WriteAsync("alpha", TestContext.CancellationToken).ConfigureAwait(false);
+        await writer.CompleteAsync().ConfigureAwait(false);
+
+        List<string> received = await ReadAll(reader).ConfigureAwait(false);
+
+        Assert.AreSequenceEqual(["alpha"], received);
+        Assert.AreEqual(1, observed.Reads);
+    }
+
+
+    /// <summary>A completion of the pipe reader that is still pending resumes off the caller's captured context.</summary>
+    [TestMethod]
+    public async Task ReadAllAsyncDoesNotResumeOnTheCallersContextAfterAPendingCompletion()
+    {
+        Pipe pipe = new();
+        TaskCompletionSource completion = new();
+        ObservingPipeReader observed = new(pipe.Reader) { PendingCompletion = completion };
+        MessageChannelReader<string> reader = new(observed, DeserializeUtf8);
+        await pipe.Writer.CompleteAsync().ConfigureAwait(false);
+        PostCountingSynchronizationContext context = new();
+        IAsyncEnumerator<string> messages = reader.ReadAllAsync(TestContext.CancellationToken).GetAsyncEnumerator(TestContext.CancellationToken);
+
+        Task<bool> moveNext = context.Start(() => messages.MoveNextAsync().AsTask());
+
+        Assert.IsFalse(moveNext.IsCompleted, "The read had to park on the completion of the pipe reader.");
+
+        completion.SetResult();
+
+        Assert.IsFalse(await moveNext.WaitAsync(TestContext.CancellationToken).ConfigureAwait(false));
+        Assert.AreEqual(0, context.Posts);
+
+        await messages.DisposeAsync().AsTask().WaitAsync(TestContext.CancellationToken).ConfigureAwait(false);
+    }
+
+
+    /// <summary>A bucket of exactly the largest int is a padded length, not one too large for a frame.</summary>
+    [TestMethod]
+    public void PaddedLengthAcceptsABucketOfExactlyTheLargestInt()
+    {
+        FramePadding padding = FramePadding.FixedBuckets(int.MaxValue);
+
+        Assert.AreEqual(int.MaxValue, padding.PaddedLength(0));
     }
 
 
@@ -710,7 +956,7 @@ internal sealed class MessageChannelTests
     {
         FramePadding padding = FramePadding.PowersOfTwo(64);
         DirtyingPipeWriter dirty = new();
-        MessageChannelWriter<string> writer = new(dirty, SerializeUtf8, padding: padding);
+        MessageChannelWriter<string> writer = new(dirty, SerializeUtf8, BaseMemoryPool.Shared, padding: padding);
 
         await writer.WriteAsync("alpha", TestContext.CancellationToken).ConfigureAwait(false);
         await writer.CompleteAsync().ConfigureAwait(false);

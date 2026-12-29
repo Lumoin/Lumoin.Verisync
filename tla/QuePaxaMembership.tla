@@ -59,9 +59,8 @@ remains possible rather than about whether it happens.
 Versions are bounded by MaxVersion, which is what makes the state space finite.
 Every configuration therefore reaches a terminal state once the chain is spent,
 so deadlock is not checked anywhere in this matrix - the terminal state is the
-bound rather than a defect. The QuePaxa positives elsewhere in this directory do
-check it, and can, because their rounds do not run out; the two Raft matrices,
-which are bounded the same way this one is, do not.
+bound rather than a defect. The protocol modules' positives check it where a
+stopped state would mean something: they mark the end of their rounds as a step.
 
 Records carry no value field. Agreement needs two records at one version to be
 distinguishable and the writer already distinguishes them; no invariant and no
@@ -217,7 +216,9 @@ Decide(k, w, nc, Q) ==
 \* than symmetric: without it a misprovisioned host adopts the majority chain's
 \* record by dissemination and joins that chain, so the identity check would
 \* close the fork at the recorder and leave it open at the learn. This is the
-\* decision that the check is one predicate consulted at both sites.
+\* decision that the check is one predicate consulted at both sites. In the code
+\* a host and a register are two holders, and both consult it on a learn, in
+\* QuePaxaVersionedNode.Learn and in QuePaxaVersionedRegister.Learn.
 Learn(h, g) ==
     /\ h # g
     /\ alive[h]

@@ -18,10 +18,6 @@ namespace Lumoin.Verisync.Tests;
 [TestClass]
 internal sealed class AntiEntropyTerminalStateConflationProbe
 {
-    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(30);
-
-    private const int TriggerCap = 200;
-
     private static ReconciliationContract Contract { get; } = ReconciliationContract.ContentHashDefault;
 
     public TestContext TestContext { get; set; } = null!;
@@ -40,24 +36,23 @@ internal sealed class AntiEntropyTerminalStateConflationProbe
     [TestMethod]
     public async Task IsConvergedSeparatesConvergedEqualSetsFromWoundDownRealDifference()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         //Case A: equal sets. An honest exchange converges with an empty symmetric difference.
         ReadOnlyMemory<byte>[] equalItems = Hashes("alpha", "beta");
-        using AntiEntropySession<string> convergedInitiator = new(AntiEntropyRole.Initiator, Contract, equalItems, BaseMemoryPool.Shared);
-        using AntiEntropySession<string> convergedResponder = new(AntiEntropyRole.Responder, Contract, equalItems, BaseMemoryPool.Shared);
+        using AntiEntropySession<string> convergedInitiator = new(AntiEntropyRole.Initiator, Contract, equalItems, 4, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
+        using AntiEntropySession<string> convergedResponder = new(AntiEntropyRole.Responder, Contract, equalItems, 4, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
 
-        ResolveReconciliationDifferenceDelegate<string> resolveEmpty = (_, _) => ReconciliationDifferenceResolution<string>.Empty;
-        ServeReconciliationFetchDelegate<string> serveNothing = _ => [];
+        ResolveReconciliationDifferenceDelegate resolveEmpty = (_, _) => ReconciliationDifferenceResolution.Empty;
+        ReadReconciliationEntriesDelegate<string> serveNothing = _ => [];
 
-        Task convergedInitiatorRun = convergedInitiator.RunAsync(Forward(convergedResponder), resolveEmpty, null, null, cancellationToken: cancellationToken);
-        Task convergedResponderRun = convergedResponder.RunAsync(Forward(convergedInitiator), null, serveNothing, null, cancellationToken: cancellationToken);
+        int batches = ReconciliationPacing.BatchesToDecode(Contract, equalItems, equalItems, batchSize: 4);
+        Task convergedInitiatorRun = convergedInitiator.RunAsync(ReconciliationPacing.TriggerAfterOffer(Forward(convergedResponder), convergedResponder, batches, batchSize: 4), resolveEmpty, serveNothing, cancellationToken: cancellationToken);
+        Task convergedResponderRun = convergedResponder.RunAsync(Forward(convergedInitiator), null, serveNothing, cancellationToken: cancellationToken);
 
-        await PaceUntilCompletedAsync(convergedInitiator, convergedResponder, cancellationToken).ConfigureAwait(false);
+        await ReconciliationPacing.EndInitiatorAsync(convergedInitiator, convergedInitiatorRun, convergedResponderRun).ConfigureAwait(false);
         convergedResponder.Complete();
-        await Task.WhenAll(convergedInitiatorRun, convergedResponderRun).ConfigureAwait(false);
+        await convergedResponderRun.ConfigureAwait(false);
 
         AntiEntropySessionState convergedState = convergedInitiator.State;
         int convergedDecodedCount = convergedInitiator.DecodedItems.Count;
@@ -70,13 +65,12 @@ internal sealed class AntiEntropyTerminalStateConflationProbe
         ReadOnlyMemory<byte>[] responderItems = Hashes("alpha", "beta", "gamma", "delta", "epsilon");
         Assert.AreEqual(3, responderItems.Length - initiatorItems.Length, "The constructed difference must be the three real items.");
 
-        using AntiEntropySession<string> woundInitiator = new(AntiEntropyRole.Initiator, Contract, initiatorItems, BaseMemoryPool.Shared);
+        using AntiEntropySession<string> woundInitiator = new(AntiEntropyRole.Initiator, Contract, initiatorItems, 4, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
 
         //Drive the initiator directly: it emits its own offer into the void, we hand it the matching peer offer to
-        //move it to Reconciling, then wind it down with no symbols at all.
-        Task woundInitiatorRun = woundInitiator.RunAsync(Discard, resolveEmpty, null, null, cancellationToken: cancellationToken);
+        //move it to Reconciling, then wind it down with no symbols at all. The loop drains the offer before it ends.
+        Task woundInitiatorRun = woundInitiator.RunAsync(Discard, resolveEmpty, serveNothing, cancellationToken: cancellationToken);
         await woundInitiator.SubmitAsync(ReconciliationEnvelope<string>.ForOffer(ReconciliationOffer.FromContract(Contract)), cancellationToken).ConfigureAwait(false);
-        await WaitForStateAsync(woundInitiator, AntiEntropySessionState.Reconciling, cancellationToken).ConfigureAwait(false);
 
         woundInitiator.Complete();
         await woundInitiatorRun.ConfigureAwait(false);
@@ -114,9 +108,7 @@ internal sealed class AntiEntropyTerminalStateConflationProbe
     [TestMethod]
     public async Task WoundDownAfterInsufficientSymbolsReportsNotConverged()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         string[] shared = ["alpha", "beta"];
         string[] responderOnly = ["g0", "g1", "g2", "g3", "g4", "g5", "g6", "g7", "g8", "g9", "g10", "g11", "g12", "g13", "g14", "g15", "g16", "g17"];
@@ -126,57 +118,37 @@ internal sealed class AntiEntropyTerminalStateConflationProbe
         ReadOnlyMemory<byte>[] responderItems = Hashes([.. shared, .. responderOnly]);
 
         //A batch size of one lets us cap the absorbed cells well below the difference size.
-        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, Contract, initiatorItems, 1, BaseMemoryPool.Shared);
-        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, Contract, responderItems, 1, BaseMemoryPool.Shared);
+        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, Contract, initiatorItems, 1, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
+        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, Contract, responderItems, 1, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
 
-        ResolveReconciliationDifferenceDelegate<string> resolveEmpty = (_, _) => ReconciliationDifferenceResolution<string>.Empty;
-        ServeReconciliationFetchDelegate<string> serveNothing = _ => [];
-
-        Task initiatorRun = initiator.RunAsync(Forward(responder), resolveEmpty, null, null, cancellationToken: cancellationToken);
-        Task responderRun = responder.RunAsync(Forward(initiator), null, serveNothing, null, cancellationToken: cancellationToken);
+        ResolveReconciliationDifferenceDelegate resolveEmpty = (_, _) => ReconciliationDifferenceResolution.Empty;
+        ReadReconciliationEntriesDelegate<string> serveNothing = _ => [];
 
         //Feed only a few symbols — far fewer than the eighteen-item difference needs — then wind the session down.
+        //The responder is wound down once its triggers are queued, and its drained run has forwarded every symbol
+        //before the initiator is wound down in turn.
         const int insufficientTriggers = 4;
-        for(int i = 0; i < insufficientTriggers; i++)
+        TaskCompletionSource triggersQueued = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        SendReconciliationEnvelopeDelegate<string> offerThenTrigger = ReconciliationPacing.TriggerAfterOffer(Forward(responder), responder, insufficientTriggers, batchSize: 1);
+        SendReconciliationEnvelopeDelegate<string> initiatorSend = async (envelope, token) =>
         {
-            await responder.TriggerBatchAsync(cancellationToken).ConfigureAwait(false);
-            await Task.Delay(2, cancellationToken).ConfigureAwait(false);
-        }
+            await offerThenTrigger(envelope, token).ConfigureAwait(false);
+            triggersQueued.TrySetResult();
+        };
 
-        initiator.Complete();
+        Task initiatorRun = initiator.RunAsync(initiatorSend, resolveEmpty, serveNothing, cancellationToken: cancellationToken);
+        Task responderRun = responder.RunAsync(Forward(initiator), null, serveNothing, cancellationToken: cancellationToken);
+
+        await RunEnds.SignalledAsync(triggersQueued.Task, initiatorRun, cancellationToken).ConfigureAwait(false);
         responder.Complete();
+        await responderRun.ConfigureAwait(false);
+        initiator.Complete();
         await initiatorRun.ConfigureAwait(false);
-        await SwallowAsync(responderRun).ConfigureAwait(false);
 
         Assert.AreEqual(AntiEntropySessionState.Interrupted, initiator.State, "The wound-down initiator reaches Interrupted.");
         Assert.IsTrue(initiatorRun.IsCompletedSuccessfully, "The wound-down run completes successfully — no fault surfaces.");
         Assert.IsLessThan(trueDifference, initiator.DecodedItems.Count, "Fewer than the true difference decoded, and the session reports Interrupted.");
         Assert.IsFalse(initiator.IsConverged, "An incomplete decode wound down mid-stream must NOT report convergence.");
-    }
-
-
-    private static async Task PaceUntilCompletedAsync(AntiEntropySession<string> initiator, AntiEntropySession<string> responder, CancellationToken cancellationToken)
-    {
-        int triggers = 0;
-        while(initiator.State != AntiEntropySessionState.Completed)
-        {
-            await responder.TriggerBatchAsync(cancellationToken).ConfigureAwait(false);
-            await Task.Delay(1, cancellationToken).ConfigureAwait(false);
-            triggers++;
-            Assert.IsLessThan(TriggerCap, triggers, "The initiator never completed within the trigger cap.");
-        }
-    }
-
-
-    private static async Task WaitForStateAsync(AntiEntropySession<string> session, AntiEntropySessionState state, CancellationToken cancellationToken)
-    {
-        int waits = 0;
-        while(session.State != state)
-        {
-            await Task.Delay(1, cancellationToken).ConfigureAwait(false);
-            waits++;
-            Assert.IsLessThan(TriggerCap, waits, $"The session never reached {state} within the wait cap.");
-        }
     }
 
 
@@ -199,21 +171,6 @@ internal sealed class AntiEntropyTerminalStateConflationProbe
     private static ValueTask Discard(ReconciliationEnvelope<string> envelope, CancellationToken cancellationToken)
     {
         return ValueTask.CompletedTask;
-    }
-
-
-    private static async Task SwallowAsync(Task task)
-    {
-        try
-        {
-            await task.ConfigureAwait(false);
-        }
-        catch(InvalidOperationException)
-        {
-        }
-        catch(OperationCanceledException)
-        {
-        }
     }
 
 

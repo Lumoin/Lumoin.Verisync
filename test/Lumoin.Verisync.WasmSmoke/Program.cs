@@ -9,7 +9,10 @@ using System.Text;
 using System.Threading.Channels;
 using System.Formats.Cbor;
 using System.IO.Pipelines;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.Wasm;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -131,7 +134,17 @@ try
     Console.WriteLine($"INFO ReconciliationXorVector128Backend.IsSupported: {ReconciliationXorVector128Backend.IsSupported}");
     Console.WriteLine($"INFO ReconciliationXorVector256Backend.IsSupported: {ReconciliationXorVector256Backend.IsSupported}");
     Console.WriteLine($"INFO ReconciliationXorVector512Backend.IsSupported: {ReconciliationXorVector512Backend.IsSupported}");
+    Console.WriteLine($"INFO Vector128.IsHardwareAccelerated: {Vector128.IsHardwareAccelerated}");
+    Console.WriteLine($"INFO PackedSimd.IsSupported: {PackedSimd.IsSupported}");
+    if(OperatingSystem.IsBrowser())
+    {
+        Check("Vector128 acceleration and PackedSimd support agree in the browser", Vector128.IsHardwareAccelerated == PackedSimd.IsSupported);
+    }
+
     Check("XOR vector and scalar agreement", XorAgrees());
+    Check("XOR word, dispatched and scalar agreement at every short length", XorShortRunsAgree());
+    Check("One-call prefix decode recovers the difference", PeelRecoversDifference(takesWholeRun: false));
+    Check("One-call whole-run decode recovers the difference", PeelRecoversDifference(takesWholeRun: true));
     await SmokeConsensusAsync(Check).ConfigureAwait(false);
 }
 catch(Exception exception)
@@ -141,10 +154,22 @@ catch(Exception exception)
 }
 
 Console.WriteLine(failed == 0
-    ? $"WASM-SMOKE-SUCCESS: {passed} passed"
-    : $"WASM-SMOKE-FAILURE: {passed} passed, {failed} failed");
+    ? $"SMOKE-SUCCESS on {HostName()}: {passed} passed"
+    : $"SMOKE-FAILURE on {HostName()}: {passed} passed, {failed} failed");
 
 return failed;
+
+/// <summary>Names the kind of host the program runs on, for the result line.</summary>
+/// <returns>The runtime identifier, and whether the host compiles code at run time when it is not the browser.</returns>
+static string HostName()
+{
+    if(OperatingSystem.IsBrowser())
+    {
+        return RuntimeInformation.RuntimeIdentifier;
+    }
+
+    return $"{RuntimeInformation.RuntimeIdentifier} {(RuntimeFeature.IsDynamicCodeSupported ? "with run-time compilation" : "native AOT")}";
+}
 
 /// <summary>Creates a deterministic replica identity with all unused bytes cleared.</summary>
 /// <param name="id">The distinguishing first byte.</param>
@@ -214,7 +239,7 @@ static async Task<SmokeMessage?> RoundTripChannelAsync(SmokeMessage message,
     SerializeMessageDelegate<SmokeMessage> serialize, DeserializeMessageDelegate<SmokeMessage> deserialize)
 {
     Pipe pipe = new();
-    MessageChannelWriter<SmokeMessage> writer = new(pipe.Writer, serialize);
+    MessageChannelWriter<SmokeMessage> writer = new(pipe.Writer, serialize, BaseMemoryPool.Shared);
     MessageChannelReader<SmokeMessage> reader = new(pipe.Reader, deserialize);
     await writer.WriteAsync(message).ConfigureAwait(false);
     await writer.CompleteAsync().ConfigureAwait(false);
@@ -242,6 +267,15 @@ static async Task<bool> ReconcileAsync(bool useSnapshot)
     ReadOnlyMemory<byte>[] initiatorItems = [.. initiatorDirectory.Keys.Select(hex => (ReadOnlyMemory<byte>)Convert.FromHexString(hex))];
     ReadOnlyMemory<byte>[] responderItems = [.. responderDirectory.Keys.Select(hex => (ReadOnlyMemory<byte>)Convert.FromHexString(hex))];
     const int batchSize = 4;
+
+    //The difference is three items; the limit leaves many times the symbols such a difference takes.
+    const int maxAbsorbedSymbols = 256;
+
+    //An add-only session exchanges no causal context, so no peer counter is measured against this.
+    const long maxCounterAdvance = 1_000_000;
+
+    //The two fetched or pushed entries at most make one part.
+    const int maxTransferPartEntries = 64;
     int initiatorPasses = 0;
     int responderPasses = 0;
     EnumerateReconciliationItemsDelegate enumerateInitiator = (visit, token) =>
@@ -263,21 +297,21 @@ static async Task<bool> ReconcileAsync(bool useSnapshot)
         }
     };
     using AntiEntropySession<string> initiator = useSnapshot
-        ? new(AntiEntropyRole.Initiator, contract, enumerateInitiator, batchSize, BaseMemoryPool.Shared)
-        : new(AntiEntropyRole.Initiator, contract, initiatorItems, batchSize, BaseMemoryPool.Shared);
+        ? new(AntiEntropyRole.Initiator, contract, enumerateInitiator, batchSize, maxAbsorbedSymbols, maxCounterAdvance, maxTransferPartEntries, BaseMemoryPool.Shared)
+        : new(AntiEntropyRole.Initiator, contract, initiatorItems, batchSize, maxAbsorbedSymbols, maxCounterAdvance, maxTransferPartEntries, BaseMemoryPool.Shared);
     using AntiEntropySession<string> responder = useSnapshot
-        ? new(AntiEntropyRole.Responder, contract, enumerateResponder, batchSize, BaseMemoryPool.Shared)
-        : new(AntiEntropyRole.Responder, contract, responderItems, batchSize, BaseMemoryPool.Shared);
+        ? new(AntiEntropyRole.Responder, contract, enumerateResponder, batchSize, maxAbsorbedSymbols, maxCounterAdvance, maxTransferPartEntries, BaseMemoryPool.Shared)
+        : new(AntiEntropyRole.Responder, contract, responderItems, batchSize, maxAbsorbedSymbols, maxCounterAdvance, maxTransferPartEntries, BaseMemoryPool.Shared);
 
-    ResolveReconciliationDifferenceDelegate<string> resolve = (decoded, _) =>
+    ResolveReconciliationDifferenceDelegate resolve = (decoded, _) =>
     {
         ImmutableArray<ReadOnlyMemory<byte>>.Builder fetch = ImmutableArray.CreateBuilder<ReadOnlyMemory<byte>>();
-        ImmutableArray<ReconciliationElementEntry<string>>.Builder push = ImmutableArray.CreateBuilder<ReconciliationElementEntry<string>>();
+        ImmutableArray<ReadOnlyMemory<byte>>.Builder push = ImmutableArray.CreateBuilder<ReadOnlyMemory<byte>>();
         foreach(ReadOnlyMemory<byte> item in decoded)
         {
-            if(initiatorDirectory.TryGetValue(Convert.ToHexString(item.Span), out string? element))
+            if(initiatorDirectory.ContainsKey(Convert.ToHexString(item.Span)))
             {
-                push.Add(new ReconciliationElementEntry<string>(item, element));
+                push.Add(item);
             }
             else
             {
@@ -285,10 +319,12 @@ static async Task<bool> ReconcileAsync(bool useSnapshot)
             }
         }
 
-        return new ReconciliationDifferenceResolution<string>(fetch.ToImmutable(), push.ToImmutable());
+        return new ReconciliationDifferenceResolution(fetch.ToImmutable(), push.ToImmutable());
     };
-    ServeReconciliationFetchDelegate<string> serve = items =>
-        [.. items.Select(item => new ReconciliationElementEntry<string>(item, responderDirectory[Convert.ToHexString(item.Span)]))];
+    ReadReconciliationEntriesDelegate<string> readPush = items =>
+        [.. items.Select(item => new ReconciliationElementEntry<string>(item, initiatorDirectory[Convert.ToHexString(item.Span)]))];
+    ReadReconciliationEntriesDelegate<string> serve = items =>
+        [.. items.Select(item => responderDirectory.TryGetValue(Convert.ToHexString(item.Span), out string? value) ? new ReconciliationElementEntry<string>(item, value) : null)];
     ApplyReconciliationElementsDelegate<string> applyToInitiator = (entries, _, _) =>
     {
         foreach(ReconciliationElementEntry<string> entry in entries)
@@ -296,7 +332,7 @@ static async Task<bool> ReconcileAsync(bool useSnapshot)
             initiatorResult = initiatorResult.Add(entry.Element, initiatorReplica);
         }
 
-        return new ValueTask<ImmutableArray<DotState>>(ImmutableArray<DotState>.Empty);
+        return ValueTask.CompletedTask;
     };
     ApplyReconciliationElementsDelegate<string> applyToResponder = (entries, _, _) =>
     {
@@ -305,14 +341,14 @@ static async Task<bool> ReconcileAsync(bool useSnapshot)
             responderResult = responderResult.Add(entry.Element, responderReplica);
         }
 
-        return new ValueTask<ImmutableArray<DotState>>(ImmutableArray<DotState>.Empty);
+        return ValueTask.CompletedTask;
     };
 
     //The mirror decoder determines the exact batch count without polling the running sessions.
     ReconciliationCapacityHint capacity = new(items: 6, cells: 32);
     using ReconciliationEncoder local = new(contract, ReconciliationInjectivityEnforcement.None, BaseMemoryPool.Shared, capacity);
     using ReconciliationEncoder remote = new(contract, ReconciliationInjectivityEnforcement.None, BaseMemoryPool.Shared, capacity);
-    using ReconciliationDecoder mirror = new(contract, BaseMemoryPool.Shared, capacity);
+    using ReconciliationDecoder mirror = new(contract, maxAbsorbedSymbols, BaseMemoryPool.Shared, capacity);
     foreach(ReadOnlyMemory<byte> item in initiatorItems)
     {
         local.Add(item.Span);
@@ -330,12 +366,12 @@ static async Task<bool> ReconcileAsync(bool useSnapshot)
         symbols++;
     }
 
-    Task initiatorRun = initiator.RunAsync((envelope, token) => ForwardReconciliationAsync(responder, envelope, token), resolve, null, applyToInitiator);
-    Task responderRun = responder.RunAsync((envelope, token) => ForwardReconciliationAsync(initiator, envelope, token), null, serve, applyToResponder);
+    Task initiatorRun = initiator.RunAsync((envelope, token) => ForwardReconciliationAsync(responder, envelope, token), resolve, readPush, applyElements: applyToInitiator);
+    Task responderRun = responder.RunAsync((envelope, token) => ForwardReconciliationAsync(initiator, envelope, token), null, serve, applyElements: applyToResponder);
     int batches = (symbols + batchSize - 1) / batchSize;
     for(int batch = 0; batch < batches; batch++)
     {
-        await responder.TriggerBatchAsync().ConfigureAwait(false);
+        await responder.TriggerBatchAsync(batchSize).ConfigureAwait(false);
     }
 
     await initiatorRun.ConfigureAwait(false);
@@ -479,6 +515,126 @@ static bool XorAgrees()
     return true;
 }
 
+/// <summary>Compares the word backend and the dispatched operations with scalar results at every length from 0 to 80.</summary>
+/// <returns>Whether every operation agrees at every length.</returns>
+static bool XorShortRunsAgree()
+{
+    const int maxLength = 80;
+    for(int length = 0; length <= maxLength; length++)
+    {
+        byte[] left = XorBytes(length, 0x1111111111111111UL);
+        byte[] right = XorBytes(length, 0x2468ACE013579BDFUL);
+        byte[] scalar = [.. left];
+        byte[] word = [.. left];
+        byte[] dispatched = [.. left];
+        ReconciliationXorScalarBackend.Fold(scalar, right);
+        ReconciliationXorWordBackend.Fold(word, right);
+        ReconciliationXor.Fold(dispatched, right);
+        if(!scalar.AsSpan().SequenceEqual(word) || !scalar.AsSpan().SequenceEqual(dispatched))
+        {
+            return false;
+        }
+
+        //The destinations are cleared so that a combine that writes nothing cannot pass on the folded bytes.
+        Array.Clear(scalar);
+        Array.Clear(word);
+        Array.Clear(dispatched);
+        ReconciliationXorScalarBackend.Combine(left, right, scalar);
+        ReconciliationXorWordBackend.Combine(left, right, word);
+        ReconciliationXor.Combine(left, right, dispatched);
+        if(!scalar.AsSpan().SequenceEqual(word) || !scalar.AsSpan().SequenceEqual(dispatched))
+        {
+            return false;
+        }
+
+        byte[] probe = new byte[length];
+        if(!NeutralityAgrees(probe, expected: true))
+        {
+            return false;
+        }
+
+        //A single set byte at each position reaches every word and every tail byte of the scan.
+        for(int index = 0; index < length; index++)
+        {
+            probe[index] = 0x80;
+            if(!NeutralityAgrees(probe, expected: false))
+            {
+                return false;
+            }
+
+            probe[index] = 0;
+        }
+    }
+
+    return true;
+}
+
+/// <summary>Checks that the scalar, word and dispatched neutrality scans all give the expected answer.</summary>
+/// <param name="bytes">The bytes to scan.</param>
+/// <param name="expected">Whether every byte is zero.</param>
+/// <returns>Whether all three scans give the expected answer.</returns>
+static bool NeutralityAgrees(byte[] bytes, bool expected)
+{
+    return ReconciliationXorScalarBackend.IsNeutral(bytes) == expected
+        && ReconciliationXorWordBackend.IsNeutral(bytes) == expected
+        && ReconciliationXor.IsNeutral(bytes) == expected;
+}
+
+/// <summary>Decodes the combined symbols of two overlapping sets in one call and compares the items with the difference.</summary>
+/// <param name="takesWholeRun">Whether the whole run is taken in at once.</param>
+/// <returns>Whether the decode is complete, gives each differing item once and reports a fitting number of symbols.</returns>
+static bool PeelRecoversDifference(bool takesWholeRun)
+{
+    ReconciliationContract contract = new(ReconciliationItemDomain.Structural, 8, 8,
+        ReconciliationContract.WellKnownChecksumKeyLow, ReconciliationContract.WellKnownChecksumKeyHigh);
+    byte[][] all = [.. Enumerable.Range(1, 8).Select(number => XorBytes(contract.ItemWidth, (ulong)number))];
+
+    //The first set lacks the last two items and the second lacks the first three, so five items differ.
+    byte[][] left = all[..6];
+    byte[][] right = all[3..];
+    string[] expected = [.. all[..3].Concat(all[6..]).Select(Convert.ToHexString).Order(StringComparer.Ordinal)];
+
+    //The items are fixed, and this many symbols is several times what their difference takes.
+    const int symbolCount = 40;
+    byte[] symbols = SymbolRun(contract, left, symbolCount);
+    ReconciliationXor.Fold(symbols, SymbolRun(contract, right, symbolCount));
+    byte[] items = new byte[symbolCount * contract.ItemWidth];
+    byte[] scratch = new byte[ReconciliationPeel.ScratchLength(symbolCount)];
+    ReconciliationPeelResult result = takesWholeRun
+        ? ReconciliationPeel.DecodeWhole(contract, symbols, items, scratch, CancellationToken.None)
+        : ReconciliationPeel.Decode(contract, symbols, items, scratch, CancellationToken.None);
+    Console.WriteLine($"INFO One-call {(takesWholeRun ? "whole-run" : "prefix")} decode: {result.DecodedCount} items; {result.AbsorbedCount} of {symbolCount} symbols");
+
+    string[] decoded = [.. Enumerable.Range(0, result.DecodedCount)
+        .Select(index => Convert.ToHexString(items, index * contract.ItemWidth, contract.ItemWidth))
+        .Order(StringComparer.Ordinal)];
+
+    return result.Outcome == ReconciliationPeelOutcome.Complete
+        && decoded.SequenceEqual(expected)
+        && (takesWholeRun ? result.AbsorbedCount == symbolCount : result.AbsorbedCount <= symbolCount);
+}
+
+/// <summary>Produces the leading symbols of a set as one consecutive run.</summary>
+/// <param name="contract">The contract to produce the symbols under.</param>
+/// <param name="items">The set's items.</param>
+/// <param name="count">The number of symbols.</param>
+/// <returns>The symbols, each a sum and then a checksum.</returns>
+static byte[] SymbolRun(ReconciliationContract contract, byte[][] items, int count)
+{
+    using ReconciliationEncoder encoder = new(contract, ReconciliationInjectivityEnforcement.Strict,
+        BaseMemoryPool.Shared, new ReconciliationCapacityHint(items.Length, count));
+    foreach(byte[] item in items)
+    {
+        encoder.Add(item);
+    }
+
+    encoder.Produce(count);
+    byte[] run = new byte[count * contract.SymbolWidth];
+    encoder.CopySymbolsTo(0, count, run);
+
+    return run;
+}
+
 /// <summary>Fills a byte array with the fixed linear congruential sequence used by XOR agreement tests.</summary>
 static byte[] XorBytes(int length, ulong seed)
 {
@@ -513,6 +669,7 @@ static async Task SmokeConsensusAsync(Action<string, bool> check)
     QuePaxaVersionedRegister<string> register = new(
         genesis,
         replicas[0],
+        ProposerEpoch.First,
         TimeSpan.Zero,
         member => endpoints[member],
         static () => new ProposalPriority(1),
@@ -564,24 +721,29 @@ static async Task SmokeConsensusAsync(Action<string, bool> check)
     RaftNode<string> runnerNode = new(replicas[0], [replicas[0]]);
     RaftRunner<string> runner = new(runnerNode);
     List<(LogIndex Index, string Command)> applied = [];
+    LoopStatus? ended = null;
     await runner.TriggerElectionAsync().ConfigureAwait(false);
     Task<LogIndex> proposal = runner.ProposeAsync("browser-runner");
     //Completing the queue before starting its consumer makes draining the synchronization boundary.
     runner.Complete();
     await runner.RunAsync(
         static (_, _, _) => ValueTask.CompletedTask,
+        EphemeralPersistence.RaftState<string>(),
+        static (divergence, _) => throw new InvalidOperationException($"A lone node reported {divergence}."),
         applyCommitted: (index, command, _) =>
         {
             applied.Add((index, command));
 
             return ValueTask.CompletedTask;
-        }).ConfigureAwait(false);
+        },
+        observeLoopEnd: status => ended = status).ConfigureAwait(false);
     LogIndex runnerIndex = await proposal.ConfigureAwait(false);
     check("Raft runner commit and apply",
         runnerIndex == LogIndex.First
         && runnerNode.CommitIndex == LogIndex.First
         && applied.Count == 1
-        && applied[0] == (LogIndex.First, "browser-runner"));
+        && applied[0] == (LogIndex.First, "browser-runner")
+        && ended?.State == LoopState.Completed);
 }
 
 /// <summary>
@@ -604,6 +766,6 @@ static void ReplicateConsensusLog(RaftNode<string> leader, RaftNode<string>[] fo
 /// <param name="Payload">The message content.</param>
 internal sealed record SmokeMessage(int Sequence, string Payload);
 
-/// <summary>Supplies explicit JSON metadata so the channel works in a trimmed wasm bundle.</summary>
+/// <summary>Supplies explicit JSON metadata so the channel works in a trimmed or ahead-of-time compiled app.</summary>
 [JsonSerializable(typeof(SmokeMessage))]
 internal sealed partial class SmokeJsonContext: JsonSerializerContext;

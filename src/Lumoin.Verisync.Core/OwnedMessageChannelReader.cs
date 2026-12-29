@@ -89,7 +89,7 @@ public sealed class OwnedMessageChannelReader<TMessage>
     /// in hand are yielded until that buffer is exhausted, so the stop takes effect at the next read from the
     /// pipe.
     /// </remarks>
-    /// <exception cref="InvalidOperationException">Thrown if the channel ends part-way through a frame, or a frame declares a payload longer than the configured maximum.</exception>
+    /// <exception cref="PeerProtocolException">Thrown if the channel ends part-way through a frame, a frame declares a payload longer than the configured maximum, or a padded frame's inner length does not fit the frame; <see cref="PeerProtocolException.Violation"/> names which.</exception>
     public async IAsyncEnumerable<TMessage> ReadAllAsync([EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         //Completion runs even when the deserializer or a protocol violation throws, so the writer side
@@ -121,7 +121,7 @@ public sealed class OwnedMessageChannelReader<TMessage>
                 {
                     if(!buffer.IsEmpty)
                     {
-                        throw new InvalidOperationException("The channel ended part-way through a frame.");
+                        throw new PeerProtocolException(PeerProtocolViolation.TornFrame, "The channel ended part-way through a frame.");
                     }
 
                     break;

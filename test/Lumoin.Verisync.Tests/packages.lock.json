@@ -350,7 +350,7 @@
       "lumoin.verisync.core": {
         "type": "Project",
         "dependencies": {
-          "Lumoin.Base": "[0.0.16, )"
+          "Lumoin.Base": "[0.0.17, )"
         }
       },
       "lumoin.verisync.json": {
@@ -361,9 +361,9 @@
       },
       "Lumoin.Base": {
         "type": "CentralTransitive",
-        "requested": "[0.0.16, )",
-        "resolved": "0.0.16",
-        "contentHash": "KRdAPr6YNM4Zq3x7iBf1h2NCajpj35h5pJq0/O0lab59eqT+ZvhQMM4M5i6XoBPRJ2vg/amYyZyHd3ABkcW8zA=="
+        "requested": "[0.0.17, )",
+        "resolved": "0.0.17",
+        "contentHash": "JOxTgL9kb9nxGybzITqxdljkxU90CLuve13Sc5fGomyNTDIn+Upe7giGx2QqgKkIQAXLKRSpuvRXIm1InKKZUQ=="
       },
       "System.Formats.Cbor": {
         "type": "CentralTransitive",

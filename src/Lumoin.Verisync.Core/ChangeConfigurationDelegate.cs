@@ -4,7 +4,7 @@ namespace Lumoin.Verisync.Core;
 /// Computes the membership a reconfiguration proposes from the membership the instance it runs at is under.
 /// </summary>
 /// <param name="current">The membership the reconfiguring attempt captured, which is what the change applies to.</param>
-/// <returns>The membership to install, which is the same chain with members added or removed.</returns>
+/// <returns>The membership to install, which is the same chain with members added or removed. A membership of another chain is refused.</returns>
 /// <remarks>
 /// <para>
 /// A delta and never an absolute set. A reconfiguration that lost its version is re-applied against the

@@ -14,6 +14,13 @@ namespace Lumoin.Verisync.Json;
 /// </summary>
 internal static class JsonMessageGuard
 {
+    /// <summary>
+    /// The parse options every codec in this assembly uses: a payload that repeats a property name at any depth
+    /// is refused, so two different byte sequences never decode to one message by one value winning.
+    /// </summary>
+    public static JsonDocumentOptions DocumentOptions { get; } = new() { AllowDuplicateProperties = false };
+
+
     public static DeserializeMessageDelegate<TMessage> FailClosed<TMessage>(DeserializeMessageDelegate<TMessage> deserialize)
     {
         ArgumentNullException.ThrowIfNull(deserialize);

@@ -80,7 +80,7 @@ internal sealed class ReconciliationItemArenaInvariantTests
             right.Add(A2);
             right.Add(A3);
 
-            using ReconciliationDecoder decoder = new(StructuralContract, pool, ReconciliationCapacityHint.None);
+            using ReconciliationDecoder decoder = new(StructuralContract, ReconciliationTestLimits.MaxAbsorbedSymbols, pool, ReconciliationCapacityHint.None);
 
             const int Cap = 200;
             for(int n = 0; n < Cap && !decoder.IsComplete; n++)

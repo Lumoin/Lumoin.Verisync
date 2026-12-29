@@ -128,6 +128,22 @@ internal sealed class MvRegisterTests
 
 
     /// <summary>
+    /// Two registers holding different values under one write dot are refused in either operand order, and two
+    /// registers that agree on the dot's value merge.
+    /// </summary>
+    [TestMethod]
+    public void MergeRefusesOneDotWithTwoValuesInEitherOrder()
+    {
+        MvRegister<string> held = MvRegister<string>.Empty.Write("x", R1);
+        MvRegister<string> conflicting = MvRegister<string>.Empty.Write("y", R1);
+
+        Assert.ThrowsExactly<InvalidOperationException>(() => held.Merge(conflicting));
+        Assert.ThrowsExactly<InvalidOperationException>(() => conflicting.Merge(held));
+        Assert.AreEqual(held, held.Merge(MvRegister<string>.Empty.Write("x", R1)));
+    }
+
+
+    /// <summary>
     /// Pins that <see cref="MvRegister{TValue}.Equals(MvRegister{TValue}?)"/> reports a null other as unequal.
     /// </summary>
     [TestMethod]

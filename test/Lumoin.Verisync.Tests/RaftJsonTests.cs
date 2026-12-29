@@ -94,13 +94,31 @@ internal sealed class RaftJsonTests
     [TestMethod]
     public void AppendReplyEnvelopeRoundTrips()
     {
-        //A successful append reply carries the follower's term, success bit, and resulting match index.
-        RaftEnvelope<int> envelope = RaftEnvelope<int>.ForAppendReply(N2, new AppendEntriesReply(new Term(5), true, new LogIndex(3)));
+        //An append reply carries the follower's term, the refusal, and the resulting match index.
+        foreach(AppendEntriesRefusal refusal in Enum.GetValues<AppendEntriesRefusal>())
+        {
+            RaftEnvelope<int> envelope = RaftEnvelope<int>.ForAppendReply(N2, new AppendEntriesReply(new Term(5), refusal, new LogIndex(3)));
 
-        RaftEnvelope<int> back = RoundTripEnvelope(envelope);
+            RaftEnvelope<int> back = RoundTripEnvelope(envelope);
 
-        Assert.AreEqual(N2, back.From);
-        Assert.AreEqual(envelope.AppendReply, back.AppendReply);
+            Assert.AreEqual(N2, back.From);
+            Assert.AreEqual(envelope.AppendReply, back.AppendReply);
+            Assert.AreEqual(refusal, back.AppendReply!.Refusal);
+        }
+    }
+
+
+    /// <summary>A refusal name the codec does not know is refused, and the same payload with a known one decodes.</summary>
+    [TestMethod]
+    public void AnUnknownAppendRefusalIsRejected()
+    {
+        string unknown = """{"from":"0100000000000000000000000000000000000000000000000000000000000000","type":"appendReply","payload":{"term":2,"refusal":"evil","matchIndex":3}}""";
+        string known = """{"from":"0100000000000000000000000000000000000000000000000000000000000000","type":"appendReply","payload":{"term":2,"refusal":"prefixMismatch","matchIndex":3}}""";
+
+        MessageDeserializationException refused = Assert.ThrowsExactly<MessageDeserializationException>(() => DeserializeEnvelope(unknown));
+
+        Assert.IsInstanceOfType<JsonException>(refused.InnerException);
+        Assert.AreEqual(new AppendEntriesReply(new Term(2), AppendEntriesRefusal.PrefixMismatch, new LogIndex(3)), DeserializeEnvelope(known).AppendReply);
     }
 
 
@@ -140,6 +158,17 @@ internal sealed class RaftJsonTests
         string json = """{"from":"0100000000000000000000000000000000000000000000000000000000000000","type":"evil","payload":{}}""";
 
         Assert.Throws<MessageDeserializationException>(() => DeserializeEnvelope(json));
+    }
+
+
+    [TestMethod]
+    public void ADuplicatedPropertyIsRejected()
+    {
+        //Both values are the same legal one, so only the repetition of the name can refuse the payload.
+        string json = """{"from":"0100000000000000000000000000000000000000000000000000000000000000","type":"voteReply","type":"voteReply","payload":{"term":1,"voteGranted":true}}""";
+
+        MessageDeserializationException refusal = Assert.ThrowsExactly<MessageDeserializationException>(() => DeserializeEnvelope(json));
+        Assert.IsInstanceOfType<System.Text.Json.JsonException>(refusal.InnerException);
     }
 
 
@@ -206,7 +235,7 @@ internal sealed class RaftJsonTests
     public void NegativeMatchIndexIsRejected()
     {
         //A match index is a non-negative log position; a negative one is malformed.
-        string json = """{"from":"0100000000000000000000000000000000000000000000000000000000000000","type":"appendReply","payload":{"term":2,"success":true,"matchIndex":-1}}""";
+        string json = """{"from":"0100000000000000000000000000000000000000000000000000000000000000","type":"appendReply","payload":{"term":2,"refusal":"none","matchIndex":-1}}""";
 
         Assert.Throws<MessageDeserializationException>(() => DeserializeEnvelope(json));
     }
@@ -231,7 +260,7 @@ internal sealed class RaftJsonTests
         RaftEnvelope<int> voteRequest = RaftEnvelope<int>.ForVoteRequest(N1, new RequestVoteRequest(Term.First, N1, LogIndex.BeforeFirst, Term.Zero));
         RaftEnvelope<int> voteReply = RaftEnvelope<int>.ForVoteReply(N1, new RequestVoteReply(Term.First, true));
         RaftEnvelope<int> appendRequest = RaftEnvelope<int>.ForAppendRequest(N1, new AppendEntriesRequest<int>(Term.First, N1, LogIndex.BeforeFirst, Term.Zero, [], LogIndex.BeforeFirst));
-        RaftEnvelope<int> appendReply = RaftEnvelope<int>.ForAppendReply(N1, new AppendEntriesReply(Term.First, true, LogIndex.BeforeFirst));
+        RaftEnvelope<int> appendReply = RaftEnvelope<int>.ForAppendReply(N1, new AppendEntriesReply(Term.First, AppendEntriesRefusal.None, LogIndex.BeforeFirst));
 
         AssertExactlyOnePayload(voteRequest);
         AssertExactlyOnePayload(voteReply);
@@ -286,7 +315,7 @@ internal sealed class RaftJsonTests
         Assert.Throws<MessageDeserializationException>(() => DeserializeEnvelope("""{"from":"0100000000000000000000000000000000000000000000000000000000000000","type":"appendRequest","payload":{"term":2,"leaderId":"0100000000000000000000000000000000000000000000000000000000000000","prevLogIndex":0,"prevLogTerm":0,"leaderCommit":0}}"""));
         Assert.Throws<MessageDeserializationException>(() => DeserializeEnvelope("""{"from":"0100000000000000000000000000000000000000000000000000000000000000","type":"appendRequest","payload":{"term":2,"leaderId":"0100000000000000000000000000000000000000000000000000000000000000","prevLogIndex":0,"prevLogTerm":0,"entries":[{"term":2}],"leaderCommit":0}}"""));
 
-        //An append reply missing its success bit.
+        //An append reply missing its refusal.
         Assert.Throws<MessageDeserializationException>(() => DeserializeEnvelope("""{"from":"0100000000000000000000000000000000000000000000000000000000000000","type":"appendReply","payload":{"term":2,"matchIndex":3}}"""));
 
         //The durable node state's three fields.
@@ -350,6 +379,34 @@ internal sealed class RaftJsonTests
             () => RaftEnvelope<int>.ForAppendRequest(N1, null!));
 
         Assert.AreEqual("request", refusal.ParamName);
+    }
+
+
+    /// <summary>
+    /// Every Raft codec factory refuses a null command delegate when the codec is built, naming the argument.
+    /// </summary>
+    [TestMethod]
+    public void CodecFactoriesRejectNullCommandDelegates()
+    {
+        Assert.AreEqual("writeCommand", Assert.ThrowsExactly<ArgumentNullException>(() => RaftJson.CreateEnvelopeSerializer<int>(null!)).ParamName);
+        Assert.AreEqual("readCommand", Assert.ThrowsExactly<ArgumentNullException>(() => RaftJson.CreateEnvelopeDeserializer<int>(null!)).ParamName);
+        Assert.AreEqual("writeCommand", Assert.ThrowsExactly<ArgumentNullException>(() => RaftJson.CreateNodeStateSerializer<int>(null!)).ParamName);
+        Assert.AreEqual("readCommand", Assert.ThrowsExactly<ArgumentNullException>(() => RaftJson.CreateNodeStateDeserializer<int>(null!)).ParamName);
+    }
+
+
+    /// <summary>
+    /// A payload lacking a required field is refused with a message that names the field.
+    /// </summary>
+    [TestMethod]
+    public void AMissingFieldIsRefusedByName()
+    {
+        MessageDeserializationException refusal = Assert.ThrowsExactly<MessageDeserializationException>(
+            () => DeserializeState("""{"votedFor":null,"log":[]}"""));
+
+        Assert.IsNotNull(refusal.InnerException);
+        Assert.AreEqual(typeof(JsonException), refusal.InnerException.GetType());
+        Assert.AreEqual("A Raft node state must carry a 'currentTerm' field.", refusal.InnerException.Message);
     }
 
 

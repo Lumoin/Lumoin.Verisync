@@ -40,7 +40,7 @@ public enum ConsensusRefusal
     /// <summary>A member's version probe was answered by a host asserting another member's identity.</summary>
     ProbeAnsweredByAnotherMember = 5,
 
-    /// <summary>The round decided a record carrying a version other than the instance's own.</summary>
+    /// <summary>The round decided a record carrying a version other than the instance's own, or naming another chain.</summary>
     MisroutedDecision = 6,
 
     /// <summary>
@@ -53,5 +53,8 @@ public enum ConsensusRefusal
     /// A member's version probe was answered under that member's identity by a store other than the admitted
     /// one.
     /// </summary>
-    ProbeAnsweredByAnotherStore = 8
+    ProbeAnsweredByAnotherStore = 8,
+
+    /// <summary>A member's catch-up query was answered with a record of another chain.</summary>
+    CatchUpAnsweredByAnotherChain = 9
 }

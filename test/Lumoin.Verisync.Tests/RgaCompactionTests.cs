@@ -7,7 +7,7 @@ namespace Lumoin.Verisync.Tests;
 
 /// <summary>
 /// Deterministic, hand-built coverage of <see cref="Rga{TValue}"/> waterline compaction under dotted
-/// removes: certified-remove retention, dropped-tombstone translation, and the rga-rle.v2 run state
+/// removes: certified-remove retention, dropped-tombstone translation, and the run-length state
 /// round-trips (two-range tombstone spans, irregular-tombstone fallback, pinned translation-span coalescing)
 /// together with the fail-closed guards. A drop now requires a certified remove-dot, so drop-site frontiers
 /// are the removed state's own <see cref="Rga{TValue}.CausalContext"/> (which covers the remove-dots), and
@@ -41,9 +41,9 @@ internal sealed class RgaCompactionTests
 
         int[] expectedValues = [1];
         Assert.AreSequenceEqual(expectedValues, compacted.Values.ToArray());
-        Assert.AreEqual(idA, compacted.TranslateAnchor(idB));
+        Assert.AreEqual(Translated.Nearest(idA), compacted.TranslateAnchor(idB));
 
-        (Rga<int> inserted, _) = compacted.InsertAfter(compacted.TranslateAnchor(idB)!, 9, R2);
+        (Rga<int> inserted, _) = compacted.InsertAfter(compacted.TranslateAnchor(idB)!.Anchor, 9, R2);
         int[] expectedAfterInsert = [1, 9];
         Assert.AreSequenceEqual(expectedAfterInsert, inserted.Values.ToArray());
     }
@@ -72,7 +72,7 @@ internal sealed class RgaCompactionTests
 
         int[] expectedValues = [1, 3];
         Assert.AreSequenceEqual(expectedValues, compacted.Values.ToArray());
-        Assert.AreEqual(idParent, compacted.TranslateAnchor(idParent));
+        Assert.AreEqual(Translated.Exact(idParent), compacted.TranslateAnchor(idParent));
 
         Dot childPredecessor = PredecessorOf(compacted, idChild);
         Assert.AreEqual(idParent, childPredecessor);
@@ -95,7 +95,7 @@ internal sealed class RgaCompactionTests
         Rga<int> compacted = removed.Compact(frontier, checkpoint);
 
         //The tombstone survives: it still maps to itself and still anchors a direct insert.
-        Assert.AreEqual(idHead, compacted.TranslateAnchor(idHead));
+        Assert.AreEqual(Translated.Exact(idHead), compacted.TranslateAnchor(idHead));
 
         (Rga<int> inserted, _) = compacted.InsertAfter(idHead, 9, R2);
         int[] expected = [9];
@@ -121,8 +121,8 @@ internal sealed class RgaCompactionTests
 
         int[] expectedValues = [1];
         Assert.AreSequenceEqual(expectedValues, compacted.Values.ToArray());
-        Assert.AreEqual(idA, compacted.TranslateAnchor(idT1));
-        Assert.AreEqual(idA, compacted.TranslateAnchor(idT2));
+        Assert.AreEqual(Translated.Nearest(idA), compacted.TranslateAnchor(idT1));
+        Assert.AreEqual(Translated.Nearest(idA), compacted.TranslateAnchor(idT2));
     }
 
 
@@ -253,7 +253,7 @@ internal sealed class RgaCompactionTests
         Assert.IsTrue(span.TargetReplica.AsSpan().SequenceEqual(R1.AsSpan()));
         Assert.IsTrue(span.RemoveReplica.AsSpan().SequenceEqual(R2.AsSpan()));
         Assert.IsEmpty(runState.IrregularTombstones);
-        Assert.AreEqual(removed, Rga<int>.FromRunState(runState));
+        Assert.AreEqual(removed, LoadRunState(runState));
     }
 
 
@@ -286,7 +286,7 @@ internal sealed class RgaCompactionTests
         Assert.IsEmpty(runState.IrregularTombstones);
         Assert.IsEmpty(runState.Translations);
         Assert.IsEmpty(runState.TranslationSpans);
-        Assert.AreEqual(x, Rga<int>.FromRunState(runState));
+        Assert.AreEqual(x, LoadRunState(runState));
     }
 
 
@@ -307,7 +307,7 @@ internal sealed class RgaCompactionTests
         VectorClock frontier = removed.CausalContext;
         ImmutableArray<SequenceCheckpointEntry<int>> checkpoint = removed.CertifiedProjection(frontier);
         Rga<int> compacted = removed.Compact(frontier, checkpoint);
-        Assert.AreEqual(idA, compacted.TranslateAnchor(idB));
+        Assert.AreEqual(Translated.Nearest(idA), compacted.TranslateAnchor(idB));
 
         //Both elements are removed, so nothing is visible; the retained head ghost's tombstone must survive the
         //compaction, or the removed head would resurface. Its tombstone serializes as the sole span.
@@ -320,15 +320,15 @@ internal sealed class RgaCompactionTests
         Assert.HasCount(1, runState.TombstoneSpans);
         Assert.AreEqual(idA.Counter, runState.TombstoneSpans[0].TargetFrom);
 
-        Rga<int> back = Rga<int>.FromRunState(runState);
+        Rga<int> back = LoadRunState(runState);
         Assert.AreEqual(compacted, back);
-        Assert.AreEqual(idA, back.TranslateAnchor(idB));
+        Assert.AreEqual(Translated.Nearest(idA), back.TranslateAnchor(idB));
     }
 
 
     /// <summary>
     /// (c) A legacy tombstone (empty remove-dots) cannot become a span, so it serializes as an irregular entry
-    /// and round-trips, carrying the retain-forever v1 load.
+    /// and round-trips, carrying the load that is retained forever.
     /// </summary>
     [TestMethod]
     public void ALegacyTombstoneRoundTripsThroughAnIrregularEntry()
@@ -343,7 +343,7 @@ internal sealed class RgaCompactionTests
         Assert.IsEmpty(runState.TombstoneSpans);
         Assert.HasCount(1, runState.IrregularTombstones);
         Assert.IsEmpty(runState.IrregularTombstones[0].RemoveDots);
-        Assert.AreEqual(x, Rga<int>.FromRunState(runState));
+        Assert.AreEqual(x, LoadRunState(runState));
     }
 
 
@@ -363,7 +363,7 @@ internal sealed class RgaCompactionTests
         Assert.IsEmpty(runState.TombstoneSpans);
         Assert.HasCount(1, runState.IrregularTombstones);
         Assert.HasCount(2, runState.IrregularTombstones[0].RemoveDots);
-        Assert.AreEqual(x, Rga<int>.FromRunState(runState));
+        Assert.AreEqual(x, LoadRunState(runState));
     }
 
 
@@ -387,17 +387,17 @@ internal sealed class RgaCompactionTests
         RgaRunState<int> runState = resurrected.ToRunState();
         Assert.HasCount(1, runState.Translations);
         Assert.IsEmpty(runState.TranslationSpans);
-        Assert.AreEqual(resurrected, Rga<int>.FromRunState(runState));
+        Assert.AreEqual(resurrected, LoadRunState(runState));
     }
 
 
     /// <summary>
-    /// (f) FromRunState fails closed on the v2-shape violations: overlapping span targets, a span/irregular
+    /// (f) FromRunState fails closed on the run-shape violations: overlapping span targets, a span/irregular
     /// duplicate target, a translation span landing on a vertex, translation-span bounds, and remove-dot
     /// arithmetic overflow.
     /// </summary>
     [TestMethod]
-    public void FromRunStateFailsClosedOnV2ShapeViolations()
+    public void FromRunStateFailsClosedOnRunShapeViolations()
     {
         VectorClockState oneAxis = new([new ReplicaCounterEntry(Bytes(R1), 2)]);
         RgaRunEntry<int> chain = new(DotStateOf(new Dot(R1, 1)), null, [1, 2]);
@@ -407,45 +407,47 @@ internal sealed class RgaCompactionTests
         RgaTombstoneSpan spanOne = new(Bytes(R1), 1, 2, Bytes(R2), 1);
         RgaTombstoneSpan spanTwo = new(Bytes(R1), 2, 3, Bytes(R2), 5);
         RgaRunState<int> overlappingSpans = new(spanContext, [], [spanOne, spanTwo], [], [], []);
-        Assert.ThrowsExactly<ArgumentException>(() => Rga<int>.FromRunState(overlappingSpans));
+        Assert.ThrowsExactly<ArgumentException>(() => LoadRunState(overlappingSpans));
 
         //A span target that also appears in an irregular tombstone.
         RgaTombstoneSpan span = new(Bytes(R1), 1, 1, Bytes(R2), 1);
         RgaConcurrentTombstone irregular = new(DotStateOf(new Dot(R1, 1)), [DotStateOf(new Dot(R2, 2))]);
         VectorClockState dupContext = new([new ReplicaCounterEntry(Bytes(R1), 1), new ReplicaCounterEntry(Bytes(R2), 2)]);
         RgaRunState<int> spanIrregularDuplicate = new(dupContext, [], [span], [irregular], [], []);
-        Assert.ThrowsExactly<ArgumentException>(() => Rga<int>.FromRunState(spanIrregularDuplicate));
+        Assert.ThrowsExactly<ArgumentException>(() => LoadRunState(spanIrregularDuplicate));
 
         //A translation span whose expanded dropped dots land on existing vertices.
         RgaTranslationSpan landsOnVertex = new(Bytes(R1), 1, 2, DotStateOf(new Dot(R1, 1)));
         RgaRunState<int> translationSpanOnVertex = new(oneAxis, [chain], [], [], [], [landsOnVertex]);
-        Assert.ThrowsExactly<ArgumentException>(() => Rga<int>.FromRunState(translationSpanOnVertex));
+        Assert.ThrowsExactly<ArgumentException>(() => LoadRunState(translationSpanOnVertex));
 
         //A translation span with ToCounter below FromCounter is invalid bounds.
         RgaTranslationSpan invalidBounds = new(Bytes(R2), 3, 2, DotStateOf(new Dot(R1, 1)));
         RgaRunState<int> translationSpanBounds = new(oneAxis, [chain], [], [], [], [invalidBounds]);
-        Assert.ThrowsExactly<ArgumentException>(() => Rga<int>.FromRunState(translationSpanBounds));
+        Assert.ThrowsExactly<ArgumentException>(() => LoadRunState(translationSpanBounds));
 
-        //A two-range span whose remove-dot arithmetic overflows int. The context covers the remove axis up
-        //to int.MaxValue, so the coverage check cannot mask the overflow guard: without the guard the
+        //A two-range span whose remove-dot arithmetic overflows long. The context covers the remove axis up
+        //to long.MaxValue, so the coverage check cannot mask the overflow guard: without the guard the
         //wrapped negative counters would sail past coverage and be admitted.
-        VectorClockState wideContext = new([new ReplicaCounterEntry(Bytes(R1), 3), new ReplicaCounterEntry(Bytes(R2), int.MaxValue)]);
-        RgaTombstoneSpan overflowSpan = new(Bytes(R1), 1, 2, Bytes(R2), int.MaxValue);
+        VectorClockState wideContext = new([new ReplicaCounterEntry(Bytes(R1), 3), new ReplicaCounterEntry(Bytes(R2), long.MaxValue)]);
+        RgaTombstoneSpan overflowSpan = new(Bytes(R1), 1, 2, Bytes(R2), long.MaxValue);
         RgaRunState<int> removeDotOverflow = new(wideContext, [], [overflowSpan], [], [], []);
-        Assert.ThrowsExactly<ArgumentException>(() => Rga<int>.FromRunState(removeDotOverflow));
+        ArgumentException removeOverflowFault = Assert.ThrowsExactly<ArgumentException>(() => LoadRunState(removeDotOverflow));
+        Assert.Contains("remove-dot counters overflow", removeOverflowFault.Message);
 
         //The single-element companion at the same bound does not overflow and loads: the guard rejects
         //arithmetic, not magnitude.
-        RgaTombstoneSpan atTheBound = new(Bytes(R1), 1, 1, Bytes(R2), int.MaxValue);
+        RgaTombstoneSpan atTheBound = new(Bytes(R1), 1, 1, Bytes(R2), long.MaxValue);
         RgaRunState<int> loadable = new(wideContext, [], [atTheBound], [], [], []);
-        Assert.AreEqual(0, Rga<int>.FromRunState(loadable).Count);
+        Assert.AreEqual(0, LoadRunState(loadable).Count);
 
         //A run whose expanded vertex counters would overflow is rejected the same way — the wrapped
         //negative counter would otherwise slip past both the positivity and coverage checks.
-        VectorClockState runContext = new([new ReplicaCounterEntry(Bytes(R1), int.MaxValue)]);
-        RgaRunEntry<int> overflowRun = new(DotStateOf(new Dot(R1, int.MaxValue)), null, [1, 2]);
+        VectorClockState runContext = new([new ReplicaCounterEntry(Bytes(R1), long.MaxValue)]);
+        RgaRunEntry<int> overflowRun = new(DotStateOf(new Dot(R1, long.MaxValue)), null, [1, 2]);
         RgaRunState<int> runOverflow = new(runContext, [overflowRun], [], [], [], []);
-        Assert.ThrowsExactly<ArgumentException>(() => Rga<int>.FromRunState(runOverflow));
+        ArgumentException runOverflowFault = Assert.ThrowsExactly<ArgumentException>(() => LoadRunState(runOverflow));
+        Assert.Contains("vertex counters overflow", runOverflowFault.Message);
     }
 
 
@@ -514,7 +516,7 @@ internal sealed class RgaCompactionTests
 
         Assert.ThrowsExactly<InvalidOperationException>(() => compacted.ToState());
 
-        //A never-compacted instance with no dotted removes still round-trips through the v1 state shape.
+        //A never-compacted instance with no dotted removes still round-trips through the flat state shape.
         Assert.AreEqual(withB, Rga<int>.FromState(withB.ToState()));
     }
 
@@ -534,8 +536,8 @@ internal sealed class RgaCompactionTests
         Rga<int> compacted = removed.Compact(frontier, checkpoint);
         Dot unknown = new(R2, 99);
 
-        Assert.AreEqual(idA, compacted.TranslateAnchor(idA));
-        Assert.AreEqual(idA, compacted.TranslateAnchor(idB));
+        Assert.AreEqual(Translated.Exact(idA), compacted.TranslateAnchor(idA));
+        Assert.AreEqual(Translated.Nearest(idA), compacted.TranslateAnchor(idB));
         Assert.IsNull(compacted.TranslateAnchor(unknown));
     }
 
@@ -546,7 +548,7 @@ internal sealed class RgaCompactionTests
     /// each fail closed.
     /// </summary>
     /// <remarks>
-    /// The v2-shape span/translation-span violations live in the (f) case above.
+    /// The span/translation-span violations live in the (f) case above.
     /// </remarks>
     [TestMethod]
     public void FromRunStateValidatesItsInput()
@@ -554,19 +556,21 @@ internal sealed class RgaCompactionTests
         VectorClockState context = new([new ReplicaCounterEntry(Bytes(R1), 1)]);
         RgaRunEntry<int> headRun = new(DotStateOf(new Dot(R1, 1)), null, [1]);
 
-        //A translation whose target is not a vertex breaks servability.
+        //A translation whose target is not a vertex breaks servability. The context covers the dropped dot, so
+        //the coverage guard cannot mask the dangling target.
+        VectorClockState droppedContext = new([new ReplicaCounterEntry(Bytes(R1), 5)]);
         RgaTranslationEntry danglingTranslation = new(DotStateOf(new Dot(R1, 5)), DotStateOf(new Dot(R2, 7)));
-        RgaRunState<int> danglingTarget = new(context, [headRun], [], [], [danglingTranslation], []);
-        Assert.ThrowsExactly<ArgumentException>(() => Rga<int>.FromRunState(danglingTarget));
+        RgaRunState<int> danglingTarget = new(droppedContext, [headRun], [], [], [danglingTranslation], []);
+        Assert.ThrowsExactly<ArgumentException>(() => LoadRunState(danglingTarget));
 
         //An empty run cannot expand into any vertex.
         RgaRunState<int> emptyRun = new(context, [new RgaRunEntry<int>(DotStateOf(new Dot(R1, 1)), null, [])], [], [], [], []);
-        Assert.ThrowsExactly<ArgumentException>(() => Rga<int>.FromRunState(emptyRun));
+        Assert.ThrowsExactly<ArgumentException>(() => LoadRunState(emptyRun));
 
         //Two runs minting the same dot collide.
         RgaRunEntry<int> duplicateRun = new(DotStateOf(new Dot(R1, 1)), null, [2]);
         RgaRunState<int> duplicateDots = new(context, [headRun, duplicateRun], [], [], [], []);
-        Assert.ThrowsExactly<ArgumentException>(() => Rga<int>.FromRunState(duplicateDots));
+        Assert.ThrowsExactly<ArgumentException>(() => LoadRunState(duplicateDots));
 
         //A translation whose dropped dot is a live vertex (present and not a tombstone target) is a W-shape
         //forgery — the tombstoned ghost-plus-witness shape remains legal, this one does not.
@@ -574,7 +578,7 @@ internal sealed class RgaCompactionTests
         RgaRunEntry<int> twoRun = new(DotStateOf(new Dot(R1, 1)), null, [1, 2]);
         RgaTranslationEntry wShape = new(DotStateOf(new Dot(R1, 2)), DotStateOf(new Dot(R1, 1)));
         RgaRunState<int> wShapeState = new(twoContext, [twoRun], [], [], [wShape], []);
-        Assert.ThrowsExactly<ArgumentException>(() => Rga<int>.FromRunState(wShapeState));
+        Assert.ThrowsExactly<ArgumentException>(() => LoadRunState(wShapeState));
     }
 
 
@@ -615,8 +619,8 @@ internal sealed class RgaCompactionTests
         Assert.AreEqual(idB.Counter, span.FromCounter);
         Assert.AreEqual(idC.Counter, span.ToCounter);
         AssertDotStateEquals(DotStateOf(idA), span.Target);
-        Assert.AreEqual(idA, compacted.TranslateAnchor(idB));
-        Assert.AreEqual(idA, compacted.TranslateAnchor(idC));
+        Assert.AreEqual(Translated.Nearest(idA), compacted.TranslateAnchor(idB));
+        Assert.AreEqual(Translated.Nearest(idA), compacted.TranslateAnchor(idC));
     }
 
 
@@ -635,7 +639,7 @@ internal sealed class RgaCompactionTests
         RgaTombstoneSpan span1 = new(Bytes(R1), 5, 5, Bytes(R2), 10);
         RgaTombstoneSpan span2 = new(Bytes(R1), 6, 6, Bytes(R2), 999);
 
-        Rga<int> x = Rga<int>.FromRunState(new RgaRunState<int>(context, [vertex1, vertex2], [span1, span2], [], [], []));
+        Rga<int> x = LoadRunState(new RgaRunState<int>(context, [vertex1, vertex2], [span1, span2], [], [], []));
 
         RgaRunState<int> runState = x.ToRunState();
 
@@ -654,38 +658,38 @@ internal sealed class RgaCompactionTests
 
         RgaConcurrentTombstone defaultRemoveDots = new(DotStateOf(new Dot(R1, 1)), default);
         RgaRunState<int> defaultRemoveDotsState = new(context, [], [], [defaultRemoveDots], [], []);
-        Assert.ThrowsExactly<ArgumentException>(() => Rga<int>.FromRunState(defaultRemoveDotsState));
+        Assert.ThrowsExactly<ArgumentException>(() => LoadRunState(defaultRemoveDotsState));
 
         RgaConcurrentTombstone zeroTarget = new(DotStateOf(new Dot(R1, 0)), [DotStateOf(new Dot(R2, 1))]);
         RgaRunState<int> zeroTargetState = new(context, [], [], [zeroTarget], [], []);
-        Assert.ThrowsExactly<ArgumentException>(() => Rga<int>.FromRunState(zeroTargetState));
+        Assert.ThrowsExactly<ArgumentException>(() => LoadRunState(zeroTargetState));
 
         RgaConcurrentTombstone zeroRemoveDot = new(DotStateOf(new Dot(R1, 1)), [DotStateOf(new Dot(R2, 0))]);
         RgaRunState<int> zeroRemoveDotState = new(context, [], [], [zeroRemoveDot], [], []);
-        Assert.ThrowsExactly<ArgumentException>(() => Rga<int>.FromRunState(zeroRemoveDotState));
+        Assert.ThrowsExactly<ArgumentException>(() => LoadRunState(zeroRemoveDotState));
 
         RgaConcurrentTombstone withinDuplicate = new(DotStateOf(new Dot(R1, 1)), [DotStateOf(new Dot(R2, 1)), DotStateOf(new Dot(R2, 1))]);
         RgaRunState<int> withinDuplicateState = new(context, [], [], [withinDuplicate], [], []);
         //The within-entry guard is pinned by its own message: without it the duplicate is accepted or trips the
         //cross-entry guard, whose message differs.
-        ArgumentException withinDuplicateFault = Assert.ThrowsExactly<ArgumentException>(() => Rga<int>.FromRunState(withinDuplicateState));
+        ArgumentException withinDuplicateFault = Assert.ThrowsExactly<ArgumentException>(() => LoadRunState(withinDuplicateState));
         Assert.Contains("appears more than once in a tombstone", withinDuplicateFault.Message);
 
         RgaRunEntry<int> vertexRun = new(DotStateOf(new Dot(R2, 1)), null, [1]);
         RgaConcurrentTombstone collidingRemoveDot = new(DotStateOf(new Dot(R1, 1)), [DotStateOf(new Dot(R2, 1))]);
         RgaRunState<int> collidingState = new(context, [vertexRun], [], [collidingRemoveDot], [], []);
-        Assert.ThrowsExactly<ArgumentException>(() => Rga<int>.FromRunState(collidingState));
+        Assert.ThrowsExactly<ArgumentException>(() => LoadRunState(collidingState));
 
         VectorClockState uncoveredContext = new([new ReplicaCounterEntry(Bytes(R1), 1)]);
         RgaConcurrentTombstone uncoveredRemoveDot = new(DotStateOf(new Dot(R1, 1)), [DotStateOf(new Dot(R2, 1))]);
         RgaRunState<int> uncoveredState = new(uncoveredContext, [], [], [uncoveredRemoveDot], [], []);
-        Assert.ThrowsExactly<ArgumentException>(() => Rga<int>.FromRunState(uncoveredState));
+        Assert.ThrowsExactly<ArgumentException>(() => LoadRunState(uncoveredState));
 
         RgaConcurrentTombstone crossFirst = new(DotStateOf(new Dot(R1, 1)), [DotStateOf(new Dot(R2, 1))]);
         RgaConcurrentTombstone crossSecond = new(DotStateOf(new Dot(R1, 2)), [DotStateOf(new Dot(R2, 1))]);
         VectorClockState crossContext = new([new ReplicaCounterEntry(Bytes(R1), 2), new ReplicaCounterEntry(Bytes(R2), 1)]);
         RgaRunState<int> crossState = new(crossContext, [], [], [crossFirst, crossSecond], [], []);
-        Assert.ThrowsExactly<ArgumentException>(() => Rga<int>.FromRunState(crossState));
+        Assert.ThrowsExactly<ArgumentException>(() => LoadRunState(crossState));
     }
 
 
@@ -709,8 +713,8 @@ internal sealed class RgaCompactionTests
 
         Assert.HasCount(2, runState.Translations);
         Assert.IsEmpty(runState.TranslationSpans);
-        Assert.AreEqual(idA, compacted.TranslateAnchor(idB));
-        Assert.AreEqual(idA, compacted.TranslateAnchor(idC));
+        Assert.AreEqual(Translated.Nearest(idA), compacted.TranslateAnchor(idB));
+        Assert.AreEqual(Translated.Nearest(idA), compacted.TranslateAnchor(idC));
     }
 
 
@@ -730,7 +734,7 @@ internal sealed class RgaCompactionTests
         RgaTombstoneSpan span1 = new(Bytes(R1), 5, 5, Bytes(R2), 10);
         RgaTombstoneSpan span2 = new(Bytes(R3), 6, 6, Bytes(R2), 11);
 
-        Rga<int> x = Rga<int>.FromRunState(new RgaRunState<int>(context, [vertex1, vertex2], [span1, span2], [], [], []));
+        Rga<int> x = LoadRunState(new RgaRunState<int>(context, [vertex1, vertex2], [span1, span2], [], [], []));
 
         RgaRunState<int> runState = x.ToRunState();
 
@@ -748,7 +752,21 @@ internal sealed class RgaCompactionTests
         RgaTranslationSpan uncoveredSpan = new(Bytes(R2), 1, 1, DotStateOf(new Dot(R1, 1)));
         RgaRunState<int> state = new(context, [vertexRun], [], [], [], [uncoveredSpan]);
 
-        Assert.ThrowsExactly<ArgumentException>(() => Rga<int>.FromRunState(state));
+        Assert.ThrowsExactly<ArgumentException>(() => LoadRunState(state));
+    }
+
+
+    /// <summary>A translation span whose last counter is long.MaxValue loads and resolves that one dot.</summary>
+    [TestMethod]
+    public void FromRunStateLoadsATranslationSpanEndingAtTheLargestCounter()
+    {
+        VectorClockState context = new([new ReplicaCounterEntry(Bytes(R1), 1), new ReplicaCounterEntry(Bytes(R2), long.MaxValue)]);
+        RgaRunEntry<int> vertexRun = new(DotStateOf(new Dot(R1, 1)), null, [1]);
+        RgaTranslationSpan lastSpan = new(Bytes(R2), long.MaxValue, long.MaxValue, DotStateOf(new Dot(R1, 1)));
+
+        Rga<int> loaded = LoadRunState(new RgaRunState<int>(context, [vertexRun], [], [], [], [lastSpan]));
+
+        Assert.AreEqual(Translated.Nearest(new Dot(R1, 1)), loaded.TranslateAnchor(new Dot(R2, long.MaxValue)));
     }
 
 
@@ -760,19 +778,93 @@ internal sealed class RgaCompactionTests
         RgaRunEntry<int> headRun = new(DotStateOf(new Dot(R1, 1)), null, [1]);
 
         RgaRunState<int> runsDefault = new(context, default, [], [], [], []);
-        Assert.ThrowsExactly<ArgumentException>(() => Rga<int>.FromRunState(runsDefault));
+        Assert.ThrowsExactly<ArgumentException>(() => LoadRunState(runsDefault));
 
         RgaRunState<int> spansDefault = new(context, [headRun], default, [], [], []);
-        Assert.ThrowsExactly<ArgumentException>(() => Rga<int>.FromRunState(spansDefault));
+        Assert.ThrowsExactly<ArgumentException>(() => LoadRunState(spansDefault));
 
         RgaRunState<int> irregularsDefault = new(context, [headRun], [], default, [], []);
-        Assert.ThrowsExactly<ArgumentException>(() => Rga<int>.FromRunState(irregularsDefault));
+        Assert.ThrowsExactly<ArgumentException>(() => LoadRunState(irregularsDefault));
 
         RgaRunState<int> translationsDefault = new(context, [headRun], [], [], default, []);
-        Assert.ThrowsExactly<ArgumentException>(() => Rga<int>.FromRunState(translationsDefault));
+        Assert.ThrowsExactly<ArgumentException>(() => LoadRunState(translationsDefault));
 
         RgaRunState<int> translationSpansDefault = new(context, [headRun], [], [], [], default);
-        Assert.ThrowsExactly<ArgumentException>(() => Rga<int>.FromRunState(translationSpansDefault));
+        Assert.ThrowsExactly<ArgumentException>(() => LoadRunState(translationSpansDefault));
+    }
+
+
+    /// <summary>
+    /// A null in any array of entries, spans or remove-dots is refused by the rule naming that array, and the
+    /// state that differs by the null alone restores.
+    /// </summary>
+    [TestMethod]
+    public void FromRunStateRejectsANullInAnyArray()
+    {
+        VectorClockState context = new([new ReplicaCounterEntry(Bytes(R1), 4), new ReplicaCounterEntry(Bytes(R2), 3)]);
+        RgaConcurrentTombstone irregular = new(DotStateOf(new Dot(R1, 2)), [DotStateOf(new Dot(R2, 2)), DotStateOf(new Dot(R2, 3))]);
+        RgaRunState<int> honest = new(
+            context,
+            [new RgaRunEntry<int>(DotStateOf(new Dot(R1, 1)), null, [1, 2])],
+            [new RgaTombstoneSpan(Bytes(R1), 1, 1, Bytes(R2), 1)],
+            [irregular],
+            [new RgaTranslationEntry(DotStateOf(new Dot(R1, 3)), DotStateOf(new Dot(R1, 1)))],
+            [new RgaTranslationSpan(Bytes(R1), 4, 4, DotStateOf(new Dot(R1, 1)))]);
+
+        Assert.AreEqual(Translated.Nearest(new Dot(R1, 1)), LoadRunState(honest).TranslateAnchor(new Dot(R1, 4)));
+
+        (RgaRunState<int> State, string Rule)[] refused =
+        [
+            (honest with { Runs = honest.Runs.Add(null!) }, "cannot carry a null run"),
+            (honest with { TombstoneSpans = honest.TombstoneSpans.Add(null!) }, "cannot carry a null tombstone span"),
+            (honest with { IrregularTombstones = honest.IrregularTombstones.Add(null!) }, "cannot carry a null irregular tombstone"),
+            (honest with { IrregularTombstones = [irregular with { RemoveDots = irregular.RemoveDots.Add(null!) }] }, "cannot carry a null remove dot"),
+            (honest with { Translations = honest.Translations.Add(null!) }, "cannot carry a null translation entry"),
+            (honest with { TranslationSpans = honest.TranslationSpans.Add(null!) }, "cannot carry a null translation span")
+        ];
+
+        foreach((RgaRunState<int> state, string rule) in refused)
+        {
+            ArgumentException thrown = Assert.ThrowsExactly<ArgumentException>(() => LoadRunState(state), rule);
+
+            Assert.AreEqual("state", thrown.ParamName);
+            Assert.Contains(rule, thrown.Message);
+        }
+    }
+
+
+    /// <summary>
+    /// A null in place of a required dot inside a run, a tombstone or a translation is refused by the rule naming
+    /// that dot, and the state that differs by the null alone restores.
+    /// </summary>
+    [TestMethod]
+    public void FromRunStateRejectsANullRequiredReferenceInsideAnEntry()
+    {
+        VectorClockState context = new([new ReplicaCounterEntry(Bytes(R1), 4), new ReplicaCounterEntry(Bytes(R2), 2)]);
+        RgaRunEntry<int> run = new(DotStateOf(new Dot(R1, 1)), null, [1, 2]);
+        RgaConcurrentTombstone irregular = new(DotStateOf(new Dot(R1, 2)), [DotStateOf(new Dot(R2, 1)), DotStateOf(new Dot(R2, 2))]);
+        RgaTranslationEntry translation = new(DotStateOf(new Dot(R1, 3)), DotStateOf(new Dot(R1, 1)));
+        RgaTranslationSpan span = new(Bytes(R1), 4, 4, DotStateOf(new Dot(R1, 1)));
+        RgaRunState<int> honest = new(context, [run], [], [irregular], [translation], [span]);
+
+        Assert.AreEqual(Translated.Nearest(new Dot(R1, 1)), LoadRunState(honest).TranslateAnchor(new Dot(R1, 4)));
+
+        (RgaRunState<int> State, string Rule)[] refused =
+        [
+            (honest with { Runs = [run with { First = null! }] }, "A run cannot carry a null first dot"),
+            (honest with { IrregularTombstones = [irregular with { Target = null! }] }, "An irregular tombstone cannot carry a null target"),
+            (honest with { Translations = [translation with { Target = null! }] }, "A translation cannot carry a null target"),
+            (honest with { Translations = [translation with { Dropped = null! }] }, "A translation cannot carry a null dropped dot"),
+            (honest with { TranslationSpans = [span with { Target = null! }] }, "A translation span cannot carry a null target")
+        ];
+
+        foreach((RgaRunState<int> state, string rule) in refused)
+        {
+            ArgumentException thrown = Assert.ThrowsExactly<ArgumentException>(() => LoadRunState(state), rule);
+
+            Assert.AreEqual("state", thrown.ParamName);
+            Assert.StartsWith(rule, thrown.Message);
+        }
     }
 
 
@@ -798,7 +890,7 @@ internal sealed class RgaCompactionTests
     [TestMethod]
     public void FromRunStateRejectsNullState()
     {
-        Assert.ThrowsExactly<ArgumentNullException>(() => Rga<int>.FromRunState(null!));
+        Assert.ThrowsExactly<ArgumentNullException>(() => LoadRunState(null!));
     }
 
 
@@ -817,7 +909,7 @@ internal sealed class RgaCompactionTests
         RgaTranslationEntry dropOnR3 = new(DotStateOf(new Dot(R3, 2)), DotStateOf(new Dot(R3, 1)));
         RgaTranslationEntry dropOnR1 = new(DotStateOf(new Dot(R1, 2)), DotStateOf(new Dot(R1, 1)));
 
-        Rga<int> x = Rga<int>.FromRunState(new RgaRunState<int>(context, [head1, head3], [], [], [dropOnR3, dropOnR1], []));
+        Rga<int> x = LoadRunState(new RgaRunState<int>(context, [head1, head3], [], [], [dropOnR3, dropOnR1], []));
 
         RgaRunState<int> runState = x.ToRunState();
 
@@ -835,15 +927,15 @@ internal sealed class RgaCompactionTests
     }
 
 
-    /// <summary>A run whose expanded counters land exactly at int.MaxValue (no arithmetic overflow) still loads.</summary>
+    /// <summary>A run whose expanded counters land exactly at long.MaxValue (no arithmetic overflow) still loads.</summary>
     [TestMethod]
     public void FromRunStateAcceptsARunAtTheOverflowBoundary()
     {
-        VectorClockState context = new([new ReplicaCounterEntry(Bytes(R1), int.MaxValue)]);
-        RgaRunEntry<int> boundaryRun = new(DotStateOf(new Dot(R1, int.MaxValue)), null, [1]);
+        VectorClockState context = new([new ReplicaCounterEntry(Bytes(R1), long.MaxValue)]);
+        RgaRunEntry<int> boundaryRun = new(DotStateOf(new Dot(R1, long.MaxValue)), null, [1]);
         RgaRunState<int> state = new(context, [boundaryRun], [], [], [], []);
 
-        Assert.AreEqual(1, Rga<int>.FromRunState(state).Count);
+        Assert.AreEqual(1, LoadRunState(state).Count);
     }
 
 
@@ -855,18 +947,18 @@ internal sealed class RgaCompactionTests
         RgaRunEntry<int> vertexRun = new(DotStateOf(new Dot(R2, 1)), null, [1]);
         RgaTombstoneSpan collidingSpan = new(Bytes(R1), 1, 1, Bytes(R2), 1);
         RgaRunState<int> collideState = new(collideContext, [vertexRun], [collidingSpan], [], [], []);
-        Assert.ThrowsExactly<ArgumentException>(() => Rga<int>.FromRunState(collideState));
+        Assert.ThrowsExactly<ArgumentException>(() => LoadRunState(collideState));
 
         VectorClockState uncoveredContext = new([new ReplicaCounterEntry(Bytes(R1), 1)]);
         RgaTombstoneSpan uncoveredSpan = new(Bytes(R1), 1, 1, Bytes(R2), 1);
         RgaRunState<int> uncoveredState = new(uncoveredContext, [], [uncoveredSpan], [], [], []);
-        Assert.ThrowsExactly<ArgumentException>(() => Rga<int>.FromRunState(uncoveredState));
+        Assert.ThrowsExactly<ArgumentException>(() => LoadRunState(uncoveredState));
 
         VectorClockState duplicateContext = new([new ReplicaCounterEntry(Bytes(R1), 2), new ReplicaCounterEntry(Bytes(R2), 1)]);
         RgaTombstoneSpan spanOne = new(Bytes(R1), 1, 1, Bytes(R2), 1);
         RgaTombstoneSpan spanTwo = new(Bytes(R1), 2, 2, Bytes(R2), 1);
         RgaRunState<int> duplicateState = new(duplicateContext, [], [spanOne, spanTwo], [], [], []);
-        Assert.ThrowsExactly<ArgumentException>(() => Rga<int>.FromRunState(duplicateState));
+        Assert.ThrowsExactly<ArgumentException>(() => LoadRunState(duplicateState));
     }
 
 
@@ -890,7 +982,7 @@ internal sealed class RgaCompactionTests
         ImmutableArray<SequenceCheckpointEntry<int>> checkpoint2 = merged.CertifiedProjection(frontier2);
         Rga<int> second = merged.Compact(frontier2, checkpoint2);
 
-        Assert.AreEqual(idX, second.TranslateAnchor(idB));
+        Assert.AreEqual(Translated.Nearest(idX), second.TranslateAnchor(idB));
     }
 
 
@@ -921,7 +1013,7 @@ internal sealed class RgaCompactionTests
         RgaRunState<int> state = new(context, [head, child], [], [], [], []);
 
         int[] expected = [10, 20];
-        Assert.AreSequenceEqual(expected, Rga<int>.FromRunState(state).Values.ToArray());
+        Assert.AreSequenceEqual(expected, LoadRunState(state).Values.ToArray());
     }
 
 
@@ -978,9 +1070,9 @@ internal sealed class RgaCompactionTests
         Assert.IsEmpty(runState.TranslationSpans);
         Assert.HasCount(2, runState.Translations);
 
-        Rga<int> roundTripped = Rga<int>.FromRunState(runState);
-        Assert.AreEqual(idA, roundTripped.TranslateAnchor(idX));
-        Assert.AreEqual(idQ, roundTripped.TranslateAnchor(idY));
+        Rga<int> roundTripped = LoadRunState(runState);
+        Assert.AreEqual(Translated.Nearest(idA), roundTripped.TranslateAnchor(idX));
+        Assert.AreEqual(Translated.Nearest(idQ), roundTripped.TranslateAnchor(idY));
     }
 
 
@@ -1012,7 +1104,7 @@ internal sealed class RgaCompactionTests
         RgaRunEntry<int> run = new(DotStateOf(new Dot(R1, 1)), null, [10]);
         RgaRunState<int> state = new(context, [run], [], [], [], []);
 
-        Assert.ThrowsExactly<ArgumentException>(() => Rga<int>.FromRunState(state));
+        Assert.ThrowsExactly<ArgumentException>(() => LoadRunState(state));
     }
 
 
@@ -1024,15 +1116,15 @@ internal sealed class RgaCompactionTests
 
         RgaTombstoneSpan targetFromTooLow = new(Bytes(R1), 0, 0, Bytes(R2), 1);
         RgaRunState<int> targetFromState = new(context, [], [targetFromTooLow], [], [], []);
-        Assert.ThrowsExactly<ArgumentException>(() => Rga<int>.FromRunState(targetFromState));
+        Assert.ThrowsExactly<ArgumentException>(() => LoadRunState(targetFromState));
 
         RgaTombstoneSpan targetToBelowFrom = new(Bytes(R1), 2, 1, Bytes(R2), 1);
         RgaRunState<int> targetToState = new(context, [], [targetToBelowFrom], [], [], []);
-        Assert.ThrowsExactly<ArgumentException>(() => Rga<int>.FromRunState(targetToState));
+        Assert.ThrowsExactly<ArgumentException>(() => LoadRunState(targetToState));
 
         RgaTombstoneSpan removeFromTooLow = new(Bytes(R1), 1, 1, Bytes(R2), 0);
         RgaRunState<int> removeFromState = new(context, [], [removeFromTooLow], [], [], []);
-        Assert.ThrowsExactly<ArgumentException>(() => Rga<int>.FromRunState(removeFromState));
+        Assert.ThrowsExactly<ArgumentException>(() => LoadRunState(removeFromState));
     }
 
 
@@ -1040,7 +1132,96 @@ internal sealed class RgaCompactionTests
     [TestMethod]
     public void CompactRejectsNullFrontier()
     {
-        Assert.ThrowsExactly<ArgumentNullException>(() => Rga<int>.Empty.Compact(null!, ImmutableArray<SequenceCheckpointEntry<int>>.Empty));
+        ArgumentNullException thrown = Assert.ThrowsExactly<ArgumentNullException>(() => Rga<int>.Empty.Compact(null!, ImmutableArray<SequenceCheckpointEntry<int>>.Empty));
+
+        Assert.AreEqual("stabilityFrontier", thrown.ParamName);
+    }
+
+
+    /// <summary>A compaction that drops nothing returns the array it was called on.</summary>
+    [TestMethod]
+    public void CompactReturnsTheSameArrayWhenNothingDrops()
+    {
+        (Rga<int> array, Dot head) = Rga<int>.Empty.InsertAtHead(1, R1);
+        (array, _) = array.InsertAfter(head, 2, R1);
+        VectorClock frontier = array.CausalContext;
+
+        Rga<int> compacted = array.Compact(frontier, array.CertifiedProjection(frontier));
+
+        Assert.AreSame(array, compacted);
+    }
+
+
+    /// <summary>A run-length state may translate a dropped dot whose counter is one, the smallest a dot carries.</summary>
+    [TestMethod]
+    public void FromRunStateAcceptsATranslationOfADroppedDotWithCounterOne()
+    {
+        VectorClockState context = new([new ReplicaCounterEntry(Bytes(R1), 1), new ReplicaCounterEntry(Bytes(R2), 1)]);
+        RgaRunEntry<int> head = new(DotStateOf(new Dot(R1, 1)), null, [1]);
+        RgaTranslationEntry translation = new(DotStateOf(new Dot(R2, 1)), DotStateOf(new Dot(R1, 1)));
+
+        Rga<int> restored = LoadRunState(new RgaRunState<int>(context, [head], [], [], [translation], []));
+
+        Assert.AreEqual(Translated.Nearest(new Dot(R1, 1)), restored.TranslateAnchor(new Dot(R2, 1)));
+    }
+
+
+    /// <summary>
+    /// The hash code reflects a change to one remove-dot among enough remove-dots of one tombstone that a fold
+    /// which saturates would hide it.
+    /// </summary>
+    [TestMethod]
+    public void TombstonesHashCodeReflectsAChangedRemoveDotAmongManyRemoveDots()
+    {
+        const int Count = 64;
+        var entries = new ReplicaCounterEntry[Count + 1];
+        var removeDots = new DotState[Count];
+        entries[0] = new ReplicaCounterEntry(Bytes(R1), 1);
+        for(int i = 0; i < Count; i++)
+        {
+            ReplicaId remover = Replica((byte)(10 + i));
+            entries[i + 1] = new ReplicaCounterEntry(Bytes(remover), 2);
+            removeDots[i] = DotStateOf(new Dot(remover, 1));
+        }
+
+        VectorClockState context = new([.. entries]);
+        RgaRunEntry<int> head = new(DotStateOf(new Dot(R1, 1)), null, [1]);
+        ImmutableArray<DotState> original = [.. removeDots];
+        ImmutableArray<DotState> changed = original.SetItem(0, DotStateOf(new Dot(Replica(10), 2)));
+
+        Rga<int> x = LoadRunState(new RgaRunState<int>(context, [head], [], [new RgaConcurrentTombstone(DotStateOf(new Dot(R1, 1)), original)], [], []));
+        Rga<int> y = LoadRunState(new RgaRunState<int>(context, [head], [], [new RgaConcurrentTombstone(DotStateOf(new Dot(R1, 1)), changed)], [], []));
+
+        Assert.AreNotEqual(x, y);
+        Assert.AreNotEqual(x.GetHashCode(), y.GetHashCode());
+    }
+
+
+    /// <summary>
+    /// The hash code reflects a change to one translation target among enough translations that a fold which
+    /// saturates would hide it.
+    /// </summary>
+    [TestMethod]
+    public void CompactedPredecessorsHashCodeReflectsAChangedTargetAmongManyTranslations()
+    {
+        const int Count = 64;
+        VectorClockState context = new([new ReplicaCounterEntry(Bytes(R1), 2), new ReplicaCounterEntry(Bytes(R2), Count)]);
+        RgaRunEntry<int> first = new(DotStateOf(new Dot(R1, 1)), null, [1]);
+        RgaRunEntry<int> second = new(DotStateOf(new Dot(R1, 2)), null, [2]);
+        var translations = new RgaTranslationEntry[Count];
+        for(int i = 0; i < Count; i++)
+        {
+            translations[i] = new RgaTranslationEntry(DotStateOf(new Dot(R2, i + 1)), DotStateOf(new Dot(R1, 1)));
+        }
+
+        ImmutableArray<RgaTranslationEntry> original = [.. translations];
+        ImmutableArray<RgaTranslationEntry> changed = original.SetItem(0, new RgaTranslationEntry(DotStateOf(new Dot(R2, 1)), DotStateOf(new Dot(R1, 2))));
+
+        Rga<int> x = LoadRunState(new RgaRunState<int>(context, [first, second], [], [], original, []));
+        Rga<int> y = LoadRunState(new RgaRunState<int>(context, [first, second], [], [], changed, []));
+
+        Assert.AreNotEqual(x, y);
+        Assert.AreNotEqual(x.GetHashCode(), y.GetHashCode());
     }
 
 
@@ -1052,7 +1233,7 @@ internal sealed class RgaCompactionTests
         RgaRunEntry<int> head = new(DotStateOf(new Dot(R1, 1)), null, [1]);
         RgaRunState<int> onlyTranslationsDefault = new(context, [head], [], [], default, []);
 
-        Assert.ThrowsExactly<ArgumentException>(() => Rga<int>.FromRunState(onlyTranslationsDefault));
+        Assert.ThrowsExactly<ArgumentException>(() => LoadRunState(onlyTranslationsDefault));
     }
 
 
@@ -1065,7 +1246,122 @@ internal sealed class RgaCompactionTests
         RgaRunEntry<int> second = new(DotStateOf(new Dot(R2, 1)), DotStateOf(new Dot(R1, 1)), [20]);
         RgaRunState<int> state = new(context, [first, second], [], [], [], []);
 
-        Assert.ThrowsExactly<ArgumentException>(() => Rga<int>.FromRunState(state));
+        Assert.ThrowsExactly<ArgumentException>(() => LoadRunState(state));
+    }
+
+
+    /// <summary>FromRunState refuses a run whose predecessor is not an element of any run.</summary>
+    [TestMethod]
+    public void FromRunStateRejectsAMissingPredecessor()
+    {
+        //The run is otherwise sound and its element is covered by the context, so only the predecessor is at fault.
+        VectorClockState context = new([new ReplicaCounterEntry(Bytes(R1), 1)]);
+        RgaRunEntry<int> run = new(DotStateOf(new Dot(R1, 1)), DotStateOf(new Dot(R2, 9)), [10]);
+        RgaRunState<int> state = new(context, [run], [], [], [], []);
+
+        ArgumentException refusal = Assert.ThrowsExactly<ArgumentException>(() => LoadRunState(state));
+
+        Assert.AreEqual("A vertex predecessor is not an element of the array.", refusal.Message);
+    }
+
+
+    /// <summary>
+    /// Restoring one run allocates one dot less for each element after the first than restoring the same chain as
+    /// runs of one element, because only a run's own predecessor needs a dot besides those of its elements.
+    /// </summary>
+    /// <remarks>
+    /// The two states restore to the same array, so everything else restoring allocates is the same for both. The
+    /// comparison sees what a run saves and not what every element costs in both shapes. The smallest of several
+    /// readings is compared, because an allocation unrelated to the restore can only add to a reading.
+    /// </remarks>
+    [TestMethod]
+    public void RestoringOneRunAllocatesADotLessForEachElementThanRunsOfOneElement()
+    {
+        const int count = 1024;
+        VectorClockState context = new([new ReplicaCounterEntry(Bytes(R1), count)]);
+        RgaRunState<int> oneRun = new(context, [new RgaRunEntry<int>(DotStateOf(new Dot(R1, 1)), null, [.. Enumerable.Range(1, count)])], [], [], [], []);
+        RgaRunState<int> oneElementRuns = new(
+            context,
+            [.. Enumerable.Range(1, count).Select(counter => new RgaRunEntry<int>(DotStateOf(new Dot(R1, counter)), counter == 1 ? null : DotStateOf(new Dot(R1, counter - 1)), [counter]))],
+            [],
+            [],
+            [],
+            []);
+        Assert.AreEqual(LoadRunState(oneRun), LoadRunState(oneElementRuns));
+
+        long oneRunBytes = long.MaxValue;
+        long oneElementRunsBytes = long.MaxValue;
+        long dotBytes = long.MaxValue;
+        for(int reading = 0; reading < 5; reading++)
+        {
+            oneRunBytes = Math.Min(oneRunBytes, AllocatedBy(() => LoadRunState(oneRun)));
+            oneElementRunsBytes = Math.Min(oneElementRunsBytes, AllocatedBy(() => LoadRunState(oneElementRuns)));
+            dotBytes = Math.Min(dotBytes, AllocatedBy(() => new Dot(R1, 1)));
+        }
+
+        Assert.AreEqual((count - 1) * dotBytes, oneElementRunsBytes - oneRunBytes, "Restoring a run allocated a dot for a predecessor it had already made.");
+
+        static long AllocatedBy(Func<object> allocate)
+        {
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            object allocated = allocate();
+            long bytes = GC.GetAllocatedBytesForCurrentThread() - before;
+            GC.KeepAlive(allocated);
+
+            return bytes;
+        }
+    }
+
+
+    /// <summary>
+    /// Restoring a chain of runs that arrives head first allocates no more than restoring as many runs that all
+    /// follow one head, so the check of the predecessors holds no path to the head for a vertex whose
+    /// predecessor has already been checked.
+    /// </summary>
+    /// <remarks>
+    /// Every run carries one element, so the two states differ only in which vertex each run's predecessor names
+    /// and everything else restoring allocates is the same for both. A set that held the path would take at least
+    /// a reference for each vertex, and the bound is one byte for each. The smallest of several readings is
+    /// compared, because an allocation unrelated to the walk can only add to a reading. The walk visits the
+    /// vertices in the order the runs list them, so a state listed head first holds no path.
+    /// </remarks>
+    [TestMethod]
+    public void RestoringAHeadFirstChainOfRunsHoldsNoPathToTheHead()
+    {
+        const int count = 1024;
+        RgaRunState<int> chain = StateOf(isChain: true);
+        RgaRunState<int> star = StateOf(isChain: false);
+
+        long chainBytes = long.MaxValue;
+        long starBytes = long.MaxValue;
+        for(int reading = 0; reading < 5; reading++)
+        {
+            chainBytes = Math.Min(chainBytes, AllocatedByRestoring(chain));
+            starBytes = Math.Min(starBytes, AllocatedByRestoring(star));
+        }
+
+        Assert.IsLessThan(count, chainBytes - starBytes, "Restoring a chain of runs allocated for the path to its head.");
+
+        static RgaRunState<int> StateOf(bool isChain)
+        {
+            return new RgaRunState<int>(
+                new VectorClockState([new ReplicaCounterEntry(Bytes(R1), count)]),
+                [.. Enumerable.Range(1, count).Select(counter => new RgaRunEntry<int>(DotStateOf(new Dot(R1, counter)), counter == 1 ? null : DotStateOf(new Dot(R1, isChain ? counter - 1 : 1)), [counter]))],
+                [],
+                [],
+                [],
+                []);
+        }
+
+        static long AllocatedByRestoring(RgaRunState<int> state)
+        {
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            Rga<int> restored = LoadRunState(state);
+            long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+            Assert.AreEqual(count, restored.Count);
+
+            return allocated;
+        }
     }
 
 
@@ -1082,8 +1378,8 @@ internal sealed class RgaCompactionTests
         RgaTranslationEntry droppedToA = new(DotStateOf(new Dot(R1, 3)), DotStateOf(new Dot(R1, 1)));
         RgaTranslationEntry droppedToC = new(DotStateOf(new Dot(R1, 3)), DotStateOf(new Dot(R1, 2)));
 
-        Rga<int> x = Rga<int>.FromRunState(new RgaRunState<int>(context, [runA, runC], [], [], [droppedToA], []));
-        Rga<int> y = Rga<int>.FromRunState(new RgaRunState<int>(context, [runA, runC], [], [], [droppedToC], []));
+        Rga<int> x = LoadRunState(new RgaRunState<int>(context, [runA, runC], [], [], [droppedToA], []));
+        Rga<int> y = LoadRunState(new RgaRunState<int>(context, [runA, runC], [], [], [droppedToC], []));
 
         Assert.AreNotEqual(x, y);
         Assert.AreNotEqual(x.GetHashCode(), y.GetHashCode());
@@ -1106,7 +1402,7 @@ internal sealed class RgaCompactionTests
         RgaTombstoneSpan span1 = new(Bytes(R1), 5, 5, Bytes(R2), 10);
         RgaTombstoneSpan span2 = new(Bytes(R1), 6, 6, Bytes(R3), 50);
 
-        Rga<int> x = Rga<int>.FromRunState(new RgaRunState<int>(context, [vertex1, vertex2], [span1, span2], [], [], []));
+        Rga<int> x = LoadRunState(new RgaRunState<int>(context, [vertex1, vertex2], [span1, span2], [], [], []));
 
         RgaRunState<int> runState = x.ToRunState();
 
@@ -1161,7 +1457,7 @@ internal sealed class RgaCompactionTests
         RgaTranslationEntry cToA = new(DotStateOf(new Dot(R1, 3)), DotStateOf(new Dot(R1, 1)));
         RgaTranslationEntry dToA = new(DotStateOf(new Dot(R1, 4)), DotStateOf(new Dot(R1, 1)));
 
-        Rga<int> x = Rga<int>.FromRunState(new RgaRunState<int>(
+        Rga<int> x = LoadRunState(new RgaRunState<int>(
             context, [vertexA, vertexB], [tombstoneB], [], [witnessBToA, cToA, dToA], []));
 
         RgaRunState<int> runState = x.ToRunState();
@@ -1192,7 +1488,7 @@ internal sealed class RgaCompactionTests
         RgaTombstoneSpan spanR3 = new(Bytes(R3), 1, 1, Bytes(R2), 1);
         RgaTombstoneSpan spanR1 = new(Bytes(R1), 1, 1, Bytes(R2), 2);
 
-        Rga<int> x = Rga<int>.FromRunState(new RgaRunState<int>(context, [vertex1, vertex3], [spanR3, spanR1], [], [], []));
+        Rga<int> x = LoadRunState(new RgaRunState<int>(context, [vertex1, vertex3], [spanR3, spanR1], [], [], []));
 
         RgaRunState<int> runState = x.ToRunState();
 
@@ -1212,7 +1508,7 @@ internal sealed class RgaCompactionTests
         RgaTranslationSpan spanToSecond = new(Bytes(R2), 1, 1, DotStateOf(new Dot(R1, 2)));
         RgaRunState<int> state = new(context, [chain], [], [], [], [spanToFirst, spanToSecond]);
 
-        Assert.ThrowsExactly<ArgumentException>(() => Rga<int>.FromRunState(state));
+        Assert.ThrowsExactly<ArgumentException>(() => LoadRunState(state));
     }
 
 
@@ -1237,8 +1533,8 @@ internal sealed class RgaCompactionTests
 
         Assert.HasCount(2, runState.Translations);
         Assert.IsEmpty(runState.TranslationSpans);
-        Assert.AreEqual(idA1, compacted.TranslateAnchor(idB));
-        Assert.AreEqual(idA2, compacted.TranslateAnchor(idC));
+        Assert.AreEqual(Translated.Nearest(idA1), compacted.TranslateAnchor(idB));
+        Assert.AreEqual(Translated.Nearest(idA2), compacted.TranslateAnchor(idC));
     }
 
 
@@ -1272,7 +1568,7 @@ internal sealed class RgaCompactionTests
         RgaRunEntry<int> zeroCounterRun = new(DotStateOf(new Dot(R1, 0)), null, [1]);
         RgaRunState<int> state = new(context, [zeroCounterRun], [], [], [], []);
 
-        Assert.ThrowsExactly<ArgumentException>(() => Rga<int>.FromRunState(state));
+        Assert.ThrowsExactly<ArgumentException>(() => LoadRunState(state));
     }
 
 
@@ -1292,6 +1588,44 @@ internal sealed class RgaCompactionTests
         Assert.HasCount(2, removeDots);
         Assert.AreEqual(R1, ReplicaId.FromSpan(removeDots[0].Replica.AsSpan()));
         Assert.AreEqual(R2, ReplicaId.FromSpan(removeDots[1].Replica.AsSpan()));
+    }
+
+
+    /// <summary>
+    /// Compact refuses an uninitialised checkpoint, a null entry, and an entry with a null dot, at either position.
+    /// The checkpoint each of them is made from compacts.
+    /// </summary>
+    [TestMethod]
+    public void CompactRefusesAMalformedCheckpoint()
+    {
+        (Rga<int> withA, Dot idA) = Rga<int>.Empty.InsertAtHead(1, R1);
+        (Rga<int> withB, Dot idB) = withA.InsertAfter(idA, 2, R1);
+        (Rga<int> withC, Dot idC) = withB.InsertAfter(idB, 3, R1);
+        Rga<int> array = withC.Remove(idC, R1);
+        VectorClock frontier = array.CausalContext;
+        ImmutableArray<SequenceCheckpointEntry<int>> valid = array.CertifiedProjection(frontier);
+        Assert.HasCount(2, valid);
+
+        (string Name, ImmutableArray<SequenceCheckpointEntry<int>> Checkpoint, string Message)[] refused =
+        [
+            ("default array", default, "The checkpoint content is required."),
+            ("null first entry", valid.SetItem(0, null!), "A checkpoint cannot carry a null entry."),
+            ("null last entry", valid.SetItem(1, null!), "A checkpoint cannot carry a null entry."),
+            ("null first dot", valid.SetItem(0, valid[0] with { Dot = null! }), "A checkpoint entry cannot carry a null dot."),
+            ("null last dot", valid.SetItem(1, valid[1] with { Dot = null! }), "A checkpoint entry cannot carry a null dot.")
+        ];
+
+        Rga<int> compacted = array.Compact(frontier, valid);
+        Assert.HasCount(2, compacted.Values);
+        Assert.AreNotEqual(array, compacted);
+
+        foreach((string name, ImmutableArray<SequenceCheckpointEntry<int>> checkpoint, string message) in refused)
+        {
+            ArgumentException thrown = Assert.ThrowsExactly<ArgumentException>(() => array.Compact(frontier, checkpoint), name);
+
+            Assert.AreEqual("checkpoint", thrown.ParamName, name);
+            Assert.Contains(message, thrown.Message, name);
+        }
     }
 
 
@@ -1321,10 +1655,10 @@ internal sealed class RgaCompactionTests
             DotStateOf(new Dot(R1, 6)),
             [DotStateOf(new Dot(R2, 11)), DotStateOf(new Dot(R3, 99))]);
 
-        Rga<int> x = Rga<int>.FromRunState(new RgaRunState<int>(context, [vertex1, vertex2], [span1], [concurrent2], [], []));
+        Rga<int> x = LoadRunState(new RgaRunState<int>(context, [vertex1, vertex2], [span1], [concurrent2], [], []));
 
         RgaRunState<int> runState = x.ToRunState();
-        Rga<int> roundTripped = Rga<int>.FromRunState(runState);
+        Rga<int> roundTripped = LoadRunState(runState);
 
         Assert.AreEqual(x, roundTripped);
     }
@@ -1393,7 +1727,7 @@ internal sealed class RgaCompactionTests
         RgaTranslationSpan danglingSpanTarget = new(Bytes(R2), 1, 1, DotStateOf(new Dot(R2, 5)));
         RgaRunState<int> state = new(context, [], [], [], [], [danglingSpanTarget]);
 
-        Assert.ThrowsExactly<ArgumentException>(() => Rga<int>.FromRunState(state));
+        Assert.ThrowsExactly<ArgumentException>(() => LoadRunState(state));
     }
 
 
@@ -1407,7 +1741,35 @@ internal sealed class RgaCompactionTests
         RgaTranslationSpan singleElementAtBoundary = new(Bytes(R2), 1, 1, DotStateOf(new Dot(R1, 1)));
         RgaRunState<int> state = new(context, [vertexRun], [], [], [], [singleElementAtBoundary]);
 
-        Assert.AreEqual(1, Rga<int>.FromRunState(state).Count);
+        Assert.AreEqual(1, LoadRunState(state).Count);
+    }
+
+
+    /// <summary>
+    /// The run state of a sequence with nothing removed equals the same state with its tombstone arrays written as
+    /// explicitly empty.
+    /// </summary>
+    [TestMethod]
+    public void ARunStateWithoutTombstonesEqualsOneWithEmptyTombstoneArrays()
+    {
+        RgaRunState<int> state = Rga<int>.Empty.ToRunState();
+
+        Assert.AreEqual(state with { TombstoneSpans = [], IrregularTombstones = [] }, state);
+        Assert.AreEqual(state, Rga<int>.Empty.ToRunState());
+    }
+
+
+    /// <summary>
+    /// The run state of a sequence that was never compacted equals the same state with its translation arrays
+    /// written as explicitly empty.
+    /// </summary>
+    [TestMethod]
+    public void ARunStateWithoutTranslationsEqualsOneWithEmptyTranslationArrays()
+    {
+        RgaRunState<int> state = Rga<int>.Empty.ToRunState();
+
+        Assert.AreEqual(state with { Translations = [], TranslationSpans = [] }, state);
+        Assert.AreEqual(state, Rga<int>.Empty.ToRunState());
     }
 
 
@@ -1425,6 +1787,10 @@ internal sealed class RgaCompactionTests
 
         throw new InvalidOperationException("The vertex was not found.");
     }
+
+
+    /// <summary>Loads a run state under a span limit none of these tests is about.</summary>
+    private static Rga<int> LoadRunState(RgaRunState<int> state) => Rga<int>.FromRunState(state, maxSpanDots: 1000);
 
 
     private static DotState DotStateOf(Dot dot) => new(Bytes(dot.Replica), dot.Counter);

@@ -35,7 +35,7 @@ internal sealed class QuePaxaRecorderStateTests
     private static ProposerLane OtherReplicaLane { get; } = ProposerLane.For(ReplicaB);
 
     /// <summary>A second lane on the leader's own replica, which the binding declines because it binds a lane.</summary>
-    private static ProposerLane SecondLaneOfLeaderReplica { get; } = new(ReplicaA, 1);
+    private static ProposerLane SecondLaneOfLeaderReplica { get; } = new(ReplicaA, ProposerEpoch.First, 1);
 
     /// <summary>The owners the reserved-priority rules are swept over, which is every shape of owner there is.</summary>
     private static ImmutableArray<ProposerLane> AllLanes { get; } = [LeaderLane, OtherReplicaLane, SecondLaneOfLeaderReplica];
@@ -473,7 +473,7 @@ internal sealed class QuePaxaRecorderStateTests
     [TestMethod]
     public void ARestoredProposalOwnerCannotExpressANegativeLane()
     {
-        ArgumentOutOfRangeException thrown = Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => _ = new ProposerLane(ReplicaA, -1));
+        ArgumentOutOfRangeException thrown = Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => _ = new ProposerLane(ReplicaA, ProposerEpoch.First, -1));
 
         Assert.AreEqual("Lane", thrown.ParamName);
     }

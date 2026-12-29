@@ -26,9 +26,9 @@ public sealed record ReconciliationDrop
     /// </summary>
     /// <param name="dots">The dots whose entries the receiver must drop.</param>
     /// <exception cref="ArgumentException">
-    /// Thrown when <paramref name="dots"/> is default or empty, when any dot's replica is not
-    /// <see cref="ReplicaId.Size"/> bytes, when any counter is below one, or when two dots share a replica and
-    /// a counter.
+    /// Thrown when <paramref name="dots"/> is default or empty, when any dot is <see langword="null"/>, when any
+    /// dot's replica is default or not <see cref="ReplicaId.Size"/> bytes, when any counter is below one, or when
+    /// two dots share a replica and a counter.
     /// </exception>
     public ReconciliationDrop(ImmutableArray<DotState> dots)
     {
@@ -37,28 +37,7 @@ public sealed record ReconciliationDrop
             throw new ArgumentException("A drop must carry at least one dot.", nameof(dots));
         }
 
-        for(int i = 0; i < dots.Length; i++)
-        {
-            DotState dot = dots[i];
-            if(dot.Replica.Length != ReplicaId.Size)
-            {
-                throw new ArgumentException($"A drop dot's replica must be {ReplicaId.Size} bytes.", nameof(dots));
-            }
-
-            if(dot.Counter < 1)
-            {
-                throw new ArgumentException("A drop dot's counter must be at least one.", nameof(dots));
-            }
-
-            for(int j = 0; j < i; j++)
-            {
-                if(dots[j].Counter == dot.Counter && dots[j].Replica.AsSpan().SequenceEqual(dot.Replica.AsSpan()))
-                {
-                    throw new ArgumentException("A drop cannot carry duplicate dots.", nameof(dots));
-                }
-            }
-        }
-
+        DotStateRun.Validate(dots, "A drop dot", nameof(dots));
         Dots = dots;
     }
 
@@ -88,20 +67,7 @@ public sealed record ReconciliationDrop
             return true;
         }
 
-        if(Dots.Length != other.Dots.Length)
-        {
-            return false;
-        }
-
-        foreach(DotState dot in Dots)
-        {
-            if(!ContainsDot(other.Dots, dot))
-            {
-                return false;
-            }
-        }
-
-        return true;
+        return DotStateRun.SetEquals(Dots, other.Dots);
     }
 
 
@@ -120,19 +86,5 @@ public sealed record ReconciliationDrop
         }
 
         return dotsHash;
-    }
-
-
-    private static bool ContainsDot(ImmutableArray<DotState> dots, DotState target)
-    {
-        foreach(DotState dot in dots)
-        {
-            if(dot.Counter == target.Counter && dot.Replica.AsSpan().SequenceEqual(target.Replica.AsSpan()))
-            {
-                return true;
-            }
-        }
-
-        return false;
     }
 }

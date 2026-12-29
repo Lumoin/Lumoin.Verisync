@@ -42,6 +42,28 @@ internal sealed class FastAcceptorTests
     }
 
 
+    /// <summary>
+    /// The accepted pair is confirmed under a later promise and changes nothing, while a pair the acceptor never
+    /// took is refused there.
+    /// </summary>
+    [TestMethod]
+    public void ARetryOfTheAcceptedPairSucceedsUnderALaterPromise()
+    {
+        (FastAcceptor<string> accepted, _) = FastAcceptor<string>.Initial.Accept(FastBallot.Classic(2, R1), "x");
+        (FastAcceptor<string> promised, _) = accepted.Prepare(FastBallot.Classic(3, R1));
+
+        (FastAcceptor<string> afterRetry, bool retryAccepted) = promised.Accept(FastBallot.Classic(2, R1), "x");
+
+        Assert.IsTrue(retryAccepted);
+        Assert.AreEqual(FastBallot.Classic(3, R1), afterRetry.Promised);
+        Assert.AreEqual(FastBallot.Classic(2, R1), afterRetry.AcceptedBallot);
+
+        (_, bool otherAccepted) = promised.Accept(FastBallot.Classic(2, R1), "y");
+
+        Assert.IsFalse(otherAccepted);
+    }
+
+
     [TestMethod]
     public void DifferentValueAtSameBallotIsRejected()
     {
@@ -232,16 +254,93 @@ internal sealed class FastAcceptorTests
     }
 
 
-    /// <summary>Pins that a prepare at exactly the standing promise is accepted: Prepare's contract promotes
-    /// a classic ballot "at least" the promised ballot, so equality — not only strictly-above — must succeed.</summary>
+    /// <summary>
+    /// An acceptor promises a classic ballot at most once. The next ballot in the order is promised, so
+    /// equality alone is what refuses the first.
+    /// </summary>
     [TestMethod]
-    public void PrepareAtExactlyThePromisedBallotIsAccepted()
+    public void PrepareAtExactlyThePromisedBallotIsRejected()
     {
         (FastAcceptor<string> promised, _) = FastAcceptor<string>.Initial.Prepare(FastBallot.Classic(2, R1));
 
-        (_, FastPrepareResponse<string> response) = promised.Prepare(FastBallot.Classic(2, R1));
+        (FastAcceptor<string> afterEqual, FastPrepareResponse<string> equal) = promised.Prepare(FastBallot.Classic(2, R1));
 
-        Assert.IsTrue(response.Promised);
+        Assert.IsFalse(equal.Promised);
+        Assert.AreEqual(FastBallot.Classic(2, R1), equal.ConflictingBallot);
+        Assert.AreSame(promised, afterEqual);
+
+        (_, FastPrepareResponse<string> above) = promised.Prepare(FastBallot.Classic(2, R2));
+
+        Assert.IsTrue(above.Promised);
+    }
+
+
+    /// <summary>
+    /// A second value at an accepted classic ballot is refused, and a retransmission of the accepted pair
+    /// succeeds without a new acceptor.
+    /// </summary>
+    [TestMethod]
+    public void ADifferentValueAtAnAcceptedClassicBallotIsRejectedAndTheRetryIsIdempotent()
+    {
+        (FastAcceptor<string> accepted, _) = FastAcceptor<string>.Initial.Accept(FastBallot.Classic(2, R1), "x");
+
+        (FastAcceptor<string> afterOther, bool otherAccepted) = accepted.Accept(FastBallot.Classic(2, R1), "y");
+
+        Assert.IsFalse(otherAccepted);
+        Assert.AreSame(accepted, afterOther);
+
+        (FastAcceptor<string> afterRetry, bool retryAccepted) = accepted.Accept(FastBallot.Classic(2, R1), "x");
+
+        Assert.IsTrue(retryAccepted);
+        Assert.AreSame(accepted, afterRetry);
+    }
+
+
+    /// <summary>
+    /// The zero ballot is refused with the default value, which is the pair a fresh acceptor holds, and a
+    /// piggybacked next ballot is not applied. The same call at the initial fast ballot is accepted.
+    /// </summary>
+    [TestMethod]
+    public void AcceptAtTheZeroBallotIsRejectedAndLeavesAFreshAcceptorAsItWas()
+    {
+        (FastAcceptor<int> afterZero, bool zeroAccepted) = FastAcceptor<int>.Initial.Accept(FastBallot.Zero, default, FastBallot.Fast(9));
+
+        Assert.IsFalse(zeroAccepted);
+        Assert.AreSame(FastAcceptor<int>.Initial, afterZero);
+
+        (FastAcceptor<int> afterInitial, bool initialAccepted) = FastAcceptor<int>.Initial.Accept(FastBallot.InitialFast(), default, FastBallot.Fast(9));
+
+        Assert.IsTrue(initialAccepted);
+        Assert.AreEqual(FastBallot.InitialFast(), afterInitial.AcceptedBallot);
+        Assert.AreEqual(FastBallot.Fast(9), afterInitial.Promised);
+    }
+
+
+    /// <summary>A prepare at the zero ballot is refused and leaves a fresh acceptor as it was.</summary>
+    [TestMethod]
+    public void PrepareAtTheZeroBallotIsRejected()
+    {
+        (FastAcceptor<string> after, FastPrepareResponse<string> response) = FastAcceptor<string>.Initial.Prepare(FastBallot.Zero);
+
+        Assert.IsFalse(response.Promised);
+        Assert.AreSame(FastAcceptor<string>.Initial, after);
+    }
+
+
+    /// <summary>A node answers an accept at the zero ballot with a refusal and its acceptor stays the initial one.</summary>
+    [TestMethod]
+    public void ANodeRefusesAnAcceptAtTheZeroBallot()
+    {
+        ConsensusNode<int> node = new();
+
+        ConsensusReply<int> refused = node.Handle(new AcceptRequest<int>(FastBallot.Zero, default));
+
+        Assert.IsFalse(((AcceptReply<int>)refused).Accepted);
+        Assert.AreSame(FastAcceptor<int>.Initial, node.Acceptor);
+
+        ConsensusReply<int> accepted = node.Handle(new AcceptRequest<int>(FastBallot.InitialFast(), default));
+
+        Assert.IsTrue(((AcceptReply<int>)accepted).Accepted);
     }
 
 

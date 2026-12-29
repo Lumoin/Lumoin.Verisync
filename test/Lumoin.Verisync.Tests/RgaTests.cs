@@ -68,7 +68,7 @@ internal sealed class RgaTests
     [TestMethod]
     public void RemoveRejectsNullId()
     {
-        Assert.ThrowsExactly<ArgumentNullException>(() => Rga<string>.Empty.Remove(null!, R1));
+        Assert.ThrowsExactly<ArgumentNullException>(() => Rga<string>.Empty.Remove((Dot)null!, R1));
     }
 
 
@@ -133,6 +133,63 @@ internal sealed class RgaTests
         (Rga<string> withC, _) = withA.InsertAfter(idA, "C", R2);
 
         Assert.AreSequenceEqual(withB.Merge(withC).Values.ToArray(), withC.Merge(withB).Values.ToArray());
+    }
+
+
+    /// <summary>
+    /// One replica that edits two diverged copies mints one dot for two events. The merge refuses a dot that hides
+    /// two elements and one that hides an element and is an insert. The same two edits by two replicas merge.
+    /// </summary>
+    /// <param name="isInsert">Whether the second copy's event is an insert rather than a remove.</param>
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void MergeRefusesOneDotThatNamesTwoEvents(bool isInsert)
+    {
+        (Rga<string> shared, Dot a) = Rga<string>.Empty.InsertAtHead("A", R1);
+        (shared, Dot b) = shared.InsertAfter(a, "B", R2);
+        Rga<string> Edit(ReplicaId replica) => isInsert ? shared.InsertAtHead("N", replica).Item1 : shared.Remove(b, replica);
+        Rga<string> one = shared.Remove(a, R2);
+        Rga<string> two = Edit(R2);
+        Assert.AreEqual(one.CausalContext, two.CausalContext, "The two edits did not mint one dot.");
+
+        Assert.Contains("one dot as two events", Assert.ThrowsExactly<InvalidOperationException>(() => one.Merge(two)).Message);
+        Assert.Contains("one dot as two events", Assert.ThrowsExactly<InvalidOperationException>(() => two.Merge(one)).Message);
+
+        Rga<string> elsewhere = Edit(Replica(3));
+
+        Assert.AreEqual(RestorableMerge.Check(one.Merge(elsewhere)), RestorableMerge.Check(elsewhere.Merge(one)));
+    }
+
+
+    /// <summary>
+    /// A replica has seen every dot it minted, so an identity on its own axis above its context names nothing it
+    /// can have been given. Its remove would hide one of its own later inserts and is refused, in the array and
+    /// through the container, while the same remove by another replica is recorded.
+    /// </summary>
+    /// <param name="counter">A counter above the context: the remove's own dot, or the insert after it.</param>
+    [TestMethod]
+    [DataRow(2L)]
+    [DataRow(3L)]
+    public void RemoveOfADotTheRemoverHasNotMintedIsRefused(long counter)
+    {
+        (Rga<string> rga, _) = Rga<string>.Empty.InsertAtHead("A", R2);
+        Dot unminted = new(R2, counter);
+
+        ArgumentException thrown = Assert.ThrowsExactly<ArgumentException>(() => rga.Remove(unminted, R2));
+
+        Assert.AreEqual("id", thrown.ParamName);
+        Assert.Contains("on the removing replica's own axis", thrown.Message);
+        Assert.HasCount(1, rga.Remove(unminted, R1).ToState().Tombstones);
+
+        CheckpointedSequence<Rga<string>, string, Dot> container = CheckpointedSequence<Rga<string>, string, Dot>.Adopt(
+            WellKnownSequenceStrategies.CreateRga<string>(),
+            static _ => ReadOnlyMemory<byte>.Empty,
+            static _ => ReadOnlyMemory<byte>.Empty,
+            rga);
+
+        Assert.Contains("on the removing replica's own axis", Assert.ThrowsExactly<ArgumentException>(() => container.Remove(unminted, R2)).Message);
+        Assert.HasCount(1, container.Remove(unminted, R1).Live.ToState().Tombstones);
     }
 
 
@@ -344,6 +401,66 @@ internal sealed class RgaTests
     }
 
 
+    /// <summary>
+    /// A null in any array of entries or remove-dots is refused by the rule naming that array, and the state
+    /// that differs by the null alone restores.
+    /// </summary>
+    [TestMethod]
+    public void FromStateRejectsANullInAnyArray()
+    {
+        var context = new VectorClockState([new ReplicaCounterEntry(Bytes(R1), 2)]);
+        var tombstone = new RgaTombstoneEntry(Dot(R1, 1), [Dot(R1, 2)]);
+        var honest = new RgaState<string>(context, [new RgaVertexEntry<string>(Dot(R1, 1), null, "A")], [tombstone]);
+
+        Assert.AreEqual(2, Rga<string>.FromState(honest).CausalContext[R1]);
+
+        (RgaState<string> State, string Rule)[] refused =
+        [
+            (honest with { Vertices = honest.Vertices.Add(null!) }, "cannot carry a null vertex entry"),
+            (honest with { Tombstones = honest.Tombstones.Add(null!) }, "cannot carry a null tombstone entry"),
+            (honest with { Tombstones = [tombstone with { RemoveDots = tombstone.RemoveDots.Add(null!) }] }, "cannot carry a null remove dot")
+        ];
+
+        foreach((RgaState<string> state, string rule) in refused)
+        {
+            ArgumentException thrown = Assert.ThrowsExactly<ArgumentException>(() => Rga<string>.FromState(state), rule);
+
+            Assert.AreEqual("state", thrown.ParamName);
+            Assert.Contains(rule, thrown.Message);
+        }
+    }
+
+
+    /// <summary>
+    /// A null in place of a required dot inside an entry is refused by the rule naming that dot, and the state that
+    /// differs by the null alone restores.
+    /// </summary>
+    [TestMethod]
+    public void FromStateRejectsANullRequiredReferenceInsideAnEntry()
+    {
+        var context = new VectorClockState([new ReplicaCounterEntry(Bytes(R1), 2)]);
+        var vertex = new RgaVertexEntry<string>(Dot(R1, 1), null, "A");
+        var tombstone = new RgaTombstoneEntry(Dot(R1, 1), [Dot(R1, 2)]);
+        var honest = new RgaState<string>(context, [vertex], [tombstone]);
+
+        Assert.AreEqual(2, Rga<string>.FromState(honest).CausalContext[R1]);
+
+        (RgaState<string> State, string Rule)[] refused =
+        [
+            (honest with { Vertices = [vertex with { Id = null! }] }, "A vertex cannot carry a null id"),
+            (honest with { Tombstones = [tombstone with { Target = null! }] }, "A tombstone cannot carry a null target")
+        ];
+
+        foreach((RgaState<string> state, string rule) in refused)
+        {
+            ArgumentException thrown = Assert.ThrowsExactly<ArgumentException>(() => Rga<string>.FromState(state), rule);
+
+            Assert.AreEqual("state", thrown.ParamName);
+            Assert.StartsWith(rule, thrown.Message);
+        }
+    }
+
+
     /// <summary>Equals must return false when only Vertices.Count differs; the per-entry loop only checks this instance's keys against the other, so it can never see the other's extra vertex on its own.</summary>
     [TestMethod]
     public void EqualsReturnsFalseWhenOnlyTheVertexCountDiffers()
@@ -444,7 +561,7 @@ internal sealed class RgaTests
     [TestMethod]
     public void RemoveRejectsNullIdWithTheCorrectParamName()
     {
-        ArgumentNullException exception = Assert.ThrowsExactly<ArgumentNullException>(() => Rga<string>.Empty.Remove(null!, R1));
+        ArgumentNullException exception = Assert.ThrowsExactly<ArgumentNullException>(() => Rga<string>.Empty.Remove((Dot)null!, R1));
         Assert.AreEqual("id", exception.ParamName);
     }
 
@@ -484,6 +601,55 @@ internal sealed class RgaTests
         Rga<int> withLargeContext = Rga<int>.FromState(new RgaState<int>(largeContext, [vertex], []));
 
         Assert.IsFalse(withSmallContext.Equals(withLargeContext));
+    }
+
+
+    /// <summary>
+    /// Restoring a chain that arrives head first allocates no more than restoring as many vertices that all follow
+    /// one head, so the check of the predecessors holds no path to the head for a vertex whose predecessor has
+    /// already been checked.
+    /// </summary>
+    /// <remarks>
+    /// The two states differ only in which vertex each predecessor names, so everything else restoring allocates
+    /// is the same for both. A set that held the path would take at least a reference for each vertex, and the
+    /// bound is one byte for each. The smallest of several readings is compared, because an allocation unrelated
+    /// to the walk can only add to a reading. The walk visits the vertices in the order the state lists them, so
+    /// a state listed head first holds no path.
+    /// </remarks>
+    [TestMethod]
+    public void RestoringAHeadFirstChainHoldsNoPathToTheHead()
+    {
+        const int count = 1024;
+        RgaState<int> chain = StateOf(isChain: true);
+        RgaState<int> star = StateOf(isChain: false);
+
+        long chainBytes = long.MaxValue;
+        long starBytes = long.MaxValue;
+        for(int reading = 0; reading < 5; reading++)
+        {
+            chainBytes = Math.Min(chainBytes, AllocatedByRestoring(chain));
+            starBytes = Math.Min(starBytes, AllocatedByRestoring(star));
+        }
+
+        Assert.IsLessThan(count, chainBytes - starBytes, "Restoring a chain allocated for the path to its head.");
+
+        static RgaState<int> StateOf(bool isChain)
+        {
+            return new RgaState<int>(
+                new VectorClockState([new ReplicaCounterEntry(Bytes(R1), count)]),
+                [.. Enumerable.Range(1, count).Select(counter => new RgaVertexEntry<int>(Dot(R1, counter), counter == 1 ? null : Dot(R1, isChain ? counter - 1 : 1), counter))],
+                []);
+        }
+
+        static long AllocatedByRestoring(RgaState<int> state)
+        {
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            Rga<int> restored = Rga<int>.FromState(state);
+            long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+            Assert.AreEqual(count, restored.Count);
+
+            return allocated;
+        }
     }
 
 

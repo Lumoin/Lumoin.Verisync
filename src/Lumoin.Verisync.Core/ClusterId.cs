@@ -39,7 +39,6 @@ namespace Lumoin.Verisync.Core;
 /// exact under crash faults and worthless against a liar.
 /// </para>
 /// </remarks>
-[InlineArray(Size)]
 public struct ClusterId: IEquatable<ClusterId>, IComparable<ClusterId>
 {
     /// <summary>The fixed width of a cluster identifier in bytes.</summary>
@@ -49,7 +48,22 @@ public struct ClusterId: IEquatable<ClusterId>, IComparable<ClusterId>
     //part of the stack computes over the same member bytes.
     private static ReadOnlySpan<byte> GenesisDomain => "Lumoin.Verisync.QuePaxa.ClusterId.v1"u8;
 
-    private byte element0;
+    //Every byte of the identity is a declared field.
+    private ulong word0;
+    private ulong word1;
+    private ulong word2;
+    private ulong word3;
+
+
+    /// <summary>Takes the words from <paramref name="source"/> in memory order, so the bytes of this identifier are those of the source.</summary>
+    /// <param name="source">The identifier bytes; must be at least <see cref="Size"/> bytes long.</param>
+    private ClusterId(ReadOnlySpan<byte> source)
+    {
+        word0 = MemoryMarshal.Read<ulong>(source);
+        word1 = MemoryMarshal.Read<ulong>(source[sizeof(ulong)..]);
+        word2 = MemoryMarshal.Read<ulong>(source[(2 * sizeof(ulong))..]);
+        word3 = MemoryMarshal.Read<ulong>(source[(3 * sizeof(ulong))..]);
+    }
 
 
     /// <summary>
@@ -66,10 +80,7 @@ public struct ClusterId: IEquatable<ClusterId>, IComparable<ClusterId>
             throw new ArgumentException($"ClusterId requires exactly {Size} bytes; got {source.Length}.", nameof(source));
         }
 
-        ClusterId result = default;
-        source.CopyTo(result);
-
-        return result;
+        return new ClusterId(source);
     }
 
 
@@ -118,7 +129,7 @@ public struct ClusterId: IEquatable<ClusterId>, IComparable<ClusterId>
     /// <returns>The identifier bytes.</returns>
     public readonly ReadOnlySpan<byte> AsSpan()
     {
-        return MemoryMarshal.CreateReadOnlySpan(ref Unsafe.AsRef(in element0), Size);
+        return MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref Unsafe.AsRef(in word0), Size / sizeof(ulong)));
     }
 
 
@@ -153,7 +164,7 @@ public struct ClusterId: IEquatable<ClusterId>, IComparable<ClusterId>
     /// <inheritdoc/>
     public readonly bool Equals(ClusterId other)
     {
-        return AsSpan().SequenceEqual(other.AsSpan());
+        return word0 == other.word0 && word1 == other.word1 && word2 == other.word2 && word3 == other.word3;
     }
 
 

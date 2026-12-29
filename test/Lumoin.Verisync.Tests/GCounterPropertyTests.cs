@@ -19,7 +19,7 @@ internal sealed class GCounterPropertyTests
     {
         Gen.Select(GenCounter, GenCounter, (a, b) => (a, b)).Sample(pair =>
         {
-            Assert.AreEqual(pair.a.Merge(pair.b), pair.b.Merge(pair.a));
+            Assert.AreEqual(RestorableMerge.Check(pair.a.Merge(pair.b)), pair.b.Merge(pair.a));
         });
     }
 

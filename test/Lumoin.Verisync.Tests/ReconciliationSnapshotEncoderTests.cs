@@ -64,7 +64,7 @@ internal sealed class ReconciliationSnapshotEncoderTests
     {
         using ReconciliationSnapshotEncoder encoder = new(Contract, Enumeration([new byte[15]]), BaseMemoryPool.Shared, 0);
 
-        ArgumentException exception = Assert.ThrowsExactly<ArgumentException>(() => encoder.Produce(1, CancellationToken.None));
+        ArgumentException exception = Assert.ThrowsExactly<ArgumentException>(() => encoder.Produce(1, TestContext.CancellationToken));
 
         Assert.AreEqual("An enumerated item must be exactly 16 bytes.", exception.Message);
         AssertFaulted(encoder);
@@ -107,24 +107,29 @@ internal sealed class ReconciliationSnapshotEncoderTests
     }
 
 
-    /// <summary>A nested Produce invoked by the enumeration's visitor wrapper propagates and faults the outer pass.</summary>
+    /// <summary>A nested Produce invoked once by the enumeration's visitor wrapper propagates and faults the outer pass.</summary>
     [TestMethod]
     public void ReentrantProductionFaultsTheEncoder()
     {
         ReconciliationSnapshotEncoder? active = null;
+        bool nested = false;
         using ReconciliationSnapshotEncoder encoder = new(Contract, (visit, token) =>
         {
             VisitReconciliationItemDelegate nestedVisit = item =>
             {
                 visit(item);
-                active!.Produce(1, token);
+                if(!nested)
+                {
+                    nested = true;
+                    active!.Produce(1, token);
+                }
             };
             token.ThrowIfCancellationRequested();
             nestedVisit(new byte[16]);
         }, BaseMemoryPool.Shared, 0);
         active = encoder;
 
-        InvalidOperationException exception = Assert.ThrowsExactly<InvalidOperationException>(() => encoder.Produce(1, CancellationToken.None));
+        InvalidOperationException exception = Assert.ThrowsExactly<InvalidOperationException>(() => encoder.Produce(1, TestContext.CancellationToken));
 
         Assert.AreEqual("A snapshot encoder cannot produce while a pass is running.", exception.Message);
         Assert.AreEqual(1, encoder.ProducedCount);
@@ -150,7 +155,7 @@ internal sealed class ReconciliationSnapshotEncoderTests
         }, BaseMemoryPool.Shared, 0);
         active = encoder;
 
-        InvalidOperationException exception = Assert.ThrowsExactly<InvalidOperationException>(() => encoder.Produce(1, CancellationToken.None));
+        InvalidOperationException exception = Assert.ThrowsExactly<InvalidOperationException>(() => encoder.Produce(1, TestContext.CancellationToken));
 
         Assert.AreEqual("A snapshot encoder cannot produce while a pass is running.", exception.Message);
         Assert.AreEqual(1, encoder.ProducedCount);
@@ -170,7 +175,7 @@ internal sealed class ReconciliationSnapshotEncoderTests
             storedVisit = visit;
             enumerate(visit, token);
         }, BaseMemoryPool.Shared, 0);
-        encoder.Produce(3, CancellationToken.None);
+        encoder.Produce(3, TestContext.CancellationToken);
         byte[][] sums = new byte[3][];
         byte[][] checksums = new byte[3][];
         for(int i = 0; i < 3; i++)
@@ -191,7 +196,7 @@ internal sealed class ReconciliationSnapshotEncoderTests
         }
 
         Assert.AreEqual(3, encoder.ProducedCount);
-        encoder.Produce(1, CancellationToken.None);
+        encoder.Produce(1, TestContext.CancellationToken);
         Assert.AreEqual(4, encoder.ProducedCount);
     }
 
@@ -212,7 +217,7 @@ internal sealed class ReconciliationSnapshotEncoderTests
         }, BaseMemoryPool.Shared, 0);
         reading = encoder;
 
-        InvalidOperationException exception = Assert.ThrowsExactly<InvalidOperationException>(() => encoder.Produce(2, CancellationToken.None));
+        InvalidOperationException exception = Assert.ThrowsExactly<InvalidOperationException>(() => encoder.Produce(2, TestContext.CancellationToken));
 
         Assert.AreEqual("A snapshot encoder cannot read its symbols while a pass is running.", exception.Message);
         Assert.AreEqual(2, encoder.ProducedCount);
@@ -233,9 +238,9 @@ internal sealed class ReconciliationSnapshotEncoderTests
                 throw failure;
             }
         }, BaseMemoryPool.Shared, 0);
-        encoder.Produce(1, CancellationToken.None);
+        encoder.Produce(1, TestContext.CancellationToken);
 
-        Assert.AreSame(failure, Assert.ThrowsExactly<FormatException>(() => encoder.Produce(1, CancellationToken.None)));
+        Assert.AreSame(failure, Assert.ThrowsExactly<FormatException>(() => encoder.Produce(1, TestContext.CancellationToken)));
         AssertFaulted(encoder);
     }
 
@@ -276,10 +281,10 @@ internal sealed class ReconciliationSnapshotEncoderTests
         using ReconciliationSnapshotEncoder encoder = new(Contract, Enumeration([]), BaseMemoryPool.Shared, 0);
         Assert.AreSame(Contract, encoder.Contract);
         Assert.AreEqual(0, encoder.ProducedCount);
-        Assert.AreEqual("count", Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => encoder.Produce(0, CancellationToken.None)).ParamName);
-        Assert.AreEqual("count", Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => encoder.Produce(-1, CancellationToken.None)).ParamName);
-        encoder.Produce(1, CancellationToken.None);
-        Assert.ThrowsExactly<OverflowException>(() => encoder.Produce(int.MaxValue, CancellationToken.None));
+        Assert.AreEqual("count", Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => encoder.Produce(0, TestContext.CancellationToken)).ParamName);
+        Assert.AreEqual("count", Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => encoder.Produce(-1, TestContext.CancellationToken)).ParamName);
+        encoder.Produce(1, TestContext.CancellationToken);
+        Assert.ThrowsExactly<OverflowException>(() => encoder.Produce(int.MaxValue, TestContext.CancellationToken));
         foreach(int index in new[] { -1, 1 })
         {
             ArgumentOutOfRangeException exception = Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => encoder.SymbolAt(index));
@@ -287,7 +292,7 @@ internal sealed class ReconciliationSnapshotEncoderTests
             Assert.StartsWith("The symbol index must be within the produced range.", exception.Message);
         }
 
-        encoder.Produce(2, CancellationToken.None);
+        encoder.Produce(2, TestContext.CancellationToken);
         Assert.AreEqual(3, encoder.ProducedCount);
         Assert.IsTrue(encoder.SymbolAt(0).IsNeutral);
     }
@@ -323,7 +328,7 @@ internal sealed class ReconciliationSnapshotEncoderTests
     {
         byte[] item = Enumerable.Range(0, 16).Select(i => (byte)i).ToArray();
         using ReconciliationSnapshotEncoder encoder = new(Contract, Enumeration([item, item]), BaseMemoryPool.Shared, 0);
-        encoder.Produce(300, CancellationToken.None);
+        encoder.Produce(300, TestContext.CancellationToken);
         for(int i = 0; i < encoder.ProducedCount; i++)
         {
             Assert.IsTrue(encoder.SymbolAt(i).IsNeutral);
@@ -342,12 +347,12 @@ internal sealed class ReconciliationSnapshotEncoderTests
         using ReconciliationSnapshotEncoder encoder = new(Contract, Enumeration([new byte[fail ? 15 : 16]]), pool, 0);
         if(fail)
         {
-            Assert.ThrowsExactly<ArgumentException>(() => encoder.Produce(300, CancellationToken.None));
+            Assert.ThrowsExactly<ArgumentException>(() => encoder.Produce(300, TestContext.CancellationToken));
         }
         else
         {
-            encoder.Produce(3, CancellationToken.None);
-            encoder.Produce(297, CancellationToken.None);
+            encoder.Produce(3, TestContext.CancellationToken);
+            encoder.Produce(297, TestContext.CancellationToken);
         }
 
         Assert.AreEqual(300, encoder.ProducedCount);
@@ -359,14 +364,14 @@ internal sealed class ReconciliationSnapshotEncoderTests
 
         Assert.AreEqual(0L, accountant.NetActive);
         Assert.AreEqual(accountant.Rented, accountant.Returned);
-        Assert.ThrowsExactly<ObjectDisposedException>(() => encoder.Produce(1, CancellationToken.None));
+        Assert.ThrowsExactly<ObjectDisposedException>(() => encoder.Produce(1, TestContext.CancellationToken));
         Assert.ThrowsExactly<ObjectDisposedException>(() => encoder.SymbolAt(0));
         GC.KeepAlive(encoder);
     }
 
 
     /// <summary>Compares both symbol fields across every requested partition and checks one enumeration per range.</summary>
-    private static void AssertPartitions(ReconciliationContract contract, byte[][] items)
+    private void AssertPartitions(ReconciliationContract contract, byte[][] items)
     {
         const int SymbolCount = 300;
         using ReconciliationEncoder expected = new(contract, ReconciliationInjectivityEnforcement.Strict,
@@ -392,7 +397,7 @@ internal sealed class ReconciliationSnapshotEncoderTests
             }, BaseMemoryPool.Shared, 0);
             while(actual.ProducedCount < SymbolCount)
             {
-                actual.Produce(Math.Min(rangeSize, SymbolCount - actual.ProducedCount), CancellationToken.None);
+                actual.Produce(Math.Min(rangeSize, SymbolCount - actual.ProducedCount), TestContext.CancellationToken);
             }
 
             Assert.AreEqual(SymbolCount, actual.ProducedCount);
@@ -423,10 +428,10 @@ internal sealed class ReconciliationSnapshotEncoderTests
 
 
     /// <summary>Asserts the permanent fault diagnostics for production and symbol reads.</summary>
-    private static void AssertFaulted(ReconciliationSnapshotEncoder encoder)
+    private void AssertFaulted(ReconciliationSnapshotEncoder encoder)
     {
         Assert.AreEqual("A snapshot encoder whose pass faulted cannot produce.",
-            Assert.ThrowsExactly<InvalidOperationException>(() => encoder.Produce(1, CancellationToken.None)).Message);
+            Assert.ThrowsExactly<InvalidOperationException>(() => encoder.Produce(1, TestContext.CancellationToken)).Message);
         Assert.AreEqual("A snapshot encoder whose pass faulted cannot read its symbols.",
             Assert.ThrowsExactly<InvalidOperationException>(() => encoder.SymbolAt(0)).Message);
     }

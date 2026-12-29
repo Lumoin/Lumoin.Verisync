@@ -44,6 +44,13 @@ public sealed class MvRegister<TValue>: IEquatable<MvRegister<TValue>>
 
 
     /// <summary>
+    /// The causal context: every event this register has observed. A host measures a peer's register against it
+    /// with <see cref="VectorClock.EnsureAdvanceWithin(VectorClock, long)"/> before merging the two.
+    /// </summary>
+    public VectorClock CausalContext => Entries.Context;
+
+
+    /// <summary>
     /// Returns a new register in which <paramref name="value"/> replaces every value this register has
     /// observed.
     /// </summary>
@@ -62,6 +69,16 @@ public sealed class MvRegister<TValue>: IEquatable<MvRegister<TValue>>
     /// <param name="other">The register to merge with.</param>
     /// <returns>A new <see cref="MvRegister{TValue}"/>; neither operand is modified.</returns>
     /// <exception cref="ArgumentNullException">Thrown if <paramref name="other"/> is <see langword="null"/>.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// Thrown, in either operand order, when the operands carry different values under one dot, which is forged
+    /// state or one replica identity minted from two diverged states.
+    /// </exception>
+    /// <remarks>
+    /// The merge accepts every counter in <paramref name="other"/>. A host that takes the register from a peer
+    /// first holds its <see cref="CausalContext"/> to a limit with
+    /// <see cref="VectorClock.EnsureAdvanceWithin(VectorClock, long)"/>. Values are compared with
+    /// <see cref="EqualityComparer{T}.Default"/>, so <typeparamref name="TValue"/> must carry value equality.
+    /// </remarks>
     public MvRegister<TValue> Merge(MvRegister<TValue> other)
     {
         ArgumentNullException.ThrowIfNull(other);

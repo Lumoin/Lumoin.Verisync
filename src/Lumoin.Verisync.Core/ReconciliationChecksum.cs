@@ -1,5 +1,7 @@
 using System;
+using System.Buffers.Binary;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 
 namespace Lumoin.Verisync.Core;
 
@@ -39,7 +41,7 @@ public static class ReconciliationChecksum
             int wholeWords = length & ~7;
             for(int offset = 0; offset < wholeWords; offset += 8)
             {
-                ulong m = ReadLittleEndianWord(bytes.Slice(offset, 8));
+                ulong m = BinaryPrimitives.ReadUInt64LittleEndian(bytes.Slice(offset, 8));
                 v3 ^= m;
                 SipRound(ref v0, ref v1, ref v2, ref v3);
                 SipRound(ref v0, ref v1, ref v2, ref v3);
@@ -92,19 +94,7 @@ public static class ReconciliationChecksum
     }
 
 
-    private static ulong ReadLittleEndianWord(ReadOnlySpan<byte> word)
-    {
-        return word[0]
-            | ((ulong)word[1] << 8)
-            | ((ulong)word[2] << 16)
-            | ((ulong)word[3] << 24)
-            | ((ulong)word[4] << 32)
-            | ((ulong)word[5] << 40)
-            | ((ulong)word[6] << 48)
-            | ((ulong)word[7] << 56);
-    }
-
-
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void SipRound(ref ulong v0, ref ulong v1, ref ulong v2, ref ulong v3)
     {
         unchecked

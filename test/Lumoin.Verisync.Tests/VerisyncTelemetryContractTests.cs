@@ -229,11 +229,12 @@ internal sealed class VerisyncTelemetryContractTests
         return new QuePaxaVersionedRegister<string>(
             cluster.Genesis,
             First,
+            ProposerEpoch.First,
             TimeSpan.Zero,
             cluster.Resolve,
             ProposalPriority.Cryptographic,
             AttemptsPerRecorder,
-            TimeProvider.System,
+            new UnwaitedTimeProvider(),
             observeMemberVersion: observeMember);
     }
 

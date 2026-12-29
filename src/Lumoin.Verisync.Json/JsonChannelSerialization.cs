@@ -40,16 +40,32 @@ public static class JsonChannelSerialization
     /// <typeparam name="TMessage">The message type.</typeparam>
     /// <param name="typeInfo">The source-generated type metadata for <typeparamref name="TMessage"/>.</param>
     /// <returns>A deserialize delegate.</returns>
+    /// <remarks>
+    /// The delegate throws <see cref="MessageDeserializationException"/> for a payload that is not exactly one JSON
+    /// value, is the literal <c>null</c>, does not bind to <typeparamref name="TMessage"/>, or repeats a property
+    /// name at any depth.
+    /// </remarks>
     /// <exception cref="ArgumentNullException">Thrown if <paramref name="typeInfo"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException">
+    /// Thrown if the options of <paramref name="typeInfo"/> match property names without regard to case and allow
+    /// duplicates, because two names that differ only in case would then bind to one member. Set
+    /// <see cref="JsonSerializerOptions.AllowDuplicateProperties"/> to <see langword="false"/> on such options.
+    /// </exception>
     public static DeserializeMessageDelegate<TMessage> CreateDeserializer<TMessage>(JsonTypeInfo<TMessage> typeInfo)
     {
         ArgumentNullException.ThrowIfNull(typeInfo);
+        if(typeInfo.Options is { PropertyNameCaseInsensitive: true, AllowDuplicateProperties: true })
+        {
+            throw new ArgumentException("Options that match property names without regard to case must not allow duplicate properties.", nameof(typeInfo));
+        }
 
         return JsonMessageGuard.FailClosed<TMessage>(payload =>
         {
-            var jsonReader = new Utf8JsonReader(payload);
-
-            TMessage? message = JsonSerializer.Deserialize(ref jsonReader, typeInfo);
+            //Parsing the whole payload first refuses trailing data after the JSON value and a property name
+            //repeated at any depth. Either would let distinct byte sequences decode to the same message, which
+            //breaks canonical-bytes assumptions where these codecs carry digest-relevant content.
+            using JsonDocument document = JsonDocument.Parse(payload, JsonMessageGuard.DocumentOptions);
+            TMessage? message = document.Deserialize(typeInfo);
 
             //A channel message is never null. A payload that is the JSON literal "null" deserializes to a
             //null reference, which the null-forgiving operator would otherwise smuggle through; reject it
@@ -57,15 +73,6 @@ public static class JsonChannelSerialization
             if(message is null)
             {
                 throw new JsonException("the payload is the JSON literal null, which is not a message");
-            }
-
-            //Reject trailing data after the JSON value. Deserialize stops at the end of the first value, so
-            //anything that remains (beyond insignificant whitespace, which Utf8JsonReader skips) is a second
-            //token. Allowing it would let multiple distinct byte sequences decode to the same message, which
-            //breaks canonical-bytes assumptions if these codecs are ever reused near digest-relevant content.
-            if(jsonReader.Read())
-            {
-                throw new JsonException("the payload contains trailing data after the JSON value");
             }
 
             return message;

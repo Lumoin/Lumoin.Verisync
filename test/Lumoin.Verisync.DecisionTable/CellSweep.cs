@@ -148,10 +148,10 @@ internal static class CellSweep
         Report.Blank();
 
         Report.Text("computed, uncontended, no simulation");
-        Report.Text("columns: site, region, quePaxaLeaderMs, quePaxaOtherMs, fastQuorumMs, fastShippedMs, classicMs, fast/classic, shipped/quorum");
+        Report.Text("columns: site, region, quePaxaLeaderMs, quePaxaOtherMs, fastQuorumMs, classicMs, fast/classic");
         foreach(ComputedSiteCost cost in computed)
         {
-            Report.Line($"{cost.Site}, {cost.Region}, {VirtualTimePump.ToMilliseconds(cost.QuePaxaLeaderRoundTrip):F3}, {VirtualTimePump.ToMilliseconds(cost.QuePaxaNonLeaderRoundTrip):F3}, {VirtualTimePump.ToMilliseconds(cost.FastQuorumRoundTrip):F3}, {VirtualTimePump.ToMilliseconds(cost.FastShippedRoundTrip):F3}, {VirtualTimePump.ToMilliseconds(cost.ClassicRoundTrip):F3}, {cost.FastOverClassic:F2}, {cost.ShippedOverQuorum:F2}");
+            Report.Line($"{cost.Site}, {cost.Region}, {VirtualTimePump.ToMilliseconds(cost.QuePaxaLeaderRoundTrip):F3}, {VirtualTimePump.ToMilliseconds(cost.QuePaxaNonLeaderRoundTrip):F3}, {VirtualTimePump.ToMilliseconds(cost.FastQuorumRoundTrip):F3}, {VirtualTimePump.ToMilliseconds(cost.ClassicRoundTrip):F3}, {cost.FastOverClassic:F2}");
         }
 
         Report.Blank();
@@ -471,10 +471,9 @@ internal static class CellSweep
 
         PrintRow(row);
 
-        //The quorum instant is reported beside the shipped one, always. Reporting only the shipped instant
-        //makes the distance arithmetic look wrong; reporting only the quorum instant measures a proposer that
-        //does not exist. Its population is the writes that reached a fast quorum, which the line states, so
-        //the writes that never did are a disclosed denominator here rather than a censored rank.
+        //The quorum instant is reported beside the shipped one, always. Its population is the writes that
+        //reached a fast quorum, which the line states, so the writes that never did are a disclosed denominator
+        //here rather than a censored rank.
         Report.Line($"     quorum-instant reading in ms: p50={PercentileReading.Of(quorumLatencies, 0, 0.50)}, p95={PercentileReading.Of(quorumLatencies, 0, 0.95)} over {quorumLatencies.Count} of {writes:F0} writes");
 
         return row;

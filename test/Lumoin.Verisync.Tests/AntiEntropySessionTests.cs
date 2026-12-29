@@ -17,14 +17,12 @@ namespace Lumoin.Verisync.Tests;
 /// tolerance, the submit shape guard, snapshot pinning, the resolution record's validation and equality, the
 /// <see cref="AntiEntropySessionState.Interrupted"/> wind-down report, the add-only rejection of the
 /// remove-aware context and drop frames, the add-only fail-closed on resolver-supplied local drops, and the
-/// session completion frame's normative guard order -- add-only (a), role (b), phase (c), and transfer-count
-/// (d) rejections, each constructed to be non-vacuous, plus the emergent no-frame-after-completion contract.
+/// session completion frame's normative guard order -- role (a), phase (b), and transfer-count (c) rejections,
+/// each constructed to be non-vacuous, plus the emergent no-frame-after-completion contract.
 /// </summary>
 [TestClass]
 internal sealed class AntiEntropySessionTests
 {
-    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(30);
-
     private const int BatchSize = 4;
 
     /// <summary>
@@ -39,11 +37,11 @@ internal sealed class AntiEntropySessionTests
     /// </summary>
     private static VectorClockState SamplePeerContext { get; } = VectorClock.Empty.Increment(Replica(1)).ToState();
 
-    private static ServeReconciliationFetchDelegate<string> ServeNothing { get; } = _ => [];
+    private static ReadReconciliationEntriesDelegate<string> ReadNothing { get; } = _ => [];
 
-    private static ApplyReconciliationElementsDelegate<string> ApplyNoElements { get; } = (_, _, _) => new ValueTask<ImmutableArray<DotState>>(ImmutableArray<DotState>.Empty);
+    private static ApplyReconciliationElementsDelegate<string> ApplyNoElements { get; } = (_, _, _) => ValueTask.CompletedTask;
 
-    private static ApplyReconciliationDropsDelegate<string> ApplyNoDrops { get; } = (_, _, _) => ValueTask.CompletedTask;
+    private static ApplyReconciliationDropsDelegate ApplyNoDrops { get; } = (_, _) => ValueTask.CompletedTask;
 
     private static MergeReconciliationContextDelegate NoMerge { get; } = (_, _) => ValueTask.CompletedTask;
 
@@ -72,9 +70,7 @@ internal sealed class AntiEntropySessionTests
     [TestMethod]
     public async Task FullConvergenceExchangesTheThreeDigestDifferenceAndBothSetsReachAllSix()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         OrSet<string> ancestor = OrSet<string>.Empty.Add("alpha", R1).Add("beta", R1).Add("gamma", R1);
         OrSet<string> initiatorSet = ancestor.Add("delta", R2).Add("epsilon", R2);
@@ -83,26 +79,26 @@ internal sealed class AntiEntropySessionTests
         ReadOnlyMemory<byte>[] initiatorItems = ProjectHashes(initiatorSet);
         ReadOnlyMemory<byte>[] responderItems = ProjectHashes(responderSet);
 
-        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, ContentHashContract, initiatorItems, BaseMemoryPool.Shared);
-        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, ContentHashContract, responderItems, BaseMemoryPool.Shared);
+        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, ContentHashContract, initiatorItems, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
+        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, ContentHashContract, responderItems, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
 
         Dictionary<string, string> initiatorDirectory = BuildHashDirectory(initiatorSet);
         Dictionary<string, string> responderDirectory = BuildHashDirectory(responderSet);
         HashSet<string> initiatorHexes = [.. initiatorItems.Select(item => Convert.ToHexString(item.Span))];
 
         //The initiator partitions the decoded difference: digests it lacks become a fetch, digests it holds
-        //in surplus become pushed entries; the responder lookups serve fetches and both sides apply received
+        //in surplus are pushed; each side's lookup reads what it sends and both sides apply received
         //elements under their own replica id.
-        ResolveReconciliationDifferenceDelegate<string> resolve = (decoded, _) =>
+        ResolveReconciliationDifferenceDelegate resolve = (decoded, _) =>
         {
             ImmutableArray<ReadOnlyMemory<byte>>.Builder fetch = ImmutableArray.CreateBuilder<ReadOnlyMemory<byte>>();
-            ImmutableArray<ReconciliationElementEntry<string>>.Builder push = ImmutableArray.CreateBuilder<ReconciliationElementEntry<string>>();
+            ImmutableArray<ReadOnlyMemory<byte>>.Builder push = ImmutableArray.CreateBuilder<ReadOnlyMemory<byte>>();
             foreach(ReadOnlyMemory<byte> item in decoded)
             {
                 string hex = Convert.ToHexString(item.Span);
                 if(initiatorHexes.Contains(hex))
                 {
-                    push.Add(new ReconciliationElementEntry<string>(item, initiatorDirectory[hex]));
+                    push.Add(item);
                 }
                 else
                 {
@@ -110,11 +106,13 @@ internal sealed class AntiEntropySessionTests
                 }
             }
 
-            return new ReconciliationDifferenceResolution<string>(fetch.ToImmutable(), push.ToImmutable());
+            return new ReconciliationDifferenceResolution(fetch.ToImmutable(), push.ToImmutable());
         };
 
-        ServeReconciliationFetchDelegate<string> serve = items =>
-            [.. items.Select(item => new ReconciliationElementEntry<string>(item, responderDirectory[Convert.ToHexString(item.Span)]))];
+        ReadReconciliationEntriesDelegate<string> readPush = items =>
+            [.. items.Select(item => new ReconciliationElementEntry<string>(item, initiatorDirectory[Convert.ToHexString(item.Span)]))];
+        ReadReconciliationEntriesDelegate<string> serve = items =>
+            [.. items.Select(item => responderDirectory.TryGetValue(Convert.ToHexString(item.Span), out string? value) ? new ReconciliationElementEntry<string>(item, value) : null)];
 
         OrSet<string> initiatorResult = initiatorSet;
         ApplyReconciliationElementsDelegate<string> applyToInitiator = (entries, _, ct) =>
@@ -124,7 +122,7 @@ internal sealed class AntiEntropySessionTests
                 initiatorResult = initiatorResult.Add(entry.Element, R2);
             }
 
-            return new ValueTask<ImmutableArray<DotState>>(ImmutableArray<DotState>.Empty);
+            return ValueTask.CompletedTask;
         };
 
         OrSet<string> responderResult = responderSet;
@@ -135,13 +133,13 @@ internal sealed class AntiEntropySessionTests
                 responderResult = responderResult.Add(entry.Element, R3);
             }
 
-            return new ValueTask<ImmutableArray<DotState>>(ImmutableArray<DotState>.Empty);
+            return ValueTask.CompletedTask;
         };
 
-        Task initiatorRun = initiator.RunAsync(Forward(responder), resolve, null, applyToInitiator, cancellationToken: cancellationToken);
-        Task responderRun = responder.RunAsync(Forward(initiator), null, serve, applyToResponder, cancellationToken: cancellationToken);
+        Task initiatorRun = initiator.RunAsync(Forward(responder), resolve, readPush, null, null, applyToInitiator, cancellationToken: cancellationToken);
+        Task responderRun = responder.RunAsync(Forward(initiator), null, serve, null, null, applyToResponder, cancellationToken: cancellationToken);
 
-        await DriveInitiatorToCompletionAsync(initiatorRun, responder, ContentHashContract, initiatorItems, responderItems, cancellationToken).ConfigureAwait(false);
+        await DriveInitiatorToCompletionAsync(initiator, initiatorRun, responder, responderRun, ContentHashContract, initiatorItems, responderItems, cancellationToken).ConfigureAwait(false);
 
         responder.Complete();
         await Task.WhenAll(initiatorRun, responderRun).ConfigureAwait(false);
@@ -164,18 +162,18 @@ internal sealed class AntiEntropySessionTests
         List<ReadOnlyMemory<byte>> items = [shared, surplus];
         ReadOnlyMemory<byte>[] originalItems = [A1, A2];
         ReadOnlyMemory<byte>[] responderItems = [A1];
-        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, items, BaseMemoryPool.Shared);
-        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, responderItems, BaseMemoryPool.Shared);
+        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
+        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, responderItems, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
 
         Array.Fill(shared, (byte)0xEE);
         Array.Fill(surplus, (byte)0xFF);
 
-        ResolveReconciliationDifferenceDelegate<string> resolve = (decoded, _) =>
+        ResolveReconciliationDifferenceDelegate resolve = (decoded, _) =>
         {
             Assert.HasCount(1, decoded);
             Assert.AreSequenceEqual(A2, decoded[0].ToArray());
 
-            return new ReconciliationDifferenceResolution<string>([], [new ReconciliationElementEntry<string>(decoded[0], "surplus")]);
+            return new ReconciliationDifferenceResolution([], [decoded[0]]);
         };
         List<string> received = [];
         ApplyReconciliationElementsDelegate<string> apply = (entries, _, _) =>
@@ -186,13 +184,13 @@ internal sealed class AntiEntropySessionTests
                 received.Add(entry.Element);
             }
 
-            return new ValueTask<ImmutableArray<DotState>>(ImmutableArray<DotState>.Empty);
+            return ValueTask.CompletedTask;
         };
 
-        Task initiatorRun = initiator.RunAsync(Forward(responder), resolve, null, null, cancellationToken: cancellationToken);
-        Task responderRun = responder.RunAsync(Forward(initiator), null, ServeNothing, apply, cancellationToken: cancellationToken);
+        Task initiatorRun = initiator.RunAsync(Forward(responder), resolve, requested => [.. requested.Select(item => new ReconciliationElementEntry<string>(item, "surplus"))], cancellationToken: cancellationToken);
+        Task responderRun = responder.RunAsync(Forward(initiator), null, ReadNothing, null, null, apply, cancellationToken: cancellationToken);
 
-        await DriveInitiatorToCompletionAsync(initiatorRun, responder, StructuralContract, originalItems, responderItems, cancellationToken).ConfigureAwait(false);
+        await DriveInitiatorToCompletionAsync(initiator, initiatorRun, responder, responderRun, StructuralContract, originalItems, responderItems, cancellationToken).ConfigureAwait(false);
         responder.Complete();
         await Task.WhenAll(initiatorRun, responderRun).ConfigureAwait(false);
 
@@ -206,25 +204,23 @@ internal sealed class AntiEntropySessionTests
     [TestMethod]
     public async Task QuiescenceCompletesAfterTheFirstBatchWithNoFetchOrElementsAcrossTheWire()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         ReadOnlyMemory<byte>[] items = [A1, A2, A3];
-        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, items, BaseMemoryPool.Shared);
-        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BaseMemoryPool.Shared);
+        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
+        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
 
         int resolveInvocations = 0;
         int resolveDecodedCount = -1;
-        ResolveReconciliationDifferenceDelegate<string> resolve = (decoded, _) =>
+        ResolveReconciliationDifferenceDelegate resolve = (decoded, _) =>
         {
             resolveInvocations++;
             resolveDecodedCount = decoded.Count;
 
-            return ReconciliationDifferenceResolution<string>.Empty;
+            return ReconciliationDifferenceResolution.Empty;
         };
 
-        ServeReconciliationFetchDelegate<string> serve = _ => [];
+        ReadReconciliationEntriesDelegate<string> serve = _ => [];
 
         int fetchOrElementsToResponder = 0;
         SendReconciliationEnvelopeDelegate<string> sendToResponder = (envelope, token) =>
@@ -248,10 +244,10 @@ internal sealed class AntiEntropySessionTests
             return ForwardTo(initiator, envelope, token);
         };
 
-        Task initiatorRun = initiator.RunAsync(sendToResponder, resolve, null, null, cancellationToken: cancellationToken);
-        Task responderRun = responder.RunAsync(sendToInitiator, null, serve, null, cancellationToken: cancellationToken);
+        Task initiatorRun = initiator.RunAsync(sendToResponder, resolve, ReadNothing, null, null, cancellationToken: cancellationToken);
+        Task responderRun = responder.RunAsync(sendToInitiator, null, serve, null, null, cancellationToken: cancellationToken);
 
-        await DriveInitiatorToCompletionAsync(initiatorRun, responder, StructuralContract, items, items, cancellationToken).ConfigureAwait(false);
+        await DriveInitiatorToCompletionAsync(initiator, initiatorRun, responder, responderRun, StructuralContract, items, items, cancellationToken).ConfigureAwait(false);
 
         responder.Complete();
         await Task.WhenAll(initiatorRun, responderRun).ConfigureAwait(false);
@@ -267,29 +263,28 @@ internal sealed class AntiEntropySessionTests
 
 
     [TestMethod]
-    public async Task OfferMismatchFaultsTheInitiatorRunWithInvalidOperation()
+    public async Task OfferMismatchFaultsTheInitiatorRunWithAContractMismatch()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         ReconciliationContract otherContract = new(ReconciliationItemDomain.Structural, 8, 8, 0x0123456789ABCDEFUL, 0xFEDCBA9876543210UL);
 
         ReadOnlyMemory<byte>[] items = [A1, A2];
-        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, items, BaseMemoryPool.Shared);
-        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, otherContract, items, BaseMemoryPool.Shared);
+        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
+        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, otherContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
 
-        ResolveReconciliationDifferenceDelegate<string> resolve = (_, _) => ReconciliationDifferenceResolution<string>.Empty;
-        ServeReconciliationFetchDelegate<string> serve = _ => [];
+        ResolveReconciliationDifferenceDelegate resolve = (_, _) => ReconciliationDifferenceResolution.Empty;
+        ReadReconciliationEntriesDelegate<string> serve = _ => [];
 
-        Task initiatorRun = initiator.RunAsync(Forward(responder), resolve, null, null, cancellationToken: cancellationToken);
-        Task responderRun = responder.RunAsync(Forward(initiator), null, serve, null, cancellationToken: cancellationToken);
+        Task initiatorRun = initiator.RunAsync(Forward(responder), resolve, ReadNothing, null, null, cancellationToken: cancellationToken);
+        Task responderRun = responder.RunAsync(Forward(initiator), null, serve, null, null, cancellationToken: cancellationToken);
 
         //The peer's mismatched offer is already enqueued by the responder's opening send, so completing the channel
-        //now drains a regressed guard to a normal return instead of a park, surfacing the fault without the timeout.
+        //now drains a regressed guard to a normal return instead of a park, surfacing the fault.
         initiator.Complete();
 
-        InvalidOperationException fault = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => initiatorRun).ConfigureAwait(false);
+        PeerProtocolException fault = await Assert.ThrowsExactlyAsync<PeerProtocolException>(() => initiatorRun).ConfigureAwait(false);
+        Assert.AreEqual(PeerProtocolViolation.ContractMismatch, fault.Violation);
         Assert.AreEqual("The peer's offer does not match the local contract.", fault.Message);
 
         responder.Complete();
@@ -300,29 +295,29 @@ internal sealed class AntiEntropySessionTests
     [TestMethod]
     public async Task SymbolsToAResponderFaultsItsRunAndTriggerOnAnInitiatorThrowsSynchronously()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         ReadOnlyMemory<byte>[] items = [A1, A2];
-        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, items, BaseMemoryPool.Shared);
-        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BaseMemoryPool.Shared);
+        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
+        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
 
-        ResolveReconciliationDifferenceDelegate<string> resolve = (_, _) => ReconciliationDifferenceResolution<string>.Empty;
-        ServeReconciliationFetchDelegate<string> serve = _ => [];
+        ResolveReconciliationDifferenceDelegate resolve = (_, _) => ReconciliationDifferenceResolution.Empty;
+        ReadReconciliationEntriesDelegate<string> serve = _ => [];
 
-        Task responderRun = responder.RunAsync(Forward(initiator), null, serve, null, cancellationToken: cancellationToken);
+        Task responderRun = responder.RunAsync(Forward(initiator), null, serve, null, null, cancellationToken: cancellationToken);
 
         //A trigger addressed to an initiator is caller error and throws synchronously, before any run begins.
-        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => initiator.TriggerBatchAsync(cancellationToken).AsTask()).ConfigureAwait(false);
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => initiator.TriggerBatchAsync(BatchSize, cancellationToken).AsTask()).ConfigureAwait(false);
 
         ReconciliationSymbolBatch batch = new(0, [new ReconciliationSymbol(A1, new byte[8])]);
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForSymbols(batch), cancellationToken).ConfigureAwait(false);
+        responder.Complete();
 
         //The responder is still Pinning (never received an inbound offer), so only the role guard can fire; a
         //dropped role guard would fall through to the phase guard instead, throwing the same type with a different
         //message -- asserting the message pins which guard actually fired.
-        InvalidOperationException fault = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => responderRun).ConfigureAwait(false);
+        PeerProtocolException fault = await Assert.ThrowsExactlyAsync<PeerProtocolException>(() => responderRun).ConfigureAwait(false);
+        Assert.AreEqual(PeerProtocolViolation.OutOfTurn, fault.Violation);
         Assert.Contains("Only an initiator absorbs symbol batches", fault.Message);
     }
 
@@ -330,17 +325,15 @@ internal sealed class AntiEntropySessionTests
     [TestMethod]
     public async Task AGapInTheSymbolStreamFaultsTheInitiator()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         ReadOnlyMemory<byte>[] items = [A1, A2];
-        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, items, BaseMemoryPool.Shared);
-        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BaseMemoryPool.Shared);
+        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
+        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
 
-        ResolveReconciliationDifferenceDelegate<string> resolve = (_, _) => ReconciliationDifferenceResolution<string>.Empty;
+        ResolveReconciliationDifferenceDelegate resolve = (_, _) => ReconciliationDifferenceResolution.Empty;
 
-        Task initiatorRun = initiator.RunAsync(Forward(responder), resolve, null, null, cancellationToken: cancellationToken);
+        Task initiatorRun = initiator.RunAsync(Forward(responder), resolve, ReadNothing, null, null, cancellationToken: cancellationToken);
 
         //The decoder stands at AbsorbedCount zero, so a batch starting one ahead at index one is a gap.
         ReconciliationSymbolBatch forged = new(1, [new ReconciliationSymbol(A1, new byte[8])]);
@@ -348,64 +341,108 @@ internal sealed class AntiEntropySessionTests
         await initiator.SubmitAsync(ReconciliationEnvelope<string>.ForSymbols(forged), cancellationToken).ConfigureAwait(false);
         initiator.Complete();
 
-        InvalidOperationException fault = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => initiatorRun).ConfigureAwait(false);
+        PeerProtocolException fault = await Assert.ThrowsExactlyAsync<PeerProtocolException>(() => initiatorRun).ConfigureAwait(false);
+        Assert.AreEqual(PeerProtocolViolation.SymbolGap, fault.Violation);
         Assert.AreEqual("A symbol batch must start at the decoder's absorbed count for gap-free, in-order streaming.", fault.Message);
 
         responder.Complete();
     }
 
 
+    /// <summary>A responder, which builds no decoder to check the limit for it, refuses a symbol limit below one.</summary>
+    [TestMethod]
+    public void AResponderRefusesASymbolLimitBelowOne()
+    {
+        ReadOnlyMemory<byte>[] items = [A1, A2];
+
+        ArgumentOutOfRangeException refused = Assert.ThrowsExactly<ArgumentOutOfRangeException>(
+            () => new AntiEntropySession<string>(AntiEntropyRole.Responder, StructuralContract, items, BatchSize, 0, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared));
+
+        Assert.AreEqual("maxAbsorbedSymbols", refused.ParamName);
+    }
+
     [TestMethod]
     public void ConstructorValidationRejectsBadArguments()
     {
         ReadOnlyMemory<byte>[] items = [A1, A2];
 
-        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => new AntiEntropySession<string>((AntiEntropyRole)0, StructuralContract, items, BaseMemoryPool.Shared));
-        Assert.ThrowsExactly<ArgumentNullException>(() => new AntiEntropySession<string>(AntiEntropyRole.Initiator, null!, items, BaseMemoryPool.Shared));
-        Assert.ThrowsExactly<ArgumentNullException>(() => new AntiEntropySession<string>(AntiEntropyRole.Initiator, StructuralContract, null!, BaseMemoryPool.Shared));
-        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => new AntiEntropySession<string>(AntiEntropyRole.Initiator, StructuralContract, items, 0, BaseMemoryPool.Shared));
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => new AntiEntropySession<string>((AntiEntropyRole)0, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared));
+        Assert.ThrowsExactly<ArgumentNullException>(() => new AntiEntropySession<string>(AntiEntropyRole.Initiator, null!, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared));
+        Assert.ThrowsExactly<ArgumentNullException>(() => new AntiEntropySession<string>(AntiEntropyRole.Initiator, StructuralContract, (IReadOnlyCollection<ReadOnlyMemory<byte>>)null!, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared));
+
+        ArgumentOutOfRangeException hintFault = Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => new AntiEntropySession<string>(AntiEntropyRole.Initiator, StructuralContract, items, 0, 1, 1, 1, BaseMemoryPool.Shared));
+        Assert.AreEqual("symbolCapacityHint", hintFault.ParamName);
+        ArgumentOutOfRangeException limitFault = Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => new AntiEntropySession<string>(AntiEntropyRole.Initiator, StructuralContract, items, 1, 0, 1, 1, BaseMemoryPool.Shared));
+        Assert.AreEqual("maxAbsorbedSymbols", limitFault.ParamName);
+        ArgumentOutOfRangeException advanceFault = Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => new AntiEntropySession<string>(AntiEntropyRole.Initiator, StructuralContract, items, 1, 1, 0, 1, BaseMemoryPool.Shared));
+        Assert.AreEqual("maxCounterAdvance", advanceFault.ParamName);
+        ArgumentOutOfRangeException partFault = Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => new AntiEntropySession<string>(AntiEntropyRole.Initiator, StructuralContract, items, 1, 1, 1, 0, BaseMemoryPool.Shared));
+        Assert.AreEqual("maxTransferPartEntries", partFault.ParamName);
+        using(AntiEntropySession<string> smallest = new(AntiEntropyRole.Initiator, StructuralContract, items, 1, 1, 1, 1, BaseMemoryPool.Shared))
+        {
+            Assert.AreEqual(1, smallest.MaxAbsorbedSymbols);
+            Assert.AreEqual(1L, smallest.MaxCounterAdvance);
+            Assert.AreEqual(1, smallest.MaxTransferPartEntries);
+        }
 
         //A too-narrow item is rejected by the session's own width check (ParamName "items"), independent of the
         //encoder's own width check on Add (ParamName "item").
         ReadOnlyMemory<byte>[] narrowItem = [new byte[4]];
-        ArgumentException wrongWidthFault = Assert.ThrowsExactly<ArgumentException>(() => new AntiEntropySession<string>(AntiEntropyRole.Initiator, StructuralContract, narrowItem, BaseMemoryPool.Shared));
+        ArgumentException wrongWidthFault = Assert.ThrowsExactly<ArgumentException>(() => new AntiEntropySession<string>(AntiEntropyRole.Initiator, StructuralContract, narrowItem, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared));
         Assert.AreEqual("items", wrongWidthFault.ParamName);
 
         //The null pool is paired with a too-narrow item so that the session's own pool guard is the only guard that
         //can name "pool"; the width check names "items".
-        ArgumentNullException nullPoolFault = Assert.ThrowsExactly<ArgumentNullException>(() => new AntiEntropySession<string>(AntiEntropyRole.Initiator, StructuralContract, narrowItem, null!));
+        ArgumentNullException nullPoolFault = Assert.ThrowsExactly<ArgumentNullException>(() => new AntiEntropySession<string>(AntiEntropyRole.Initiator, StructuralContract, narrowItem, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, null!));
         Assert.AreEqual("pool", nullPoolFault.ParamName);
 
         ReadOnlyMemory<byte>[] duplicates = [A1, A1.ToArray()];
-        Assert.ThrowsExactly<ArgumentException>(() => new AntiEntropySession<string>(AntiEntropyRole.Initiator, StructuralContract, duplicates, BaseMemoryPool.Shared));
+        Assert.ThrowsExactly<ArgumentException>(() => new AntiEntropySession<string>(AntiEntropyRole.Initiator, StructuralContract, duplicates, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared));
+    }
+
+
+    [TestMethod]
+    public void DecodedItemsOfADisposedInitiatorThrowsObjectDisposedException()
+    {
+        AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, [A1, A2], BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
+        initiator.Dispose();
+
+        Assert.ThrowsExactly<ObjectDisposedException>(() => _ = initiator.DecodedItems);
     }
 
 
     [TestMethod]
     public async Task RunValidationRejectsMissingRoleDelegatesAndASecondRun()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         ReadOnlyMemory<byte>[] items = [A1, A2];
 
-        using AntiEntropySession<string> missingResolve = new(AntiEntropyRole.Initiator, StructuralContract, items, BaseMemoryPool.Shared);
-        await Assert.ThrowsExactlyAsync<ArgumentNullException>(
-            () => missingResolve.RunAsync(Discard, null, null, null, cancellationToken: cancellationToken)).ConfigureAwait(false);
+        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
 
-        using AntiEntropySession<string> missingServe = new(AntiEntropyRole.Responder, StructuralContract, items, BaseMemoryPool.Shared);
-        await Assert.ThrowsExactlyAsync<ArgumentNullException>(
-            () => missingServe.RunAsync(Discard, null, null, null, cancellationToken: cancellationToken)).ConfigureAwait(false);
+        //A run that starts without its delegates meets a completed queue, so it ends instead of waiting for a peer.
+        initiator.Complete();
+        ArgumentNullException missingResolve = await Assert.ThrowsExactlyAsync<ArgumentNullException>(
+            () => initiator.RunAsync(Discard, null, ReadNothing, cancellationToken: cancellationToken)).ConfigureAwait(false);
+        Assert.AreEqual("resolveDifference", missingResolve.ParamName);
 
-        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BaseMemoryPool.Shared);
-        ServeReconciliationFetchDelegate<string> serve = _ => [];
-        Task first = responder.RunAsync(Discard, null, serve, null, cancellationToken: cancellationToken);
+        ArgumentNullException missingPushReader = await Assert.ThrowsExactlyAsync<ArgumentNullException>(
+            () => initiator.RunAsync(Discard, (_, _) => ReconciliationDifferenceResolution.Empty, null!, cancellationToken: cancellationToken)).ConfigureAwait(false);
+        Assert.AreEqual("readEntries", missingPushReader.ParamName);
 
-        await Assert.ThrowsExactlyAsync<InvalidOperationException>(
-            () => responder.RunAsync(Discard, null, serve, null, cancellationToken: cancellationToken)).ConfigureAwait(false);
+        using AntiEntropySession<string> readerless = new(AntiEntropyRole.Responder, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
+        readerless.Complete();
+        ArgumentNullException missingAnswerReader = await Assert.ThrowsExactlyAsync<ArgumentNullException>(
+            () => readerless.RunAsync(Discard, null, null!, cancellationToken: cancellationToken)).ConfigureAwait(false);
+        Assert.AreEqual("readEntries", missingAnswerReader.ParamName);
+        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
+        ReadReconciliationEntriesDelegate<string> serve = _ => [];
+        Task first = responder.RunAsync(Discard, null, serve, null, null, cancellationToken: cancellationToken);
 
+        Task second = responder.RunAsync(Discard, null, serve, null, null, cancellationToken: cancellationToken);
         responder.Complete();
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => second).ConfigureAwait(false);
+
         await SwallowAsync(first).ConfigureAwait(false);
     }
 
@@ -413,58 +450,54 @@ internal sealed class AntiEntropySessionTests
     [TestMethod]
     public async Task AFetchAnswerMissingAnEntryFaultsTheResponder()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         OrSet<string> ancestor = OrSet<string>.Empty.Add("alpha", R1).Add("beta", R1).Add("gamma", R1);
         OrSet<string> responderSet = ancestor.Add("zeta", R3);
 
         ReadOnlyMemory<byte>[] responderItems = ProjectHashes(responderSet);
 
-        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, ContentHashContract, responderItems, BaseMemoryPool.Shared);
+        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, ContentHashContract, responderItems, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
 
         //The guard under test lives on a lone responder: an offer then a done signal park it in resolving, and a
         //fetch answer with no entries at all trips the count check with no initiator in the loop.
-        ServeReconciliationFetchDelegate<string> serveTooFew = _ => [];
+        ReadReconciliationEntriesDelegate<string> serveTooFew = _ => [];
         Task responderRun = responder.RunAsync(Discard, null, serveTooFew, null, cancellationToken: cancellationToken);
 
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForOffer(ReconciliationOffer.FromContract(ContentHashContract)), cancellationToken).ConfigureAwait(false);
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForDone(new ReconciliationDone(1)), cancellationToken).ConfigureAwait(false);
 
         ReadOnlyMemory<byte> requestedItem = SHA256.HashData(Encoding.UTF8.GetBytes("zeta"));
-        await responder.SubmitAsync(ReconciliationEnvelope<string>.ForFetch(new ReconciliationFetch([requestedItem])), cancellationToken).ConfigureAwait(false);
+        await responder.SubmitAsync(ReconciliationEnvelope<string>.ForFetch(new ReconciliationFetch([requestedItem], isLast: true)), cancellationToken).ConfigureAwait(false);
         responder.Complete();
 
         InvalidOperationException fault = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => responderRun).ConfigureAwait(false);
-        Assert.AreEqual("A fetch answer must cover exactly the requested items.", fault.Message);
+        Assert.AreEqual("An entries reader must return exactly one entry for each item it was asked for.", fault.Message);
     }
 
 
     [TestMethod]
     public async Task ElementsWithoutAnApplyHookFaultsTheReceivingSide()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         OrSet<string> ancestor = OrSet<string>.Empty.Add("alpha", R1).Add("beta", R1);
         OrSet<string> responderSet = ancestor;
 
         ReadOnlyMemory<byte>[] responderItems = ProjectHashes(responderSet);
 
-        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, ContentHashContract, responderItems, BaseMemoryPool.Shared);
+        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, ContentHashContract, responderItems, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
 
         //The guard under test lives on a lone add-only responder: an offer then a done signal park it in resolving,
         //and a pushed elements frame with no apply hook wired trips the missing-hook guard with no initiator in the loop.
-        ServeReconciliationFetchDelegate<string> serve = _ => [];
-        Task responderRun = responder.RunAsync(Discard, null, serve, null, cancellationToken: cancellationToken);
+        ReadReconciliationEntriesDelegate<string> serve = _ => [];
+        Task responderRun = responder.RunAsync(Discard, null, serve, null, null, cancellationToken: cancellationToken);
 
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForOffer(ReconciliationOffer.FromContract(ContentHashContract)), cancellationToken).ConfigureAwait(false);
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForDone(new ReconciliationDone(1)), cancellationToken).ConfigureAwait(false);
 
         ReadOnlyMemory<byte> pushedItem = SHA256.HashData(Encoding.UTF8.GetBytes("delta"));
-        ReconciliationElements<string> pushed = new([new ReconciliationElementEntry<string>(pushedItem, "delta")]);
+        ReconciliationElements<string> pushed = new([new ReconciliationElementEntry<string>(pushedItem, "delta")], isLast: true);
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForElements(pushed), cancellationToken).ConfigureAwait(false);
         responder.Complete();
 
@@ -477,9 +510,7 @@ internal sealed class AntiEntropySessionTests
     [TestMethod]
     public async Task StragglerSymbolsAfterResolvingAreIgnoredWithoutFaultingOrAbsorbing()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         OrSet<string> ancestor = OrSet<string>.Empty.Add("alpha", R1).Add("beta", R1);
         OrSet<string> initiatorSet = ancestor;
@@ -488,14 +519,14 @@ internal sealed class AntiEntropySessionTests
         ReadOnlyMemory<byte>[] initiatorItems = ProjectHashes(initiatorSet);
         ReadOnlyMemory<byte>[] responderItems = ProjectHashes(responderSet);
 
-        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, ContentHashContract, initiatorItems, BaseMemoryPool.Shared);
+        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, ContentHashContract, initiatorItems, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
 
         //The initiator lacks zeta, so after decoding it fetches and parks in Resolving with an outstanding answer.
-        ResolveReconciliationDifferenceDelegate<string> resolve = (decoded, _) =>
-            new ReconciliationDifferenceResolution<string>([.. decoded], []);
-        ApplyReconciliationElementsDelegate<string> applyNothing = (_, _, ct) => new ValueTask<ImmutableArray<DotState>>(ImmutableArray<DotState>.Empty);
+        ResolveReconciliationDifferenceDelegate resolve = (decoded, _) =>
+            new ReconciliationDifferenceResolution([.. decoded], []);
+        ApplyReconciliationElementsDelegate<string> applyNothing = (_, _, ct) => ValueTask.CompletedTask;
 
-        Task initiatorRun = initiator.RunAsync(Discard, resolve, null, applyNothing, cancellationToken: cancellationToken);
+        Task initiatorRun = initiator.RunAsync(Discard, resolve, ReadNothing, null, null, applyNothing, cancellationToken: cancellationToken);
 
         await initiator.SubmitAsync(ReconciliationEnvelope<string>.ForOffer(ReconciliationOffer.FromContract(ContentHashContract)), cancellationToken).ConfigureAwait(false);
 
@@ -514,7 +545,7 @@ internal sealed class AntiEntropySessionTests
             remote.Add(item.Span);
         }
 
-        using ReconciliationDecoder mirror = new(ContentHashContract, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+        using ReconciliationDecoder mirror = new(ContentHashContract, ReconciliationTestLimits.MaxAbsorbedSymbols, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
         while(!mirror.IsComplete)
         {
             int startIndex = remote.ProducedCount;
@@ -534,8 +565,12 @@ internal sealed class AntiEntropySessionTests
         //The outstanding fetch is answered directly, so the initiator applies it and completes; the straggler that
         //preceded it in the channel left the decoded difference unchanged.
         ReadOnlyMemory<byte> zetaItem = SHA256.HashData(Encoding.UTF8.GetBytes("zeta"));
-        ReconciliationElements<string> answer = new([new ReconciliationElementEntry<string>(zetaItem, "zeta")]);
+        ReconciliationElements<string> answer = new([new ReconciliationElementEntry<string>(zetaItem, "zeta")], isLast: true);
         await initiator.SubmitAsync(ReconciliationEnvelope<string>.ForElements(answer), cancellationToken).ConfigureAwait(false);
+
+        //The scripted serving end answers the completion frame, which is what completes the initiator.
+        await initiator.SubmitAsync(ReconciliationEnvelope<string>.ForCompletionAnswer(ReconciliationCompletionAnswer.Landed), cancellationToken).ConfigureAwait(false);
+        initiator.Complete();
 
         await initiatorRun.ConfigureAwait(false);
 
@@ -547,17 +582,15 @@ internal sealed class AntiEntropySessionTests
     [TestMethod]
     public async Task SubmitAsyncRejectsEnvelopesWithoutExactlyOnePayload()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         ReadOnlyMemory<byte>[] items = [A1, A2];
-        using AntiEntropySession<string> session = new(AntiEntropyRole.Initiator, StructuralContract, items, BaseMemoryPool.Shared);
+        using AntiEntropySession<string> session = new(AntiEntropyRole.Initiator, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
 
-        ReconciliationEnvelope<string> empty = new(null, null, null, null, null, null, null, null);
+        ReconciliationEnvelope<string> empty = new(null, null, null, null, null, null, null, null, null, null);
         ReconciliationOffer offer = ReconciliationOffer.FromContract(StructuralContract);
         ReconciliationDone done = new(1);
-        ReconciliationEnvelope<string> two = new(offer, null, done, null, null, null, null, null);
+        ReconciliationEnvelope<string> two = new(offer, null, done, null, null, null, null, null, null, null);
 
         await Assert.ThrowsExactlyAsync<ArgumentException>(() => session.SubmitAsync(empty, cancellationToken).AsTask()).ConfigureAwait(false);
         await Assert.ThrowsExactlyAsync<ArgumentException>(() => session.SubmitAsync(two, cancellationToken).AsTask()).ConfigureAwait(false);
@@ -567,9 +600,7 @@ internal sealed class AntiEntropySessionTests
     [TestMethod]
     public async Task TheSnapshotIsPinnedAgainstListAndBufferMutationAfterConstruction()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         OrSet<string> ancestor = OrSet<string>.Empty.Add("alpha", R1).Add("beta", R1).Add("gamma", R1);
         OrSet<string> initiatorSet = ancestor.Add("delta", R2).Add("epsilon", R2);
@@ -582,8 +613,8 @@ internal sealed class AntiEntropySessionTests
         List<ReadOnlyMemory<byte>> initiatorBuffers = [.. initiatorArrays.Select(array => (ReadOnlyMemory<byte>)array)];
         List<ReadOnlyMemory<byte>> responderBuffers = [.. responderArrays.Select(array => (ReadOnlyMemory<byte>)array)];
 
-        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, ContentHashContract, initiatorBuffers, BaseMemoryPool.Shared);
-        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, ContentHashContract, responderBuffers, BaseMemoryPool.Shared);
+        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, ContentHashContract, initiatorBuffers, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
+        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, ContentHashContract, responderBuffers, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
 
         //Corrupt every backing array and empty both lists; a snapshot that copied its bytes is unaffected.
         foreach(byte[] array in initiatorArrays)
@@ -603,16 +634,16 @@ internal sealed class AntiEntropySessionTests
         Dictionary<string, string> responderDirectory = BuildHashDirectory(responderSet);
         HashSet<string> initiatorHexes = [.. ProjectHashes(initiatorSet).Select(item => Convert.ToHexString(item.Span))];
 
-        ResolveReconciliationDifferenceDelegate<string> resolve = (decoded, _) =>
+        ResolveReconciliationDifferenceDelegate resolve = (decoded, _) =>
         {
             ImmutableArray<ReadOnlyMemory<byte>>.Builder fetch = ImmutableArray.CreateBuilder<ReadOnlyMemory<byte>>();
-            ImmutableArray<ReconciliationElementEntry<string>>.Builder push = ImmutableArray.CreateBuilder<ReconciliationElementEntry<string>>();
+            ImmutableArray<ReadOnlyMemory<byte>>.Builder push = ImmutableArray.CreateBuilder<ReadOnlyMemory<byte>>();
             foreach(ReadOnlyMemory<byte> item in decoded)
             {
                 string hex = Convert.ToHexString(item.Span);
                 if(initiatorHexes.Contains(hex))
                 {
-                    push.Add(new ReconciliationElementEntry<string>(item, initiatorDirectory[hex]));
+                    push.Add(item);
                 }
                 else
                 {
@@ -620,11 +651,13 @@ internal sealed class AntiEntropySessionTests
                 }
             }
 
-            return new ReconciliationDifferenceResolution<string>(fetch.ToImmutable(), push.ToImmutable());
+            return new ReconciliationDifferenceResolution(fetch.ToImmutable(), push.ToImmutable());
         };
 
-        ServeReconciliationFetchDelegate<string> serve = items =>
-            [.. items.Select(item => new ReconciliationElementEntry<string>(item, responderDirectory[Convert.ToHexString(item.Span)]))];
+        ReadReconciliationEntriesDelegate<string> readPush = items =>
+            [.. items.Select(item => new ReconciliationElementEntry<string>(item, initiatorDirectory[Convert.ToHexString(item.Span)]))];
+        ReadReconciliationEntriesDelegate<string> serve = items =>
+            [.. items.Select(item => responderDirectory.TryGetValue(Convert.ToHexString(item.Span), out string? value) ? new ReconciliationElementEntry<string>(item, value) : null)];
 
         OrSet<string> initiatorResult = initiatorSet;
         ApplyReconciliationElementsDelegate<string> applyToInitiator = (entries, _, ct) =>
@@ -634,7 +667,7 @@ internal sealed class AntiEntropySessionTests
                 initiatorResult = initiatorResult.Add(entry.Element, R2);
             }
 
-            return new ValueTask<ImmutableArray<DotState>>(ImmutableArray<DotState>.Empty);
+            return ValueTask.CompletedTask;
         };
 
         OrSet<string> responderResult = responderSet;
@@ -645,13 +678,13 @@ internal sealed class AntiEntropySessionTests
                 responderResult = responderResult.Add(entry.Element, R3);
             }
 
-            return new ValueTask<ImmutableArray<DotState>>(ImmutableArray<DotState>.Empty);
+            return ValueTask.CompletedTask;
         };
 
-        Task initiatorRun = initiator.RunAsync(Forward(responder), resolve, null, applyToInitiator, cancellationToken: cancellationToken);
-        Task responderRun = responder.RunAsync(Forward(initiator), null, serve, applyToResponder, cancellationToken: cancellationToken);
+        Task initiatorRun = initiator.RunAsync(Forward(responder), resolve, readPush, null, null, applyToInitiator, cancellationToken: cancellationToken);
+        Task responderRun = responder.RunAsync(Forward(initiator), null, serve, null, null, applyToResponder, cancellationToken: cancellationToken);
 
-        await DriveInitiatorToCompletionAsync(initiatorRun, responder, ContentHashContract, ProjectHashes(initiatorSet), ProjectHashes(responderSet), cancellationToken).ConfigureAwait(false);
+        await DriveInitiatorToCompletionAsync(initiator, initiatorRun, responder, responderRun, ContentHashContract, ProjectHashes(initiatorSet), ProjectHashes(responderSet), cancellationToken).ConfigureAwait(false);
 
         responder.Complete();
         await Task.WhenAll(initiatorRun, responderRun).ConfigureAwait(false);
@@ -666,29 +699,29 @@ internal sealed class AntiEntropySessionTests
     public void ResolutionRecordValidatesAndComparesByContent()
     {
         ImmutableArray<ReadOnlyMemory<byte>> defaultFetch = default;
-        Assert.ThrowsExactly<ArgumentException>(() => new ReconciliationDifferenceResolution<string>(defaultFetch, []));
-        Assert.ThrowsExactly<ArgumentException>(() => new ReconciliationDifferenceResolution<string>([], default));
+        Assert.ThrowsExactly<ArgumentException>(() => new ReconciliationDifferenceResolution(defaultFetch, []));
+        Assert.ThrowsExactly<ArgumentException>(() => new ReconciliationDifferenceResolution([], default));
 
         ReadOnlyMemory<byte> emptyItem = ReadOnlyMemory<byte>.Empty;
-        Assert.ThrowsExactly<ArgumentException>(() => new ReconciliationDifferenceResolution<string>([emptyItem], []));
+        Assert.ThrowsExactly<ArgumentException>(() => new ReconciliationDifferenceResolution([emptyItem], []));
 
         ReadOnlyMemory<byte> a1 = A1;
         ReadOnlyMemory<byte> a1Copy = A1.ToArray();
-        Assert.ThrowsExactly<ArgumentException>(() => new ReconciliationDifferenceResolution<string>([a1, a1Copy], []));
+        Assert.ThrowsExactly<ArgumentException>(() => new ReconciliationDifferenceResolution([a1, a1Copy], []));
 
         ReadOnlyMemory<byte> wide = A2;
         byte[] narrowBytes = [0x01, 0x02, 0x03, 0x04];
         ReadOnlyMemory<byte> narrow = narrowBytes;
-        Assert.ThrowsExactly<ArgumentException>(() => new ReconciliationDifferenceResolution<string>([wide, narrow], []));
+        Assert.ThrowsExactly<ArgumentException>(() => new ReconciliationDifferenceResolution([wide, narrow], []));
 
-        Assert.IsEmpty(ReconciliationDifferenceResolution<string>.Empty.Fetch);
-        Assert.IsEmpty(ReconciliationDifferenceResolution<string>.Empty.Push);
+        Assert.IsEmpty(ReconciliationDifferenceResolution.Empty.Fetch);
+        Assert.IsEmpty(ReconciliationDifferenceResolution.Empty.Push);
 
         //Equal contents from independent buffers compare equal with equal hash codes.
         ReadOnlyMemory<byte> left = A1;
         ReadOnlyMemory<byte> right = A1.ToArray();
-        ReconciliationDifferenceResolution<string> first = new([left], []);
-        ReconciliationDifferenceResolution<string> second = new([right], []);
+        ReconciliationDifferenceResolution first = new([left], []);
+        ReconciliationDifferenceResolution second = new([right], []);
         Assert.AreEqual(first, second);
         Assert.AreEqual(first.GetHashCode(), second.GetHashCode());
     }
@@ -697,26 +730,24 @@ internal sealed class AntiEntropySessionTests
     [TestMethod]
     public async Task AWindDownBeforeTheExchangeFinishesReportsInterrupted()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         //An initiator whose peer never answers and a responder that never receives an offer are wound down by
         //the host: both loops return normally, and the terminal state distinguishes the abandoned exchange
         //from a completed one instead of reporting Completed for both.
         ReadOnlyMemory<byte>[] items = [A1, A2];
 
-        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, items, BaseMemoryPool.Shared);
-        ResolveReconciliationDifferenceDelegate<string> resolve = (_, _) => ReconciliationDifferenceResolution<string>.Empty;
-        Task initiatorRun = initiator.RunAsync(Discard, resolve, null, null, cancellationToken: cancellationToken);
+        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
+        ResolveReconciliationDifferenceDelegate resolve = (_, _) => ReconciliationDifferenceResolution.Empty;
+        Task initiatorRun = initiator.RunAsync(Discard, resolve, ReadNothing, null, null, cancellationToken: cancellationToken);
         initiator.Complete();
         await initiatorRun.ConfigureAwait(false);
 
         Assert.AreEqual(AntiEntropySessionState.Interrupted, initiator.State);
 
-        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BaseMemoryPool.Shared);
-        ServeReconciliationFetchDelegate<string> serve = _ => [];
-        Task responderRun = responder.RunAsync(Discard, null, serve, null, cancellationToken: cancellationToken);
+        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
+        ReadReconciliationEntriesDelegate<string> serve = _ => [];
+        Task responderRun = responder.RunAsync(Discard, null, serve, null, null, cancellationToken: cancellationToken);
         responder.Complete();
         await responderRun.ConfigureAwait(false);
 
@@ -727,29 +758,31 @@ internal sealed class AntiEntropySessionTests
     [TestMethod]
     public async Task AddOnlySessionsRejectContextAndDropFrames()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         //The remove-aware dispatch arms are gated on the session's own mode: an add-only session facing a
         //remove-aware peer must fail closed on the context and drop frames rather than fold or drop anything.
         ReadOnlyMemory<byte>[] items = [A1, A2];
-        ServeReconciliationFetchDelegate<string> serve = _ => [];
+        ReadReconciliationEntriesDelegate<string> serve = _ => [];
 
-        using AntiEntropySession<string> contextTarget = new(AntiEntropyRole.Responder, StructuralContract, items, BaseMemoryPool.Shared);
-        Task contextRun = contextTarget.RunAsync(Discard, null, serve, null, cancellationToken: cancellationToken);
+        using AntiEntropySession<string> contextTarget = new(AntiEntropyRole.Responder, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
+        Task contextRun = contextTarget.RunAsync(Discard, null, serve, null, null, cancellationToken: cancellationToken);
         ReconciliationContext context = new(VectorClock.Empty.ToState());
         await contextTarget.SubmitAsync(ReconciliationEnvelope<string>.ForContext(context), cancellationToken).ConfigureAwait(false);
+        contextTarget.Complete();
 
-        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => contextRun).ConfigureAwait(false);
+        PeerProtocolException contextFault = await Assert.ThrowsExactlyAsync<PeerProtocolException>(() => contextRun).ConfigureAwait(false);
+        Assert.AreEqual(PeerProtocolViolation.OutOfTurn, contextFault.Violation);
 
-        using AntiEntropySession<string> dropTarget = new(AntiEntropyRole.Responder, StructuralContract, items, BaseMemoryPool.Shared);
-        Task dropRun = dropTarget.RunAsync(Discard, null, serve, null, cancellationToken: cancellationToken);
+        using AntiEntropySession<string> dropTarget = new(AntiEntropyRole.Responder, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
+        Task dropRun = dropTarget.RunAsync(Discard, null, serve, null, null, cancellationToken: cancellationToken);
         ImmutableArray<byte> replica = [.. new byte[ReplicaId.Size]];
         ReconciliationDrop drop = new([new DotState(replica, 1)]);
         await dropTarget.SubmitAsync(ReconciliationEnvelope<string>.ForDrop(drop), cancellationToken).ConfigureAwait(false);
+        dropTarget.Complete();
 
-        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => dropRun).ConfigureAwait(false);
+        PeerProtocolException dropFault = await Assert.ThrowsExactlyAsync<PeerProtocolException>(() => dropRun).ConfigureAwait(false);
+        Assert.AreEqual(PeerProtocolViolation.OutOfTurn, dropFault.Violation);
     }
 
 
@@ -757,9 +790,7 @@ internal sealed class AntiEntropySessionTests
     [TestMethod]
     public async Task AnAddOnlySessionHandedLocalDropsFailsClosedInsteadOfDereferencingAMissingDropPath()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         OrSet<string> ancestor = OrSet<string>.Empty.Add("alpha", R1).Add("beta", R1);
         OrSet<string> initiatorSet = ancestor;
@@ -768,17 +799,17 @@ internal sealed class AntiEntropySessionTests
         ReadOnlyMemory<byte>[] initiatorItems = ProjectHashes(initiatorSet);
         ReadOnlyMemory<byte>[] responderItems = ProjectHashes(responderSet);
 
-        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, ContentHashContract, initiatorItems, BaseMemoryPool.Shared);
+        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, ContentHashContract, initiatorItems, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
 
         //An add-only session carries no local context, no drop applier, and no terminal merge, so a resolver that
         //hands it local drops has no honest path to apply them. On decode completion it must fail closed with
         //InvalidOperationException at that dispatch -- the earliest honest point, since the drops arrive at
         //resolution time -- rather than dereference the null applier, mirroring the add-only frame rejections above.
         ImmutableArray<byte> replica = [.. new byte[ReplicaId.Size]];
-        ReconciliationDifferenceResolution<string> withDrops = new([], [], [new DotState(replica, 1)]);
-        ResolveReconciliationDifferenceDelegate<string> resolve = (_, _) => withDrops;
+        ReconciliationDifferenceResolution withDrops = new([], [], [new DotState(replica, 1)]);
+        ResolveReconciliationDifferenceDelegate resolve = (_, _) => withDrops;
 
-        Task initiatorRun = initiator.RunAsync(Discard, resolve, null, null, cancellationToken: cancellationToken);
+        Task initiatorRun = initiator.RunAsync(Discard, resolve, ReadNothing, null, null, cancellationToken: cancellationToken);
 
         await initiator.SubmitAsync(ReconciliationEnvelope<string>.ForOffer(ReconciliationOffer.FromContract(ContentHashContract)), cancellationToken).ConfigureAwait(false);
 
@@ -797,7 +828,7 @@ internal sealed class AntiEntropySessionTests
             remote.Add(item.Span);
         }
 
-        using ReconciliationDecoder mirror = new(ContentHashContract, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+        using ReconciliationDecoder mirror = new(ContentHashContract, ReconciliationTestLimits.MaxAbsorbedSymbols, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
         while(!mirror.IsComplete)
         {
             int startIndex = remote.ProducedCount;
@@ -817,22 +848,20 @@ internal sealed class AntiEntropySessionTests
     [TestMethod]
     public async Task ACompletionFrameOnAnInitiatorFailsClosed()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         //Completion travels initiator-to-responder only. A remove-aware initiator driven to Resolving satisfies
-        //the add-only (a) and phase (c) guards, so the role guard (b) is the one that fails closed -- non-vacuously,
-        //since guard (c) at Resolving cannot mask it.
+        //the phase (b) guard, so the role guard (a) is the one that fails closed -- non-vacuously, since guard (b)
+        //at Resolving cannot mask it.
         ReadOnlyMemory<byte>[] initiatorItems = [A1];
         ReadOnlyMemory<byte>[] peerItems = [A1, A2];
 
-        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, initiatorItems, BatchSize, BaseMemoryPool.Shared, localContext: EmptyContext);
+        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, initiatorItems, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared, localContext: EmptyContext);
 
         //Fetching everything it decodes parks the initiator in Resolving with a fetch outstanding for the surplus item.
-        ResolveReconciliationDifferenceDelegate<string> resolve = (decoded, _) => new ReconciliationDifferenceResolution<string>([.. decoded], []);
+        ResolveReconciliationDifferenceDelegate resolve = (decoded, _) => new ReconciliationDifferenceResolution([.. decoded], []);
 
-        Task initiatorRun = initiator.RunAsync(Discard, resolve, null, ApplyNoElements, applyDrops: ApplyNoDrops, mergeContext: NoMerge, cancellationToken: cancellationToken);
+        Task initiatorRun = initiator.RunAsync(Discard, resolve, ReadNothing, ReadSampleItemDot, ReadSampleDot, ApplyNoElements, applyDrops: ApplyNoDrops, mergeContext: NoMerge, cancellationToken: cancellationToken);
 
         await initiator.SubmitAsync(ReconciliationEnvelope<string>.ForOffer(ReconciliationOffer.FromContract(StructuralContract)), cancellationToken).ConfigureAwait(false);
         await initiator.SubmitAsync(ReconciliationEnvelope<string>.ForContext(new ReconciliationContext(SamplePeerContext)), cancellationToken).ConfigureAwait(false);
@@ -849,7 +878,7 @@ internal sealed class AntiEntropySessionTests
             local.Add(item.Span);
         }
 
-        using ReconciliationDecoder mirror = new(StructuralContract, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+        using ReconciliationDecoder mirror = new(StructuralContract, ReconciliationTestLimits.MaxAbsorbedSymbols, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
         while(!mirror.IsComplete)
         {
             int startIndex = remote.ProducedCount;
@@ -859,8 +888,11 @@ internal sealed class AntiEntropySessionTests
         }
 
         await initiator.SubmitAsync(ReconciliationEnvelope<string>.ForCompletion(new ReconciliationCompletion(0)), cancellationToken).ConfigureAwait(false);
+        initiator.Complete();
 
-        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => initiatorRun).ConfigureAwait(false);
+        PeerProtocolException fault = await Assert.ThrowsExactlyAsync<PeerProtocolException>(() => initiatorRun).ConfigureAwait(false);
+        Assert.AreEqual(PeerProtocolViolation.OutOfTurn, fault.Violation);
+        Assert.AreEqual("Only a responder receives the completion frame; an initiator ends its own exchange.", fault.Message);
     }
 
 
@@ -868,11 +900,9 @@ internal sealed class AntiEntropySessionTests
     [TestMethod]
     public async Task ACompletionFrameCountMismatchFailsClosedWithoutFolding()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
-        //Transfer-count guard (d): zero transfer frames were delivered, so a completion claiming one is a
+        //Transfer-count guard (c): zero transfer frames were delivered, so a completion claiming one is a
         //cardinality mismatch -- loss, truncation, or forgery. It fails closed before any fold, so the recording
         //merge never runs and the responder's context stays at its session start.
         int mergeCalls = 0;
@@ -884,9 +914,9 @@ internal sealed class AntiEntropySessionTests
         };
 
         ReadOnlyMemory<byte>[] items = [A1, A2];
-        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BatchSize, BaseMemoryPool.Shared, localContext: EmptyContext);
+        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared, localContext: EmptyContext);
 
-        Task responderRun = responder.RunAsync(Discard, null, ServeNothing, ApplyNoElements, applyDrops: ApplyNoDrops, mergeContext: recordingMerge, cancellationToken: cancellationToken);
+        Task responderRun = responder.RunAsync(Discard, null, ReadNothing, ReadSampleItemDot, ReadSampleDot, ApplyNoElements, applyDrops: ApplyNoDrops, mergeContext: recordingMerge, cancellationToken: cancellationToken);
 
         //Lone responder to Resolving via the envelope feed: offer, context, done -- no transfer frame between.
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForOffer(ReconciliationOffer.FromContract(StructuralContract)), cancellationToken).ConfigureAwait(false);
@@ -894,8 +924,10 @@ internal sealed class AntiEntropySessionTests
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForDone(new ReconciliationDone(1)), cancellationToken).ConfigureAwait(false);
 
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForCompletion(new ReconciliationCompletion(1)), cancellationToken).ConfigureAwait(false);
+        responder.Complete();
 
-        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => responderRun).ConfigureAwait(false);
+        PeerProtocolException fault = await Assert.ThrowsExactlyAsync<PeerProtocolException>(() => responderRun).ConfigureAwait(false);
+        Assert.AreEqual(PeerProtocolViolation.TransferCountMismatch, fault.Violation);
         Assert.AreEqual(0, mergeCalls);
     }
 
@@ -904,49 +936,75 @@ internal sealed class AntiEntropySessionTests
     [TestMethod]
     public async Task ACompletionFrameBeforeTheDoneSignalFailsClosed()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
-        //Phase guard (c): a completion is legal only while Resolving. A remove-aware responder still reconciling
-        //(before the done signal) satisfies the add-only (a) and role (b) guards, so guard (c) is the one that
-        //fires. The context frame is delivered first, deliberately: with the peer context held and the count
-        //matching, dropping or weakening the phase guard would fold and complete instead of throwing from a
-        //missing peer context -- the same exception type -- so delivering the context isolates the phase guard.
+        //Phase guard (b): a completion is legal only while Resolving. A remove-aware responder still reconciling
+        //(before the done signal) satisfies the role (a) guard, so guard (b) is the one that fires. The context
+        //frame is delivered first, deliberately: with the peer context held and the count matching, dropping or
+        //weakening the phase guard would fold and complete instead of throwing from a missing peer context, so
+        //delivering the context isolates the phase guard.
         ReadOnlyMemory<byte>[] items = [A1, A2];
-        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BatchSize, BaseMemoryPool.Shared, localContext: EmptyContext);
+        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared, localContext: EmptyContext);
 
-        Task responderRun = responder.RunAsync(Discard, null, ServeNothing, ApplyNoElements, applyDrops: ApplyNoDrops, mergeContext: NoMerge, cancellationToken: cancellationToken);
+        Task responderRun = responder.RunAsync(Discard, null, ReadNothing, ReadSampleItemDot, ReadSampleDot, ApplyNoElements, applyDrops: ApplyNoDrops, mergeContext: NoMerge, cancellationToken: cancellationToken);
 
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForOffer(ReconciliationOffer.FromContract(StructuralContract)), cancellationToken).ConfigureAwait(false);
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForContext(new ReconciliationContext(SamplePeerContext)), cancellationToken).ConfigureAwait(false);
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForCompletion(new ReconciliationCompletion(0)), cancellationToken).ConfigureAwait(false);
+        responder.Complete();
 
-        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => responderRun).ConfigureAwait(false);
+        PeerProtocolException fault = await Assert.ThrowsExactlyAsync<PeerProtocolException>(() => responderRun).ConfigureAwait(false);
+        Assert.AreEqual(PeerProtocolViolation.OutOfTurn, fault.Violation);
     }
 
 
-    /// <summary>An add-only session rejects a completion frame.</summary>
+    /// <summary>A continue beside another payload is two, and the submit refuses it before anything is queued.</summary>
     [TestMethod]
-    public async Task AnAddOnlySessionRejectsTheCompletionFrame()
+    public async Task AContinueBesideAnotherPayloadIsRefusedAtSubmit()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
-
-        //Add-only guard (a): an add-only session carries no context to fold, so it rejects the completion frame
-        //even at Resolving -- where the role (b) and phase (c) guards would both pass -- so the rejection is non-vacuous.
         ReadOnlyMemory<byte>[] items = [A1, A2];
-        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BaseMemoryPool.Shared);
+        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
 
-        Task responderRun = responder.RunAsync(Discard, null, ServeNothing, null, cancellationToken: cancellationToken);
+        ReconciliationEnvelope<string> two = ReconciliationEnvelope<string>.ForDone(new ReconciliationDone(1)) with { Continue = new ReconciliationContinue() };
+
+        await Assert.ThrowsExactlyAsync<ArgumentException>(() => responder.SubmitAsync(two, TestContext.CancellationToken).AsTask()).ConfigureAwait(false);
+    }
+
+
+    /// <summary>An add-only responder accepts the completion frame, completes, and answers it as landed.</summary>
+    [TestMethod]
+    public async Task AnAddOnlyResponderAnswersTheCompletionFrameAsLanded()
+    {
+        CancellationToken cancellationToken = TestContext.CancellationToken;
+
+        ReadOnlyMemory<byte>[] items = [A1, A2];
+        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
+
+        List<ReconciliationCompletionAnswer> answers = [];
+        SendReconciliationEnvelopeDelegate<string> send = (envelope, _) =>
+        {
+            if(envelope.CompletionAnswer is { } answer)
+            {
+                answers.Add(answer);
+            }
+
+            return ValueTask.CompletedTask;
+        };
+
+        Task responderRun = responder.RunAsync(send, null, ReadNothing, null, null, cancellationToken: cancellationToken);
 
         //An add-only responder reaches Resolving on offer then done, with no context in between.
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForOffer(ReconciliationOffer.FromContract(StructuralContract)), cancellationToken).ConfigureAwait(false);
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForDone(new ReconciliationDone(1)), cancellationToken).ConfigureAwait(false);
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForCompletion(new ReconciliationCompletion(0)), cancellationToken).ConfigureAwait(false);
 
-        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => responderRun).ConfigureAwait(false);
+        responder.Complete();
+        await responderRun.ConfigureAwait(false);
+
+        Assert.HasCount(1, answers);
+        Assert.AreEqual(ReconciliationCompletionAnswer.Landed, answers[0]);
+        Assert.AreEqual(AntiEntropySessionState.Completed, responder.State);
+        Assert.IsTrue(responder.IsConverged);
     }
 
 
@@ -954,17 +1012,15 @@ internal sealed class AntiEntropySessionTests
     [TestMethod]
     public async Task AFrameAfterTheCompletionFrameFailsClosed()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         //The emergent guard (e): a verified completion folds and lands the responder terminal, but it keeps
         //consuming, so any later frame fails closed through the existing phase guards -- here a drop, legal only
         //while Resolving. This pins the no-frame-after-completion contract with no new guard code.
         ReadOnlyMemory<byte>[] items = [A1, A2];
-        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BatchSize, BaseMemoryPool.Shared, localContext: EmptyContext);
+        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared, localContext: EmptyContext);
 
-        Task responderRun = responder.RunAsync(Discard, null, ServeNothing, ApplyNoElements, applyDrops: ApplyNoDrops, mergeContext: NoMerge, cancellationToken: cancellationToken);
+        Task responderRun = responder.RunAsync(Discard, null, ReadNothing, ReadSampleItemDot, ReadSampleDot, ApplyNoElements, applyDrops: ApplyNoDrops, mergeContext: NoMerge, cancellationToken: cancellationToken);
 
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForOffer(ReconciliationOffer.FromContract(StructuralContract)), cancellationToken).ConfigureAwait(false);
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForContext(new ReconciliationContext(SamplePeerContext)), cancellationToken).ConfigureAwait(false);
@@ -978,7 +1034,8 @@ internal sealed class AntiEntropySessionTests
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForDrop(drop), cancellationToken).ConfigureAwait(false);
         responder.Complete();
 
-        InvalidOperationException fault = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => responderRun).ConfigureAwait(false);
+        PeerProtocolException fault = await Assert.ThrowsExactlyAsync<PeerProtocolException>(() => responderRun).ConfigureAwait(false);
+        Assert.AreEqual(PeerProtocolViolation.OutOfTurn, fault.Violation);
         Assert.AreEqual("A drop is legal only while resolving.", fault.Message);
     }
 
@@ -986,16 +1043,14 @@ internal sealed class AntiEntropySessionTests
     [TestMethod]
     public async Task ADuplicateCompletionFrameFailsClosed()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
-        //A duplicate completion trips the same phase guard (c): the first completion already left Resolving for the
+        //A duplicate completion trips the same phase guard (b): the first completion already left Resolving for the
         //terminal state, so a second completion is no longer legal.
         ReadOnlyMemory<byte>[] items = [A1, A2];
-        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BatchSize, BaseMemoryPool.Shared, localContext: EmptyContext);
+        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared, localContext: EmptyContext);
 
-        Task responderRun = responder.RunAsync(Discard, null, ServeNothing, ApplyNoElements, applyDrops: ApplyNoDrops, mergeContext: NoMerge, cancellationToken: cancellationToken);
+        Task responderRun = responder.RunAsync(Discard, null, ReadNothing, ReadSampleItemDot, ReadSampleDot, ApplyNoElements, applyDrops: ApplyNoDrops, mergeContext: NoMerge, cancellationToken: cancellationToken);
 
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForOffer(ReconciliationOffer.FromContract(StructuralContract)), cancellationToken).ConfigureAwait(false);
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForContext(new ReconciliationContext(SamplePeerContext)), cancellationToken).ConfigureAwait(false);
@@ -1003,8 +1058,10 @@ internal sealed class AntiEntropySessionTests
 
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForCompletion(new ReconciliationCompletion(0)), cancellationToken).ConfigureAwait(false);
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForCompletion(new ReconciliationCompletion(0)), cancellationToken).ConfigureAwait(false);
+        responder.Complete();
 
-        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => responderRun).ConfigureAwait(false);
+        PeerProtocolException fault = await Assert.ThrowsExactlyAsync<PeerProtocolException>(() => responderRun).ConfigureAwait(false);
+        Assert.AreEqual(PeerProtocolViolation.OutOfTurn, fault.Violation);
     }
 
 
@@ -1012,21 +1069,20 @@ internal sealed class AntiEntropySessionTests
     [TestMethod]
     public async Task ASecondOfferAfterPinningFailsClosed()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         ReadOnlyMemory<byte>[] items = [A1, A2];
-        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, items, BaseMemoryPool.Shared);
-        ResolveReconciliationDifferenceDelegate<string> resolve = (_, _) => ReconciliationDifferenceResolution<string>.Empty;
+        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
+        ResolveReconciliationDifferenceDelegate resolve = (_, _) => ReconciliationDifferenceResolution.Empty;
 
-        Task initiatorRun = initiator.RunAsync(Discard, resolve, null, null, cancellationToken: cancellationToken);
+        Task initiatorRun = initiator.RunAsync(Discard, resolve, ReadNothing, null, null, cancellationToken: cancellationToken);
 
         await initiator.SubmitAsync(ReconciliationEnvelope<string>.ForOffer(ReconciliationOffer.FromContract(StructuralContract)), cancellationToken).ConfigureAwait(false);
         await initiator.SubmitAsync(ReconciliationEnvelope<string>.ForOffer(ReconciliationOffer.FromContract(StructuralContract)), cancellationToken).ConfigureAwait(false);
         initiator.Complete();
 
-        InvalidOperationException fault = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => initiatorRun).ConfigureAwait(false);
+        PeerProtocolException fault = await Assert.ThrowsExactlyAsync<PeerProtocolException>(() => initiatorRun).ConfigureAwait(false);
+        Assert.AreEqual(PeerProtocolViolation.OutOfTurn, fault.Violation);
         Assert.AreEqual("An offer is legal only while pinning the contract.", fault.Message);
     }
 
@@ -1035,38 +1091,39 @@ internal sealed class AntiEntropySessionTests
     [TestMethod]
     public async Task AFetchBeforeResolvingFailsClosed()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         ReadOnlyMemory<byte>[] items = [A1, A2];
-        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BaseMemoryPool.Shared);
-        ServeReconciliationFetchDelegate<string> serve = _ => [];
+        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
+        ReadReconciliationEntriesDelegate<string> serve = _ => [];
 
-        Task responderRun = responder.RunAsync(Discard, null, serve, null, cancellationToken: cancellationToken);
+        Task responderRun = responder.RunAsync(Discard, null, serve, null, null, cancellationToken: cancellationToken);
 
-        ReconciliationFetch fetch = new([A1]);
+        ReconciliationFetch fetch = new([A1], isLast: true);
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForFetch(fetch), cancellationToken).ConfigureAwait(false);
+        responder.Complete();
 
-        InvalidOperationException fault = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => responderRun).ConfigureAwait(false);
+        PeerProtocolException fault = await Assert.ThrowsExactlyAsync<PeerProtocolException>(() => responderRun).ConfigureAwait(false);
+        Assert.AreEqual(PeerProtocolViolation.OutOfTurn, fault.Violation);
         Assert.AreEqual("A fetch is legal only while resolving.", fault.Message);
     }
 
 
-    /// <summary>Pins that only a remove-aware responder, not an initiator, eagerly requires an elements applier.</summary>
+    /// <summary>A remove-aware session of either role eagerly requires an elements applier.</summary>
+    /// <param name="role">The session's role.</param>
     [TestMethod]
-    public async Task RunAsyncRejectsARemoveAwareResponderMissingTheElementsApplier()
+    [DataRow(AntiEntropyRole.Initiator)]
+    [DataRow(AntiEntropyRole.Responder)]
+    public async Task RunAsyncRejectsARemoveAwareSessionMissingTheElementsApplier(AntiEntropyRole role)
     {
         ReadOnlyMemory<byte>[] items = [A1, A2];
-        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BatchSize, BaseMemoryPool.Shared, localContext: EmptyContext);
-        ServeReconciliationFetchDelegate<string> serve = _ => [];
-
+        using AntiEntropySession<string> session = new(role, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared, localContext: EmptyContext);
         //A throwing send makes the eager validation observable before any dispatch: the guard must reject the run
         //before the offer is sent, so a lost guard would surface the send's exception in place of the argument fault.
         SendReconciliationEnvelopeDelegate<string> refuseSend = (_, _) => throw new NotSupportedException("The eager validation must reject the run before any send.");
 
         ArgumentNullException fault = await Assert.ThrowsExactlyAsync<ArgumentNullException>(
-            () => responder.RunAsync(refuseSend, null, serve, applyElements: null, applyDrops: ApplyNoDrops, mergeContext: NoMerge, cancellationToken: TestContext.CancellationToken)).ConfigureAwait(false);
+            () => session.RunAsync(refuseSend, (_, _) => ReconciliationDifferenceResolution.Empty, ReadNothing, ReadSampleItemDot, ReadSampleDot, applyElements: null, applyDrops: ApplyNoDrops, mergeContext: NoMerge, cancellationToken: TestContext.CancellationToken)).ConfigureAwait(false);
         Assert.AreEqual("applyElements", fault.ParamName);
     }
 
@@ -1075,18 +1132,16 @@ internal sealed class AntiEntropySessionTests
     [TestMethod]
     public async Task ADropOnAnInitiatorParkedInResolvingFailsClosed()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         ReadOnlyMemory<byte>[] initiatorItems = [A1];
         ReadOnlyMemory<byte>[] peerItems = [A1, A2];
 
-        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, initiatorItems, BatchSize, BaseMemoryPool.Shared, localContext: EmptyContext);
+        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, initiatorItems, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared, localContext: EmptyContext);
 
-        ResolveReconciliationDifferenceDelegate<string> resolve = (decoded, _) => new ReconciliationDifferenceResolution<string>([.. decoded], []);
+        ResolveReconciliationDifferenceDelegate resolve = (decoded, _) => new ReconciliationDifferenceResolution([.. decoded], []);
 
-        Task initiatorRun = initiator.RunAsync(Discard, resolve, null, ApplyNoElements, applyDrops: ApplyNoDrops, mergeContext: NoMerge, cancellationToken: cancellationToken);
+        Task initiatorRun = initiator.RunAsync(Discard, resolve, ReadNothing, ReadSampleItemDot, ReadSampleDot, ApplyNoElements, applyDrops: ApplyNoDrops, mergeContext: NoMerge, cancellationToken: cancellationToken);
 
         await initiator.SubmitAsync(ReconciliationEnvelope<string>.ForOffer(ReconciliationOffer.FromContract(StructuralContract)), cancellationToken).ConfigureAwait(false);
         await initiator.SubmitAsync(ReconciliationEnvelope<string>.ForContext(new ReconciliationContext(SamplePeerContext)), cancellationToken).ConfigureAwait(false);
@@ -1103,7 +1158,7 @@ internal sealed class AntiEntropySessionTests
             local.Add(item.Span);
         }
 
-        using ReconciliationDecoder mirror = new(StructuralContract, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+        using ReconciliationDecoder mirror = new(StructuralContract, ReconciliationTestLimits.MaxAbsorbedSymbols, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
         while(!mirror.IsComplete)
         {
             int startIndex = remote.ProducedCount;
@@ -1117,8 +1172,9 @@ internal sealed class AntiEntropySessionTests
         await initiator.SubmitAsync(ReconciliationEnvelope<string>.ForDrop(drop), cancellationToken).ConfigureAwait(false);
         initiator.Complete();
 
-        InvalidOperationException fault = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => initiatorRun).ConfigureAwait(false);
-        Assert.AreEqual("Only a responder applies a received drop; an initiator's exchange ends with its fetch answer.", fault.Message);
+        PeerProtocolException fault = await Assert.ThrowsExactlyAsync<PeerProtocolException>(() => initiatorRun).ConfigureAwait(false);
+        Assert.AreEqual(PeerProtocolViolation.OutOfTurn, fault.Violation);
+        Assert.AreEqual("Only a responder applies a received drop; an initiator finds its own.", fault.Message);
     }
 
 
@@ -1126,18 +1182,16 @@ internal sealed class AntiEntropySessionTests
     [TestMethod]
     public async Task ARemoveAwareDecodeCompletingWithoutThePeerContextFailsClosed()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         //Equal sets so the very first absorbed symbol completes the decode, deliberately without ever submitting a
         //context frame first.
         ReadOnlyMemory<byte>[] items = [A1, A2];
-        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, items, BatchSize, BaseMemoryPool.Shared, localContext: EmptyContext);
+        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared, localContext: EmptyContext);
 
-        ResolveReconciliationDifferenceDelegate<string> resolve = (_, _) => ReconciliationDifferenceResolution<string>.Empty;
+        ResolveReconciliationDifferenceDelegate resolve = (_, _) => ReconciliationDifferenceResolution.Empty;
 
-        Task initiatorRun = initiator.RunAsync(Discard, resolve, null, ApplyNoElements, applyDrops: ApplyNoDrops, mergeContext: NoMerge, cancellationToken: cancellationToken);
+        Task initiatorRun = initiator.RunAsync(Discard, resolve, ReadNothing, ReadSampleItemDot, ReadSampleDot, ApplyNoElements, applyDrops: ApplyNoDrops, mergeContext: NoMerge, cancellationToken: cancellationToken);
 
         await initiator.SubmitAsync(ReconciliationEnvelope<string>.ForOffer(ReconciliationOffer.FromContract(StructuralContract)), cancellationToken).ConfigureAwait(false);
 
@@ -1149,8 +1203,10 @@ internal sealed class AntiEntropySessionTests
 
         ReconciliationSymbol symbol = remote.ProduceNext();
         await initiator.SubmitAsync(ReconciliationEnvelope<string>.ForSymbols(new ReconciliationSymbolBatch(0, [symbol])), cancellationToken).ConfigureAwait(false);
+        initiator.Complete();
 
-        InvalidOperationException fault = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => initiatorRun).ConfigureAwait(false);
+        PeerProtocolException fault = await Assert.ThrowsExactlyAsync<PeerProtocolException>(() => initiatorRun).ConfigureAwait(false);
+        Assert.AreEqual(PeerProtocolViolation.MissingContext, fault.Violation);
         Assert.Contains("before the peer's causal context arrived", fault.Message);
     }
 
@@ -1165,7 +1221,7 @@ internal sealed class AntiEntropySessionTests
         ImmutableArray<DotState> defaultLocalDrops = default;
 
         ArgumentException thrown = Assert.ThrowsExactly<ArgumentException>(
-            () => new ReconciliationDifferenceResolution<string>([], [], defaultLocalDrops));
+            () => new ReconciliationDifferenceResolution([], [], defaultLocalDrops));
 
         Assert.AreEqual("localDrops", thrown.ParamName);
     }
@@ -1176,11 +1232,11 @@ internal sealed class AntiEntropySessionTests
     public async Task RunAsyncRejectsANullSendDelegate()
     {
         ReadOnlyMemory<byte>[] items = [A1, A2];
-        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, items, BaseMemoryPool.Shared);
-        ResolveReconciliationDifferenceDelegate<string> resolve = (_, _) => ReconciliationDifferenceResolution<string>.Empty;
+        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
+        ResolveReconciliationDifferenceDelegate resolve = (_, _) => ReconciliationDifferenceResolution.Empty;
 
         await Assert.ThrowsExactlyAsync<ArgumentNullException>(
-            () => initiator.RunAsync(null!, resolve, null, null, cancellationToken: TestContext.CancellationToken)).ConfigureAwait(false);
+            () => initiator.RunAsync(null!, resolve, ReadNothing, null, null, cancellationToken: TestContext.CancellationToken)).ConfigureAwait(false);
     }
 
 
@@ -1192,8 +1248,8 @@ internal sealed class AntiEntropySessionTests
     [TestMethod]
     public void HashCodeAggregatesLocalDropsByXorNotByAnAbsorbingOperator()
     {
-        ReconciliationDifferenceResolution<string> first = new([], [], ManyDistinctLocalDrops(0));
-        ReconciliationDifferenceResolution<string> second = new([], [], ManyDistinctLocalDrops(1));
+        ReconciliationDifferenceResolution first = new([], [], ManyDistinctLocalDrops(0));
+        ReconciliationDifferenceResolution second = new([], [], ManyDistinctLocalDrops(1));
 
         Assert.AreNotEqual(first.GetHashCode(), second.GetHashCode());
     }
@@ -1219,21 +1275,20 @@ internal sealed class AntiEntropySessionTests
     [TestMethod]
     public async Task ASecondCausalContextWhileStillReconcilingFailsClosed()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         ReadOnlyMemory<byte>[] items = [A1, A2];
-        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BatchSize, BaseMemoryPool.Shared, localContext: EmptyContext);
+        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared, localContext: EmptyContext);
 
-        Task responderRun = responder.RunAsync(Discard, null, ServeNothing, ApplyNoElements, applyDrops: ApplyNoDrops, mergeContext: NoMerge, cancellationToken: cancellationToken);
+        Task responderRun = responder.RunAsync(Discard, null, ReadNothing, ReadSampleItemDot, ReadSampleDot, ApplyNoElements, applyDrops: ApplyNoDrops, mergeContext: NoMerge, cancellationToken: cancellationToken);
 
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForOffer(ReconciliationOffer.FromContract(StructuralContract)), cancellationToken).ConfigureAwait(false);
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForContext(new ReconciliationContext(SamplePeerContext)), cancellationToken).ConfigureAwait(false);
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForContext(new ReconciliationContext(SamplePeerContext)), cancellationToken).ConfigureAwait(false);
         responder.Complete();
 
-        InvalidOperationException fault = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => responderRun).ConfigureAwait(false);
+        PeerProtocolException fault = await Assert.ThrowsExactlyAsync<PeerProtocolException>(() => responderRun).ConfigureAwait(false);
+        Assert.AreEqual(PeerProtocolViolation.OutOfTurn, fault.Violation);
         Assert.AreEqual("A causal context is exchanged once; a second context is not legal.", fault.Message);
     }
 
@@ -1249,19 +1304,17 @@ internal sealed class AntiEntropySessionTests
         ImmutableArray<byte> replicaB = [.. R2.ToArray()];
         ImmutableArray<DotState> distinctDrops = [new DotState(replicaA, 1), new DotState(replicaB, 1)];
 
-        ReconciliationDifferenceResolution<string> resolution = new([], [], distinctDrops);
+        ReconciliationDifferenceResolution resolution = new([], [], distinctDrops);
 
         Assert.HasCount(2, resolution.LocalDrops);
     }
 
 
-    /// <summary>Local drops deferred behind an outstanding fetch apply together with the fetch answer; the terminal merge must not run again.</summary>
+    /// <summary>Local drops apply at the decode, before the fetch is sent, and the context folds once, after the answer.</summary>
     [TestMethod]
-    public async Task DeferredLocalDropsAppliedWithTheFetchAnswerFoldTheContextExactlyOnce()
+    public async Task LocalDropsApplyBeforeTheFetchAndTheContextFoldsOnceAfterTheAnswer()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         ReadOnlyMemory<byte>[] initiatorItems = [A1];
         ReadOnlyMemory<byte>[] peerItems = [A1, A2];
@@ -1275,24 +1328,29 @@ internal sealed class AntiEntropySessionTests
             return ValueTask.CompletedTask;
         };
 
-        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, initiatorItems, BatchSize, BaseMemoryPool.Shared, localContext: EmptyContext);
+        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, initiatorItems, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared, localContext: EmptyContext);
 
-        ResolveReconciliationDifferenceDelegate<string> resolve = (decoded, _) =>
-            new ReconciliationDifferenceResolution<string>([.. decoded], [], [new DotState(replica, 1)]);
+        ResolveReconciliationDifferenceDelegate resolve = (decoded, _) =>
+            new ReconciliationDifferenceResolution([.. decoded], [], [new DotState(replica, 1)]);
 
-        bool fetchSent = false;
+        List<string> order = [];
+        ApplyReconciliationDropsDelegate recordingDrops = (_, _) =>
+        {
+            order.Add("drops");
+
+            return ValueTask.CompletedTask;
+        };
         SendReconciliationEnvelopeDelegate<string> send = (envelope, token) =>
         {
             if(envelope.Fetch is not null)
             {
-                fetchSent = true;
+                order.Add("fetch");
             }
 
             return ValueTask.CompletedTask;
         };
 
-        Task initiatorRun = initiator.RunAsync(send, resolve, null, ApplyNoElements, applyDrops: ApplyNoDrops, mergeContext: recordingMerge, cancellationToken: cancellationToken);
-
+        Task initiatorRun = initiator.RunAsync(send, resolve, ReadNothing, ReadSampleItemDot, ReadSampleDot, ApplyNoElements, applyDrops: recordingDrops, mergeContext: recordingMerge, cancellationToken: cancellationToken);
         await initiator.SubmitAsync(ReconciliationEnvelope<string>.ForOffer(ReconciliationOffer.FromContract(StructuralContract)), cancellationToken).ConfigureAwait(false);
         await initiator.SubmitAsync(ReconciliationEnvelope<string>.ForContext(new ReconciliationContext(SamplePeerContext)), cancellationToken).ConfigureAwait(false);
 
@@ -1308,7 +1366,7 @@ internal sealed class AntiEntropySessionTests
             local.Add(item.Span);
         }
 
-        using ReconciliationDecoder mirror = new(StructuralContract, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+        using ReconciliationDecoder mirror = new(StructuralContract, ReconciliationTestLimits.MaxAbsorbedSymbols, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
         while(!mirror.IsComplete)
         {
             int startIndex = remote.ProducedCount;
@@ -1317,13 +1375,17 @@ internal sealed class AntiEntropySessionTests
             await initiator.SubmitAsync(ReconciliationEnvelope<string>.ForSymbols(new ReconciliationSymbolBatch(startIndex, [symbol])), cancellationToken).ConfigureAwait(false);
         }
 
-        ReconciliationElements<string> answer = new([new ReconciliationElementEntry<string>(A2, "peer-item")]);
+        ReconciliationElements<string> answer = new([new ReconciliationElementEntry<string>(A2, "peer-item")], isLast: true);
         await initiator.SubmitAsync(ReconciliationEnvelope<string>.ForElements(answer), cancellationToken).ConfigureAwait(false);
+
+        //The scripted serving end answers the completion frame, which is what completes the initiator.
+        await initiator.SubmitAsync(ReconciliationEnvelope<string>.ForCompletionAnswer(ReconciliationCompletionAnswer.Landed), cancellationToken).ConfigureAwait(false);
+        initiator.Complete();
 
         await initiatorRun.ConfigureAwait(false);
 
-        Assert.IsTrue(fetchSent);
-        Assert.AreEqual(0, mergeCalls);
+        Assert.AreSequenceEqual(["drops", "fetch"], order);
+        Assert.AreEqual(1, mergeCalls);
         Assert.AreEqual(AntiEntropySessionState.Completed, initiator.State);
     }
 
@@ -1332,20 +1394,19 @@ internal sealed class AntiEntropySessionTests
     [TestMethod]
     public async Task ADoneSignalBeforeReconcilingFailsClosed()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         ReadOnlyMemory<byte>[] items = [A1, A2];
-        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BaseMemoryPool.Shared);
-        ServeReconciliationFetchDelegate<string> serve = _ => [];
+        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
+        ReadReconciliationEntriesDelegate<string> serve = _ => [];
 
-        Task responderRun = responder.RunAsync(Discard, null, serve, null, cancellationToken: cancellationToken);
+        Task responderRun = responder.RunAsync(Discard, null, serve, null, null, cancellationToken: cancellationToken);
 
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForDone(new ReconciliationDone(1)), cancellationToken).ConfigureAwait(false);
         responder.Complete();
 
-        InvalidOperationException fault = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => responderRun).ConfigureAwait(false);
+        PeerProtocolException fault = await Assert.ThrowsExactlyAsync<PeerProtocolException>(() => responderRun).ConfigureAwait(false);
+        Assert.AreEqual(PeerProtocolViolation.OutOfTurn, fault.Violation);
         Assert.AreEqual("A done signal is legal only while reconciling.", fault.Message);
     }
 
@@ -1354,20 +1415,18 @@ internal sealed class AntiEntropySessionTests
     [TestMethod]
     public async Task AFetchAnswerWithASurplusEntryFaultsTheResponder()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         OrSet<string> ancestor = OrSet<string>.Empty.Add("alpha", R1).Add("beta", R1).Add("gamma", R1);
         OrSet<string> responderSet = ancestor.Add("zeta", R3);
 
         ReadOnlyMemory<byte>[] responderItems = ProjectHashes(responderSet);
 
-        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, ContentHashContract, responderItems, BaseMemoryPool.Shared);
+        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, ContentHashContract, responderItems, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
 
         Dictionary<string, string> responderDirectory = BuildHashDirectory(responderSet);
         ReadOnlyMemory<byte> surplusItem = SHA256.HashData(Encoding.UTF8.GetBytes("surplus"));
-        ServeReconciliationFetchDelegate<string> serveSurplus = items =>
+        ReadReconciliationEntriesDelegate<string> serveSurplus = items =>
         {
             List<ReconciliationElementEntry<string>> served = [.. items.Select(item => new ReconciliationElementEntry<string>(item, responderDirectory[Convert.ToHexString(item.Span)]))];
             served.Add(new ReconciliationElementEntry<string>(surplusItem, "surplus"));
@@ -1383,11 +1442,11 @@ internal sealed class AntiEntropySessionTests
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForDone(new ReconciliationDone(1)), cancellationToken).ConfigureAwait(false);
 
         ReadOnlyMemory<byte> requestedItem = SHA256.HashData(Encoding.UTF8.GetBytes("zeta"));
-        await responder.SubmitAsync(ReconciliationEnvelope<string>.ForFetch(new ReconciliationFetch([requestedItem])), cancellationToken).ConfigureAwait(false);
+        await responder.SubmitAsync(ReconciliationEnvelope<string>.ForFetch(new ReconciliationFetch([requestedItem], isLast: true)), cancellationToken).ConfigureAwait(false);
         responder.Complete();
 
         InvalidOperationException fault = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => responderRun).ConfigureAwait(false);
-        Assert.AreEqual("A fetch answer must cover exactly the requested items.", fault.Message);
+        Assert.AreEqual("An entries reader must return exactly one entry for each item it was asked for.", fault.Message);
     }
 
 
@@ -1395,19 +1454,19 @@ internal sealed class AntiEntropySessionTests
     [TestMethod]
     public async Task ADoneSignalOnAnInitiatorFailsClosed()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         ReadOnlyMemory<byte>[] items = [A1, A2];
-        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, items, BaseMemoryPool.Shared);
-        ResolveReconciliationDifferenceDelegate<string> resolve = (_, _) => ReconciliationDifferenceResolution<string>.Empty;
+        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
+        ResolveReconciliationDifferenceDelegate resolve = (_, _) => ReconciliationDifferenceResolution.Empty;
 
-        Task initiatorRun = initiator.RunAsync(Discard, resolve, null, null, cancellationToken: cancellationToken);
+        Task initiatorRun = initiator.RunAsync(Discard, resolve, ReadNothing, null, null, cancellationToken: cancellationToken);
 
         await initiator.SubmitAsync(ReconciliationEnvelope<string>.ForDone(new ReconciliationDone(1)), cancellationToken).ConfigureAwait(false);
+        initiator.Complete();
 
-        InvalidOperationException fault = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => initiatorRun).ConfigureAwait(false);
+        PeerProtocolException fault = await Assert.ThrowsExactlyAsync<PeerProtocolException>(() => initiatorRun).ConfigureAwait(false);
+        Assert.AreEqual(PeerProtocolViolation.OutOfTurn, fault.Violation);
         Assert.AreEqual("Only a responder receives the done signal.", fault.Message);
     }
 
@@ -1419,24 +1478,22 @@ internal sealed class AntiEntropySessionTests
     [TestMethod]
     public void EqualsIsFalseForDistinctInstancesWithDifferingFetchContent()
     {
-        ReconciliationDifferenceResolution<string> first = new([A1], []);
-        ReconciliationDifferenceResolution<string> second = new([A2], []);
+        ReconciliationDifferenceResolution first = new([A1], []);
+        ReconciliationDifferenceResolution second = new([A2], []);
 
         Assert.IsFalse(first.Equals(second));
     }
 
 
-    /// <summary>Local drops applied with no outstanding fetch fold the context inline; the terminal merge must not run again.</summary>
+    /// <summary>Local drops fold nothing, so an exchange with nothing to fetch still folds the context, once.</summary>
     [TestMethod]
-    public async Task LocalDropsAppliedWithNoFetchOutstandingFoldTheContextExactlyOnce()
+    public async Task LocalDropsWithNothingToFetchLeaveTheOneFoldToTheMerge()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         ReadOnlyMemory<byte>[] items = [A1, A2];
         ImmutableArray<byte> replica = [.. new byte[ReplicaId.Size]];
-        ReconciliationDifferenceResolution<string> withLocalDropsOnly = new([], [], [new DotState(replica, 1)]);
+        ReconciliationDifferenceResolution withLocalDropsOnly = new([], [], [new DotState(replica, 1)]);
 
         int mergeCalls = 0;
         MergeReconciliationContextDelegate recordingMerge = (_, _) =>
@@ -1446,11 +1503,11 @@ internal sealed class AntiEntropySessionTests
             return ValueTask.CompletedTask;
         };
 
-        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, items, BatchSize, BaseMemoryPool.Shared, localContext: EmptyContext);
+        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared, localContext: EmptyContext);
 
-        ResolveReconciliationDifferenceDelegate<string> resolve = (_, _) => withLocalDropsOnly;
+        ResolveReconciliationDifferenceDelegate resolve = (_, _) => withLocalDropsOnly;
 
-        Task initiatorRun = initiator.RunAsync(Discard, resolve, null, ApplyNoElements, applyDrops: ApplyNoDrops, mergeContext: recordingMerge, cancellationToken: cancellationToken);
+        Task initiatorRun = initiator.RunAsync(Discard, resolve, ReadNothing, ReadSampleItemDot, ReadSampleDot, ApplyNoElements, applyDrops: ApplyNoDrops, mergeContext: recordingMerge, cancellationToken: cancellationToken);
 
         await initiator.SubmitAsync(ReconciliationEnvelope<string>.ForOffer(ReconciliationOffer.FromContract(StructuralContract)), cancellationToken).ConfigureAwait(false);
         await initiator.SubmitAsync(ReconciliationEnvelope<string>.ForContext(new ReconciliationContext(SamplePeerContext)), cancellationToken).ConfigureAwait(false);
@@ -1464,9 +1521,13 @@ internal sealed class AntiEntropySessionTests
         ReconciliationSymbol symbol = remote.ProduceNext();
         await initiator.SubmitAsync(ReconciliationEnvelope<string>.ForSymbols(new ReconciliationSymbolBatch(0, [symbol])), cancellationToken).ConfigureAwait(false);
 
+        //The scripted serving end answers the completion frame, which is what completes the initiator.
+        await initiator.SubmitAsync(ReconciliationEnvelope<string>.ForCompletionAnswer(ReconciliationCompletionAnswer.Landed), cancellationToken).ConfigureAwait(false);
+        initiator.Complete();
+
         await initiatorRun.ConfigureAwait(false);
 
-        Assert.AreEqual(0, mergeCalls);
+        Assert.AreEqual(1, mergeCalls);
         Assert.AreEqual(AntiEntropySessionState.Completed, initiator.State);
     }
 
@@ -1479,8 +1540,8 @@ internal sealed class AntiEntropySessionTests
     public void EqualsTreatsLocalDropsSharingOnlyAReplicaAsDistinct()
     {
         ImmutableArray<byte> replica = [.. R1.ToArray()];
-        ReconciliationDifferenceResolution<string> first = new([], [], [new DotState(replica, 1)]);
-        ReconciliationDifferenceResolution<string> second = new([], [], [new DotState(replica, 2)]);
+        ReconciliationDifferenceResolution first = new([], [], [new DotState(replica, 1)]);
+        ReconciliationDifferenceResolution second = new([], [], [new DotState(replica, 2)]);
 
         Assert.IsFalse(first.Equals(second));
     }
@@ -1490,21 +1551,20 @@ internal sealed class AntiEntropySessionTests
     [TestMethod]
     public async Task AFetchServerReturningNullFailsClosed()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         ReadOnlyMemory<byte>[] items = [A1, A2];
-        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BaseMemoryPool.Shared);
-        ServeReconciliationFetchDelegate<string> serveNull = _ => null!;
+        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
+        ReadReconciliationEntriesDelegate<string> serveNull = _ => null!;
 
         Task responderRun = responder.RunAsync(Discard, null, serveNull, null, cancellationToken: cancellationToken);
 
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForOffer(ReconciliationOffer.FromContract(StructuralContract)), cancellationToken).ConfigureAwait(false);
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForDone(new ReconciliationDone(1)), cancellationToken).ConfigureAwait(false);
 
-        ReconciliationFetch fetch = new([A1]);
+        ReconciliationFetch fetch = new([A1], isLast: true);
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForFetch(fetch), cancellationToken).ConfigureAwait(false);
+        responder.Complete();
 
         await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => responderRun).ConfigureAwait(false);
     }
@@ -1515,34 +1575,34 @@ internal sealed class AntiEntropySessionTests
     public async Task RunAsyncRejectsARemoveAwareSessionMissingTheDropApplier()
     {
         ReadOnlyMemory<byte>[] items = [A1, A2];
-        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BatchSize, BaseMemoryPool.Shared, localContext: EmptyContext);
-        ServeReconciliationFetchDelegate<string> serve = _ => [];
+        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared, localContext: EmptyContext);
+        ReadReconciliationEntriesDelegate<string> serve = _ => [];
+        responder.Complete();
 
         //The drop-applier guard is identified by its parameter name because the sibling applier guards throw the same type.
         ArgumentNullException fault = await Assert.ThrowsExactlyAsync<ArgumentNullException>(
-            () => responder.RunAsync(Discard, null, serve, null, applyDrops: null, mergeContext: NoMerge, cancellationToken: TestContext.CancellationToken)).ConfigureAwait(false);
+            () => responder.RunAsync(Discard, null, serve, ReadSampleItemDot, ReadSampleDot, ApplyNoElements, applyDrops: null, mergeContext: NoMerge, cancellationToken: TestContext.CancellationToken)).ConfigureAwait(false);
         Assert.AreEqual("applyDrops", fault.ParamName);
     }
 
 
     /// <summary>
-    /// The hash code is sensitive to the fetch items' bytes and to the push entries, not only to their counts:
-    /// two resolutions that differ solely in one fetch item, or solely in one push entry, hash differently.
+    /// The hash code is sensitive to the bytes of the fetch and push items, not only to their counts, and to which
+    /// list an item is in.
     /// </summary>
     [TestMethod]
-    public void HashCodeIncludesEachFetchItemAndEachPushEntry()
+    public void HashCodeIncludesEachFetchItemAndEachPushItem()
     {
-        ReconciliationDifferenceResolution<string> firstFetch = new([A1], []);
-        ReconciliationDifferenceResolution<string> secondFetch = new([A2], []);
+        ReconciliationDifferenceResolution firstFetch = new([A1], []);
+        ReconciliationDifferenceResolution secondFetch = new([A2], []);
 
         Assert.AreNotEqual(firstFetch.GetHashCode(), secondFetch.GetHashCode());
 
-        ReconciliationElementEntry<string> alpha = new(A1, "alpha");
-        ReconciliationElementEntry<string> beta = new(A2, "beta");
-        ReconciliationDifferenceResolution<string> firstPush = new([], [alpha]);
-        ReconciliationDifferenceResolution<string> secondPush = new([], [beta]);
+        ReconciliationDifferenceResolution firstPush = new([], [A1]);
+        ReconciliationDifferenceResolution secondPush = new([], [A2]);
 
         Assert.AreNotEqual(firstPush.GetHashCode(), secondPush.GetHashCode());
+        Assert.AreNotEqual(firstFetch.GetHashCode(), firstPush.GetHashCode());
     }
 
 
@@ -1553,7 +1613,7 @@ internal sealed class AntiEntropySessionTests
     [TestMethod]
     public void EqualsReturnsFalseForNullAndTrueForSameReference()
     {
-        ReconciliationDifferenceResolution<string> resolution = new([A1], []);
+        ReconciliationDifferenceResolution resolution = new([A1], []);
 
         Assert.IsFalse(resolution.Equals(NullResolution()));
         Assert.IsTrue(resolution.Equals(resolution));
@@ -1561,23 +1621,21 @@ internal sealed class AntiEntropySessionTests
 
 
     /// <summary>Returns a null resolution from an opaque helper so the null comparison is not folded at compile time.</summary>
-    private static ReconciliationDifferenceResolution<string>? NullResolution() => null;
+    private static ReconciliationDifferenceResolution? NullResolution() => null;
 
 
     /// <summary>Pins that a difference resolver returning null fails the decode closed.</summary>
     [TestMethod]
     public async Task ADifferenceResolverReturningNullFailsClosed()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         ReadOnlyMemory<byte>[] items = [A1, A2];
-        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, items, BaseMemoryPool.Shared);
+        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
 
-        ResolveReconciliationDifferenceDelegate<string> resolve = (_, _) => null!;
+        ResolveReconciliationDifferenceDelegate resolve = (_, _) => null!;
 
-        Task initiatorRun = initiator.RunAsync(Discard, resolve, null, null, cancellationToken: cancellationToken);
+        Task initiatorRun = initiator.RunAsync(Discard, resolve, ReadNothing, null, null, cancellationToken: cancellationToken);
 
         await initiator.SubmitAsync(ReconciliationEnvelope<string>.ForOffer(ReconciliationOffer.FromContract(StructuralContract)), cancellationToken).ConfigureAwait(false);
 
@@ -1589,6 +1647,7 @@ internal sealed class AntiEntropySessionTests
 
         ReconciliationSymbol symbol = remote.ProduceNext();
         await initiator.SubmitAsync(ReconciliationEnvelope<string>.ForSymbols(new ReconciliationSymbolBatch(0, [symbol])), cancellationToken).ConfigureAwait(false);
+        initiator.Complete();
 
         await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => initiatorRun).ConfigureAwait(false);
     }
@@ -1603,8 +1662,8 @@ internal sealed class AntiEntropySessionTests
     {
         ImmutableArray<byte> firstReplica = [.. R1.ToArray()];
         ImmutableArray<byte> secondReplica = [.. R1.ToArray()];
-        ReconciliationDifferenceResolution<string> first = new([], [], [new DotState(firstReplica, 1)]);
-        ReconciliationDifferenceResolution<string> second = new([], [], [new DotState(secondReplica, 1)]);
+        ReconciliationDifferenceResolution first = new([], [], [new DotState(firstReplica, 1)]);
+        ReconciliationDifferenceResolution second = new([], [], [new DotState(secondReplica, 1)]);
 
         Assert.IsTrue(first.Equals(second));
     }
@@ -1620,46 +1679,42 @@ internal sealed class AntiEntropySessionTests
         ImmutableArray<byte> shortReplica = [.. new byte[ReplicaId.Size - 1]];
         ImmutableArray<DotState> shortReplicaDrops = [new DotState(shortReplica, 1)];
         ArgumentException widthThrown = Assert.ThrowsExactly<ArgumentException>(
-            () => new ReconciliationDifferenceResolution<string>([], [], shortReplicaDrops));
+            () => new ReconciliationDifferenceResolution([], [], shortReplicaDrops));
         Assert.AreEqual("localDrops", widthThrown.ParamName);
 
         ImmutableArray<byte> replicaA = [.. R1.ToArray()];
         ImmutableArray<DotState> zeroCounterDrops = [new DotState(replicaA, 0)];
         ArgumentException counterThrown = Assert.ThrowsExactly<ArgumentException>(
-            () => new ReconciliationDifferenceResolution<string>([], [], zeroCounterDrops));
+            () => new ReconciliationDifferenceResolution([], [], zeroCounterDrops));
         Assert.AreEqual("localDrops", counterThrown.ParamName);
 
         ImmutableArray<DotState> duplicateDrops = [new DotState(replicaA, 1), new DotState(replicaA, 1)];
         ArgumentException duplicateThrown = Assert.ThrowsExactly<ArgumentException>(
-            () => new ReconciliationDifferenceResolution<string>([], [], duplicateDrops));
+            () => new ReconciliationDifferenceResolution([], [], duplicateDrops));
 
         Assert.AreEqual("localDrops", duplicateThrown.ParamName);
     }
 
 
     /// <summary>
-    /// Two resolutions with the same number of push entries but a different entry at the same position are
+    /// Two resolutions with the same number of push items but a different item at the same position are
     /// unequal -- the per-position comparison, not merely the count, decides push equality.
     /// </summary>
     [TestMethod]
     public void EqualsIsFalseWhenPushContentDiffersAtTheSameLength()
     {
-        ReconciliationElementEntry<string> alpha = new(A1, "alpha");
-        ReconciliationElementEntry<string> beta = new(A2, "beta");
-        ReconciliationDifferenceResolution<string> first = new([], [alpha]);
-        ReconciliationDifferenceResolution<string> second = new([], [beta]);
+        ReconciliationDifferenceResolution first = new([], [A1]);
+        ReconciliationDifferenceResolution second = new([], [A2]);
 
         Assert.IsFalse(first.Equals(second));
     }
 
 
-    /// <summary>A remove-aware initiator applying its fetch answer folds the context inline; the terminal merge must not run again.</summary>
+    /// <summary>A remove-aware initiator folds the peer's whole context once, after its fetch answer.</summary>
     [TestMethod]
     public async Task ARemoveAwareInitiatorsFetchAnswerFoldsTheContextExactlyOnce()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         ReadOnlyMemory<byte>[] initiatorItems = [A1];
         ReadOnlyMemory<byte>[] peerItems = [A1, A2];
@@ -1672,9 +1727,9 @@ internal sealed class AntiEntropySessionTests
             return ValueTask.CompletedTask;
         };
 
-        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, initiatorItems, BatchSize, BaseMemoryPool.Shared, localContext: EmptyContext);
+        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, initiatorItems, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared, localContext: EmptyContext);
 
-        ResolveReconciliationDifferenceDelegate<string> resolve = (decoded, _) => new ReconciliationDifferenceResolution<string>([.. decoded], []);
+        ResolveReconciliationDifferenceDelegate resolve = (decoded, _) => new ReconciliationDifferenceResolution([.. decoded], []);
 
         bool fetchSent = false;
         SendReconciliationEnvelopeDelegate<string> send = (envelope, token) =>
@@ -1687,7 +1742,7 @@ internal sealed class AntiEntropySessionTests
             return ValueTask.CompletedTask;
         };
 
-        Task initiatorRun = initiator.RunAsync(send, resolve, null, ApplyNoElements, applyDrops: ApplyNoDrops, mergeContext: recordingMerge, cancellationToken: cancellationToken);
+        Task initiatorRun = initiator.RunAsync(send, resolve, ReadNothing, ReadSampleItemDot, ReadSampleDot, ApplyNoElements, applyDrops: ApplyNoDrops, mergeContext: recordingMerge, cancellationToken: cancellationToken);
 
         await initiator.SubmitAsync(ReconciliationEnvelope<string>.ForOffer(ReconciliationOffer.FromContract(StructuralContract)), cancellationToken).ConfigureAwait(false);
         await initiator.SubmitAsync(ReconciliationEnvelope<string>.ForContext(new ReconciliationContext(SamplePeerContext)), cancellationToken).ConfigureAwait(false);
@@ -1704,7 +1759,7 @@ internal sealed class AntiEntropySessionTests
             local.Add(item.Span);
         }
 
-        using ReconciliationDecoder mirror = new(StructuralContract, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+        using ReconciliationDecoder mirror = new(StructuralContract, ReconciliationTestLimits.MaxAbsorbedSymbols, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
         while(!mirror.IsComplete)
         {
             int startIndex = remote.ProducedCount;
@@ -1713,13 +1768,17 @@ internal sealed class AntiEntropySessionTests
             await initiator.SubmitAsync(ReconciliationEnvelope<string>.ForSymbols(new ReconciliationSymbolBatch(startIndex, [symbol])), cancellationToken).ConfigureAwait(false);
         }
 
-        ReconciliationElements<string> answer = new([new ReconciliationElementEntry<string>(A2, "peer-item")]);
+        ReconciliationElements<string> answer = new([new ReconciliationElementEntry<string>(A2, "peer-item")], isLast: true);
         await initiator.SubmitAsync(ReconciliationEnvelope<string>.ForElements(answer), cancellationToken).ConfigureAwait(false);
+
+        //The scripted serving end answers the completion frame, which is what completes the initiator.
+        await initiator.SubmitAsync(ReconciliationEnvelope<string>.ForCompletionAnswer(ReconciliationCompletionAnswer.Landed), cancellationToken).ConfigureAwait(false);
+        initiator.Complete();
 
         await initiatorRun.ConfigureAwait(false);
 
         Assert.IsTrue(fetchSent);
-        Assert.AreEqual(0, mergeCalls);
+        Assert.AreEqual(1, mergeCalls);
         Assert.AreEqual(AntiEntropySessionState.Completed, initiator.State);
         Assert.IsTrue(initiator.IsConverged);
     }
@@ -1729,19 +1788,17 @@ internal sealed class AntiEntropySessionTests
     [TestMethod]
     public async Task AFetchAnswerSubstitutingTheWrongItemFaultsTheResponder()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         OrSet<string> ancestor = OrSet<string>.Empty.Add("alpha", R1).Add("beta", R1).Add("gamma", R1);
         OrSet<string> responderSet = ancestor.Add("zeta", R3);
 
         ReadOnlyMemory<byte>[] responderItems = ProjectHashes(responderSet);
 
-        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, ContentHashContract, responderItems, BaseMemoryPool.Shared);
+        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, ContentHashContract, responderItems, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
 
         ReadOnlyMemory<byte> wrongItem = SHA256.HashData(Encoding.UTF8.GetBytes("not-requested"));
-        ServeReconciliationFetchDelegate<string> serveWrongItem = _ => [new ReconciliationElementEntry<string>(wrongItem, "wrong")];
+        ReadReconciliationEntriesDelegate<string> serveWrongItem = _ => [new ReconciliationElementEntry<string>(wrongItem, "wrong")];
 
         //The guard under test lives on a lone responder: an offer then a done signal park it in resolving, and a
         //fetch answer of the right count but the wrong item trips the per-item coverage check with no initiator in the loop.
@@ -1751,11 +1808,11 @@ internal sealed class AntiEntropySessionTests
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForDone(new ReconciliationDone(1)), cancellationToken).ConfigureAwait(false);
 
         ReadOnlyMemory<byte> requestedItem = SHA256.HashData(Encoding.UTF8.GetBytes("zeta"));
-        await responder.SubmitAsync(ReconciliationEnvelope<string>.ForFetch(new ReconciliationFetch([requestedItem])), cancellationToken).ConfigureAwait(false);
+        await responder.SubmitAsync(ReconciliationEnvelope<string>.ForFetch(new ReconciliationFetch([requestedItem], isLast: true)), cancellationToken).ConfigureAwait(false);
         responder.Complete();
 
         InvalidOperationException fault = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => responderRun).ConfigureAwait(false);
-        Assert.AreEqual("A fetch answer must cover exactly the requested items.", fault.Message);
+        Assert.AreEqual("An entries reader must return the entries in the order the items were asked for.", fault.Message);
     }
 
 
@@ -1769,15 +1826,15 @@ internal sealed class AntiEntropySessionTests
         ImmutableArray<byte> replicaA = [.. R1.ToArray()];
         ImmutableArray<byte> replicaB = [.. R2.ToArray()];
 
-        ReconciliationDifferenceResolution<string> sameCounterDifferentReplicaFirst = new([], [], [new DotState(replicaA, 1)]);
-        ReconciliationDifferenceResolution<string> sameCounterDifferentReplicaSecond = new([], [], [new DotState(replicaB, 1)]);
+        ReconciliationDifferenceResolution sameCounterDifferentReplicaFirst = new([], [], [new DotState(replicaA, 1)]);
+        ReconciliationDifferenceResolution sameCounterDifferentReplicaSecond = new([], [], [new DotState(replicaB, 1)]);
 
         Assert.AreNotEqual(
             sameCounterDifferentReplicaFirst.GetHashCode(),
             sameCounterDifferentReplicaSecond.GetHashCode());
 
-        ReconciliationDifferenceResolution<string> sameReplicaDifferentCounterFirst = new([], [], [new DotState(replicaA, 1)]);
-        ReconciliationDifferenceResolution<string> sameReplicaDifferentCounterSecond = new([], [], [new DotState(replicaA, 2)]);
+        ReconciliationDifferenceResolution sameReplicaDifferentCounterFirst = new([], [], [new DotState(replicaA, 1)]);
+        ReconciliationDifferenceResolution sameReplicaDifferentCounterSecond = new([], [], [new DotState(replicaA, 2)]);
 
         Assert.AreNotEqual(
             sameReplicaDifferentCounterFirst.GetHashCode(),
@@ -1785,15 +1842,15 @@ internal sealed class AntiEntropySessionTests
     }
 
 
-    /// <summary>An incremental responder sends exactly one batch of the configured size for one trigger.</summary>
+    /// <summary>An incremental responder sends exactly one batch of the triggered width for one trigger.</summary>
     [TestMethod]
-    public async Task AnIncrementalResponderTriggerSendsExactlyOneBatchOfTheBatchSize()
+    public async Task AnIncrementalResponderTriggerSendsExactlyOneBatchOfTheTriggeredWidth()
     {
         CancellationToken cancellationToken = TestContext.CancellationToken;
         using Meter meter = new(BaseMemoryPoolMetrics.MeterName);
         using BaseMemoryPool pool = new(meter, capacityStrategy: segmentSize => segmentSize > 32 ? int.MaxValue : 1, tracingEnabled: false);
         using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract,
-            Array.Empty<ReadOnlyMemory<byte>>(), BatchSize, pool);
+            Array.Empty<ReadOnlyMemory<byte>>(), BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, pool);
         List<ReconciliationEnvelope<string>> sent = [];
         SendReconciliationEnvelopeDelegate<string> send = (envelope, _) =>
         {
@@ -1801,10 +1858,10 @@ internal sealed class AntiEntropySessionTests
 
             return ValueTask.CompletedTask;
         };
-        Task run = responder.RunAsync(send, null, ServeNothing, null, cancellationToken: cancellationToken);
+        Task run = responder.RunAsync(send, null, ReadNothing, null, null, cancellationToken: cancellationToken);
 
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForOffer(ReconciliationOffer.FromContract(StructuralContract)), cancellationToken).ConfigureAwait(false);
-        await responder.TriggerBatchAsync(cancellationToken).ConfigureAwait(false);
+        await responder.TriggerBatchAsync(BatchSize, cancellationToken).ConfigureAwait(false);
         responder.Complete();
         await run.ConfigureAwait(false);
 
@@ -1818,12 +1875,10 @@ internal sealed class AntiEntropySessionTests
     [TestMethod]
     public async Task ATriggerAfterReconcilingIsANoOp()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         ReadOnlyMemory<byte>[] items = [A1, A2];
-        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BaseMemoryPool.Shared);
+        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
 
         int symbolSends = 0;
         SendReconciliationEnvelopeDelegate<string> countingSend = (envelope, token) =>
@@ -1836,13 +1891,13 @@ internal sealed class AntiEntropySessionTests
             return ValueTask.CompletedTask;
         };
 
-        ServeReconciliationFetchDelegate<string> serve = _ => [];
-        Task responderRun = responder.RunAsync(countingSend, null, serve, null, cancellationToken: cancellationToken);
+        ReadReconciliationEntriesDelegate<string> serve = _ => [];
+        Task responderRun = responder.RunAsync(countingSend, null, serve, null, null, cancellationToken: cancellationToken);
 
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForOffer(ReconciliationOffer.FromContract(StructuralContract)), cancellationToken).ConfigureAwait(false);
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForDone(new ReconciliationDone(1)), cancellationToken).ConfigureAwait(false);
 
-        await responder.TriggerBatchAsync(cancellationToken).ConfigureAwait(false);
+        await responder.TriggerBatchAsync(BatchSize, cancellationToken).ConfigureAwait(false);
 
         responder.Complete();
         await responderRun.ConfigureAwait(false);
@@ -1855,21 +1910,20 @@ internal sealed class AntiEntropySessionTests
     [TestMethod]
     public async Task SymbolsBeforeAnOfferFailClosedOnThePhaseGuard()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         ReadOnlyMemory<byte>[] items = [A1, A2];
-        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, items, BaseMemoryPool.Shared);
-        ResolveReconciliationDifferenceDelegate<string> resolve = (_, _) => ReconciliationDifferenceResolution<string>.Empty;
+        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
+        ResolveReconciliationDifferenceDelegate resolve = (_, _) => ReconciliationDifferenceResolution.Empty;
 
-        Task initiatorRun = initiator.RunAsync(Discard, resolve, null, null, cancellationToken: cancellationToken);
+        Task initiatorRun = initiator.RunAsync(Discard, resolve, ReadNothing, null, null, cancellationToken: cancellationToken);
 
         ReconciliationSymbolBatch batch = new(0, [new ReconciliationSymbol(A1, new byte[8])]);
         await initiator.SubmitAsync(ReconciliationEnvelope<string>.ForSymbols(batch), cancellationToken).ConfigureAwait(false);
         initiator.Complete();
 
-        InvalidOperationException fault = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => initiatorRun).ConfigureAwait(false);
+        PeerProtocolException fault = await Assert.ThrowsExactlyAsync<PeerProtocolException>(() => initiatorRun).ConfigureAwait(false);
+        Assert.AreEqual(PeerProtocolViolation.OutOfTurn, fault.Violation);
         Assert.Contains("A symbol batch is legal only while reconciling", fault.Message);
     }
 
@@ -1879,7 +1933,7 @@ internal sealed class AntiEntropySessionTests
     public async Task SubmitAsyncRejectsANullEnvelope()
     {
         ReadOnlyMemory<byte>[] items = [A1, A2];
-        using AntiEntropySession<string> session = new(AntiEntropyRole.Initiator, StructuralContract, items, BaseMemoryPool.Shared);
+        using AntiEntropySession<string> session = new(AntiEntropyRole.Initiator, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
 
         await Assert.ThrowsExactlyAsync<ArgumentNullException>(() => session.SubmitAsync(null!, TestContext.CancellationToken).AsTask()).ConfigureAwait(false);
     }
@@ -1889,22 +1943,22 @@ internal sealed class AntiEntropySessionTests
     [TestMethod]
     public async Task ACausalContextAfterTheDoneSignalFailsClosedOnThePhaseGuard()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         ReadOnlyMemory<byte>[] items = [A1, A2];
-        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BatchSize, BaseMemoryPool.Shared, localContext: EmptyContext);
+        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared, localContext: EmptyContext);
 
-        Task responderRun = responder.RunAsync(Discard, null, ServeNothing, ApplyNoElements, applyDrops: ApplyNoDrops, mergeContext: NoMerge, cancellationToken: cancellationToken);
+        Task responderRun = responder.RunAsync(Discard, null, ReadNothing, ReadSampleItemDot, ReadSampleDot, ApplyNoElements, applyDrops: ApplyNoDrops, mergeContext: NoMerge, cancellationToken: cancellationToken);
 
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForOffer(ReconciliationOffer.FromContract(StructuralContract)), cancellationToken).ConfigureAwait(false);
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForContext(new ReconciliationContext(SamplePeerContext)), cancellationToken).ConfigureAwait(false);
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForDone(new ReconciliationDone(1)), cancellationToken).ConfigureAwait(false);
 
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForContext(new ReconciliationContext(SamplePeerContext)), cancellationToken).ConfigureAwait(false);
+        responder.Complete();
 
-        InvalidOperationException fault = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => responderRun).ConfigureAwait(false);
+        PeerProtocolException fault = await Assert.ThrowsExactlyAsync<PeerProtocolException>(() => responderRun).ConfigureAwait(false);
+        Assert.AreEqual(PeerProtocolViolation.OutOfTurn, fault.Violation);
         Assert.Contains("legal only while pinning or reconciling", fault.Message);
     }
 
@@ -1914,48 +1968,48 @@ internal sealed class AntiEntropySessionTests
     public async Task RunAsyncRejectsARemoveAwareSessionMissingTheContextMerger()
     {
         ReadOnlyMemory<byte>[] items = [A1, A2];
-        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BatchSize, BaseMemoryPool.Shared, localContext: EmptyContext);
-        ServeReconciliationFetchDelegate<string> serve = _ => [];
+        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared, localContext: EmptyContext);
+        ReadReconciliationEntriesDelegate<string> serve = _ => [];
+        responder.Complete();
 
         //The context-merger guard is identified by its parameter name because the sibling applier guards throw the same type.
         ArgumentNullException fault = await Assert.ThrowsExactlyAsync<ArgumentNullException>(
-            () => responder.RunAsync(Discard, null, serve, null, applyDrops: ApplyNoDrops, mergeContext: null, cancellationToken: TestContext.CancellationToken)).ConfigureAwait(false);
+            () => responder.RunAsync(Discard, null, serve, ReadSampleItemDot, ReadSampleDot, ApplyNoElements, applyDrops: ApplyNoDrops, mergeContext: null, cancellationToken: TestContext.CancellationToken)).ConfigureAwait(false);
         Assert.AreEqual("mergeContext", fault.ParamName);
     }
 
 
     /// <summary>
-    /// The constructor validates every push entry: a null first entry, a null later entry, a later entry whose
-    /// item width disagrees with the first entry's, and a later entry whose item repeats an earlier one, are each
-    /// rejected before the resolution is built.
+    /// The constructor validates every push item: an empty first item, an empty later item, a later item whose width
+    /// disagrees with the first one's, and a later item that repeats an earlier one, are each rejected before the
+    /// resolution is built.
     /// </summary>
     [TestMethod]
-    public void ResolutionConstructorRejectsInvalidPushEntries()
+    public void ResolutionConstructorRejectsInvalidPushItems()
     {
-        ImmutableArray<ReconciliationElementEntry<string>> nullFirstPush = [null!];
-        ArgumentException nullFirstThrown = Assert.ThrowsExactly<ArgumentException>(
-            () => new ReconciliationDifferenceResolution<string>([], nullFirstPush));
-        Assert.AreEqual("push", nullFirstThrown.ParamName);
+        ReadOnlyMemory<byte> empty = ReadOnlyMemory<byte>.Empty;
+        ReadOnlyMemory<byte> narrow = new byte[] { 0x01, 0x02, 0x03, 0x04 };
+        ReadOnlyMemory<byte> copy = A1.ToArray();
+        ImmutableArray<ReadOnlyMemory<byte>>[] invalid = [[empty], [A1, empty], [A1, narrow], [A1, copy]];
+        foreach(ImmutableArray<ReadOnlyMemory<byte>> push in invalid)
+        {
+            ArgumentException thrown = Assert.ThrowsExactly<ArgumentException>(() => new ReconciliationDifferenceResolution([], push));
 
-        ReconciliationElementEntry<string> validFirst = new(A1, "alpha");
-        ImmutableArray<ReconciliationElementEntry<string>> nullSecondPush = [validFirst, null!];
-        ArgumentException nullSecondThrown = Assert.ThrowsExactly<ArgumentException>(
-            () => new ReconciliationDifferenceResolution<string>([], nullSecondPush));
-        Assert.AreEqual("push", nullSecondThrown.ParamName);
+            Assert.AreEqual("push", thrown.ParamName);
+        }
+    }
 
-        byte[] narrowItem = [0x01, 0x02, 0x03, 0x04];
-        ReconciliationElementEntry<string> narrowEntry = new(narrowItem, "narrow");
-        ImmutableArray<ReconciliationElementEntry<string>> mismatchedWidthPush = [validFirst, narrowEntry];
-        ArgumentException widthThrown = Assert.ThrowsExactly<ArgumentException>(
-            () => new ReconciliationDifferenceResolution<string>([], mismatchedWidthPush));
-        Assert.AreEqual("push", widthThrown.ParamName);
 
-        ReconciliationElementEntry<string> duplicateItem = new(A1, "beta");
-        ImmutableArray<ReconciliationElementEntry<string>> duplicatePush = [validFirst, duplicateItem];
-        ArgumentException duplicateThrown = Assert.ThrowsExactly<ArgumentException>(
-            () => new ReconciliationDifferenceResolution<string>([], duplicatePush));
+    /// <summary>The resolution copies its push items, so a caller that reuses a buffer leaves it unchanged.</summary>
+    [TestMethod]
+    public void TheResolutionCopiesItsPushItems()
+    {
+        byte[] buffer = A1.ToArray();
+        ReconciliationDifferenceResolution resolution = new([], [buffer]);
 
-        Assert.AreEqual("push", duplicateThrown.ParamName);
+        Array.Clear(buffer);
+
+        Assert.AreSequenceEqual(A1, resolution.Push[0].ToArray());
     }
 
 
@@ -1963,35 +2017,33 @@ internal sealed class AntiEntropySessionTests
     [TestMethod]
     public async Task ElementsBeforeResolvingFailClosed()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         ReadOnlyMemory<byte>[] items = [A1, A2];
-        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, items, BaseMemoryPool.Shared);
-        ResolveReconciliationDifferenceDelegate<string> resolve = (_, _) => ReconciliationDifferenceResolution<string>.Empty;
+        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
+        ResolveReconciliationDifferenceDelegate resolve = (_, _) => ReconciliationDifferenceResolution.Empty;
 
-        Task initiatorRun = initiator.RunAsync(Discard, resolve, null, null, cancellationToken: cancellationToken);
+        Task initiatorRun = initiator.RunAsync(Discard, resolve, ReadNothing, null, null, cancellationToken: cancellationToken);
 
-        ReconciliationElements<string> elements = new([new ReconciliationElementEntry<string>(A1, "x")]);
+        ReconciliationElements<string> elements = new([new ReconciliationElementEntry<string>(A1, "x")], isLast: true);
         await initiator.SubmitAsync(ReconciliationEnvelope<string>.ForElements(elements), cancellationToken).ConfigureAwait(false);
+        initiator.Complete();
 
-        InvalidOperationException fault = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => initiatorRun).ConfigureAwait(false);
+        PeerProtocolException fault = await Assert.ThrowsExactlyAsync<PeerProtocolException>(() => initiatorRun).ConfigureAwait(false);
+        Assert.AreEqual(PeerProtocolViolation.OutOfTurn, fault.Violation);
         Assert.AreEqual("An elements message is legal only while resolving.", fault.Message);
     }
 
 
     /// <summary>
-    /// The push comparison loop advances forward through matching entries to completion instead of walking
+    /// The push comparison loop advances forward through matching items to completion instead of walking
     /// backward off the start of the array.
     /// </summary>
     [TestMethod]
-    public void EqualsCompletesForwardIterationWhenPushEntriesMatch()
+    public void EqualsCompletesForwardIterationWhenPushItemsMatch()
     {
-        ReconciliationElementEntry<string> firstAlpha = new(A1, "alpha");
-        ReconciliationElementEntry<string> secondAlpha = new(A1, "alpha");
-        ReconciliationDifferenceResolution<string> first = new([], [firstAlpha]);
-        ReconciliationDifferenceResolution<string> second = new([], [secondAlpha]);
+        ReconciliationDifferenceResolution first = new([], [A1, A2]);
+        ReconciliationDifferenceResolution second = new([], [A1.ToArray(), A2.ToArray()]);
 
         Assert.IsTrue(first.Equals(second));
     }
@@ -2001,21 +2053,21 @@ internal sealed class AntiEntropySessionTests
     [TestMethod]
     public async Task AnAddOnlyResponderRejectsAReceivedDrop()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         ReadOnlyMemory<byte>[] items = [A1, A2];
-        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BaseMemoryPool.Shared);
-        ServeReconciliationFetchDelegate<string> serve = _ => [];
+        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
+        ReadReconciliationEntriesDelegate<string> serve = _ => [];
 
-        Task responderRun = responder.RunAsync(Discard, null, serve, null, cancellationToken: cancellationToken);
+        Task responderRun = responder.RunAsync(Discard, null, serve, null, null, cancellationToken: cancellationToken);
 
         ImmutableArray<byte> replica = [.. new byte[ReplicaId.Size]];
         ReconciliationDrop drop = new([new DotState(replica, 1)]);
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForDrop(drop), cancellationToken).ConfigureAwait(false);
+        responder.Complete();
 
-        InvalidOperationException fault = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => responderRun).ConfigureAwait(false);
+        PeerProtocolException fault = await Assert.ThrowsExactlyAsync<PeerProtocolException>(() => responderRun).ConfigureAwait(false);
+        Assert.AreEqual(PeerProtocolViolation.OutOfTurn, fault.Violation);
         Assert.AreEqual("An add-only session must not receive a drop.", fault.Message);
     }
 
@@ -2025,7 +2077,7 @@ internal sealed class AntiEntropySessionTests
     public void DecodedItemsIsEmptyNotNullForAResponder()
     {
         ReadOnlyMemory<byte>[] items = [A1, A2];
-        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BaseMemoryPool.Shared);
+        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
 
         Assert.IsEmpty(responder.DecodedItems);
     }
@@ -2035,40 +2087,40 @@ internal sealed class AntiEntropySessionTests
     [TestMethod]
     public async Task AFetchOnAnInitiatorFailsClosed()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         ReadOnlyMemory<byte>[] items = [A1, A2];
-        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, items, BaseMemoryPool.Shared);
-        ResolveReconciliationDifferenceDelegate<string> resolve = (_, _) => ReconciliationDifferenceResolution<string>.Empty;
+        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
+        ResolveReconciliationDifferenceDelegate resolve = (_, _) => ReconciliationDifferenceResolution.Empty;
 
-        Task initiatorRun = initiator.RunAsync(Discard, resolve, null, null, cancellationToken: cancellationToken);
+        Task initiatorRun = initiator.RunAsync(Discard, resolve, ReadNothing, null, null, cancellationToken: cancellationToken);
 
-        ReconciliationFetch fetch = new([A1]);
+        ReconciliationFetch fetch = new([A1], isLast: true);
         await initiator.SubmitAsync(ReconciliationEnvelope<string>.ForFetch(fetch), cancellationToken).ConfigureAwait(false);
+        initiator.Complete();
 
-        InvalidOperationException fault = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => initiatorRun).ConfigureAwait(false);
+        PeerProtocolException fault = await Assert.ThrowsExactlyAsync<PeerProtocolException>(() => initiatorRun).ConfigureAwait(false);
+        Assert.AreEqual(PeerProtocolViolation.OutOfTurn, fault.Violation);
         Assert.AreEqual("Only a responder serves a fetch.", fault.Message);
     }
 
 
     /// <summary>
-    /// Two resolutions with equal fetch counts but a different push-entry count, or a different local-drop count,
+    /// Two resolutions with equal fetch counts but a different push-item count, or a different local-drop count,
     /// are unequal -- each count is checked on its own, not folded into the other counts.
     /// </summary>
     [TestMethod]
     public void EqualsReturnsFalseWhenPushOrLocalDropsCountsDiffer()
     {
-        ReconciliationElementEntry<string> entry = new(A1, "alpha");
-        ReconciliationDifferenceResolution<string> withPush = new([], [entry]);
-        ReconciliationDifferenceResolution<string> withoutPush = new([], []);
+        ReconciliationDifferenceResolution withPush = new([], [A1]);
+
+        ReconciliationDifferenceResolution withoutPush = new([], []);
 
         Assert.IsFalse(withPush.Equals(withoutPush));
 
         ImmutableArray<byte> replica = [.. R1.ToArray()];
-        ReconciliationDifferenceResolution<string> withoutDrops = new([], [], []);
-        ReconciliationDifferenceResolution<string> withDrops = new([], [], [new DotState(replica, 1)]);
+        ReconciliationDifferenceResolution withoutDrops = new([], [], []);
+        ReconciliationDifferenceResolution withDrops = new([], [], [new DotState(replica, 1)]);
 
         Assert.IsFalse(withoutDrops.Equals(withDrops));
     }
@@ -2081,8 +2133,10 @@ internal sealed class AntiEntropySessionTests
     /// answer round-trip through to <see cref="AntiEntropySessionState.Completed"/> with no further trigger.
     /// </summary>
     private static async Task DriveInitiatorToCompletionAsync(
+        AntiEntropySession<string> initiator,
         Task initiatorRun,
         AntiEntropySession<string> responder,
+        Task responderRun,
         ReconciliationContract contract,
         IReadOnlyList<ReadOnlyMemory<byte>> initiatorItems,
         IReadOnlyList<ReadOnlyMemory<byte>> responderItems,
@@ -2100,7 +2154,7 @@ internal sealed class AntiEntropySessionTests
             remote.Add(item.Span);
         }
 
-        using ReconciliationDecoder mirror = new(contract, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+        using ReconciliationDecoder mirror = new(contract, ReconciliationTestLimits.MaxAbsorbedSymbols, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
         int symbols = 0;
         while(!mirror.IsComplete)
         {
@@ -2108,13 +2162,13 @@ internal sealed class AntiEntropySessionTests
             symbols++;
         }
 
-        int batches = (symbols + responder.BatchSize - 1) / responder.BatchSize;
+        int batches = (symbols + BatchSize - 1) / BatchSize;
         for(int batch = 0; batch < batches; batch++)
         {
-            await responder.TriggerBatchAsync(cancellationToken).ConfigureAwait(false);
+            await responder.TriggerBatchAsync(BatchSize, cancellationToken).ConfigureAwait(false);
         }
 
-        await initiatorRun.ConfigureAwait(false);
+        await ReconciliationPacing.EndInitiatorAsync(initiator, initiatorRun, responderRun).ConfigureAwait(false);
     }
 
 
@@ -2134,11 +2188,11 @@ internal sealed class AntiEntropySessionTests
     public async Task ARunStartedOnAnEmptyChannelDoesNotPostToTheCallersContext()
     {
         ReadOnlyMemory<byte>[] items = [A1, A2];
-        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, items, BaseMemoryPool.Shared);
-        ResolveReconciliationDifferenceDelegate<string> resolve = (_, _) => ReconciliationDifferenceResolution<string>.Empty;
+        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
+        ResolveReconciliationDifferenceDelegate resolve = (_, _) => ReconciliationDifferenceResolution.Empty;
         PostCountingSynchronizationContext context = new();
 
-        Task run = context.Start(() => initiator.RunAsync(Discard, resolve, null, null, cancellationToken: TestContext.CancellationToken));
+        Task run = context.Start(() => initiator.RunAsync(Discard, resolve, ReadNothing, null, null, cancellationToken: TestContext.CancellationToken));
         Assert.IsFalse(run.IsCompleted);
 
         await initiator.SubmitAsync(ReconciliationEnvelope<string>.ForOffer(ReconciliationOffer.FromContract(StructuralContract)), TestContext.CancellationToken).ConfigureAwait(false);
@@ -2158,13 +2212,13 @@ internal sealed class AntiEntropySessionTests
     public async Task AnOfferSendParkedByTheHostDoesNotResumeOnTheCallersContext()
     {
         ReadOnlyMemory<byte>[] items = [A1, A2];
-        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, items, BaseMemoryPool.Shared);
-        ResolveReconciliationDifferenceDelegate<string> resolve = (_, _) => ReconciliationDifferenceResolution<string>.Empty;
+        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
+        ResolveReconciliationDifferenceDelegate resolve = (_, _) => ReconciliationDifferenceResolution.Empty;
         TaskCompletionSource offerGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
         SendReconciliationEnvelopeDelegate<string> gatedSend = (_, _) => new ValueTask(offerGate.Task);
         PostCountingSynchronizationContext context = new();
 
-        Task run = context.Start(() => initiator.RunAsync(gatedSend, resolve, null, null, cancellationToken: TestContext.CancellationToken));
+        Task run = context.Start(() => initiator.RunAsync(gatedSend, resolve, ReadNothing, null, null, cancellationToken: TestContext.CancellationToken));
         Assert.IsFalse(run.IsCompleted);
 
         offerGate.SetResult();
@@ -2184,14 +2238,14 @@ internal sealed class AntiEntropySessionTests
     public async Task AContextSendParkedByTheHostDoesNotResumeOnTheCallersContext()
     {
         ReadOnlyMemory<byte>[] items = [A1, A2];
-        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, items, BatchSize, BaseMemoryPool.Shared, localContext: EmptyContext);
-        ResolveReconciliationDifferenceDelegate<string> resolve = (_, _) => ReconciliationDifferenceResolution<string>.Empty;
+        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared, localContext: EmptyContext);
+        ResolveReconciliationDifferenceDelegate resolve = (_, _) => ReconciliationDifferenceResolution.Empty;
         TaskCompletionSource contextGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
         SendReconciliationEnvelopeDelegate<string> gatedSend = (envelope, _) =>
             envelope.Context is not null ? new ValueTask(contextGate.Task) : ValueTask.CompletedTask;
         PostCountingSynchronizationContext context = new();
 
-        Task run = context.Start(() => initiator.RunAsync(gatedSend, resolve, null, null, ApplyNoDrops, NoMerge, cancellationToken: TestContext.CancellationToken));
+        Task run = context.Start(() => initiator.RunAsync(gatedSend, resolve, ReadNothing, ReadSampleItemDot, ReadSampleDot, ApplyNoElements, ApplyNoDrops, NoMerge, cancellationToken: TestContext.CancellationToken));
         Assert.IsFalse(run.IsCompleted);
 
         contextGate.SetResult();
@@ -2212,10 +2266,10 @@ internal sealed class AntiEntropySessionTests
     public async Task APreQueuedDispatchParkedOnTheHostsSendDoesNotResumeOnTheCallersContext()
     {
         ReadOnlyMemory<byte>[] items = [A1, A2];
-        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BaseMemoryPool.Shared);
+        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, items, BatchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
         bool served = false;
         SynchronizationContext? servedUnder = null;
-        ServeReconciliationFetchDelegate<string> serve = requested =>
+        ReadReconciliationEntriesDelegate<string> serve = requested =>
         {
             served = true;
             servedUnder = SynchronizationContext.Current;
@@ -2230,9 +2284,9 @@ internal sealed class AntiEntropySessionTests
 
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForOffer(ReconciliationOffer.FromContract(StructuralContract)), TestContext.CancellationToken).ConfigureAwait(false);
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForDone(new ReconciliationDone(1)), TestContext.CancellationToken).ConfigureAwait(false);
-        await responder.SubmitAsync(ReconciliationEnvelope<string>.ForFetch(new ReconciliationFetch([A1])), TestContext.CancellationToken).ConfigureAwait(false);
+        await responder.SubmitAsync(ReconciliationEnvelope<string>.ForFetch(new ReconciliationFetch([A1], isLast: true)), TestContext.CancellationToken).ConfigureAwait(false);
 
-        Task run = context.Start(() => responder.RunAsync(gatedSend, null, serve, null, cancellationToken: TestContext.CancellationToken));
+        Task run = context.Start(() => responder.RunAsync(gatedSend, null, serve, null, null, cancellationToken: TestContext.CancellationToken));
         Assert.IsFalse(run.IsCompleted);
 
         elementsGate.SetResult();
@@ -2261,6 +2315,24 @@ internal sealed class AntiEntropySessionTests
     }
 
 
+    /// <summary>Reads the same dot from every item, for sessions that send at most one entry.</summary>
+    /// <param name="item">The item.</param>
+    /// <returns>The first dot of the first replica.</returns>
+    private static DotState ReadSampleItemDot(ReadOnlyMemory<byte> item)
+    {
+        return new DotState([.. R1.AsSpan()], 1);
+    }
+
+
+    /// <summary>Reads the same dot from every element, for sessions that receive at most one entry.</summary>
+    /// <param name="element">The element.</param>
+    /// <returns>The first dot of the first replica.</returns>
+    private static DotState ReadSampleDot(string element)
+    {
+        return new DotState([.. R1.AsSpan()], 1);
+    }
+
+
     /// <summary>Discards an envelope and completes synchronously.</summary>
     private static ValueTask Discard(ReconciliationEnvelope<string> envelope, CancellationToken cancellationToken)
     {
@@ -2274,13 +2346,13 @@ internal sealed class AntiEntropySessionTests
         {
             await task.ConfigureAwait(false);
         }
-        catch(InvalidOperationException)
+        catch(Exception exception) when(exception is InvalidOperationException or PeerProtocolException)
         {
             //The peer of a faulting run may itself fault or be torn down; the asserted side owns the outcome.
         }
         catch(OperationCanceledException)
         {
-            //A cancelled run is an expected teardown path under the linked timeout.
+            //A cancelled run is an expected teardown path under the test's token.
         }
     }
 

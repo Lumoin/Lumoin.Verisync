@@ -1,3 +1,4 @@
+using Lumoin.Base;
 using Lumoin.Verisync.Core;
 using Lumoin.Verisync.Json;
 using System.Buffers;
@@ -67,8 +68,8 @@ internal sealed class QuePaxaSocketClusterTests
                 QuePaxaNode<string> node = new(QuePaxaRecorder<string>.Leaderless);
                 NetworkStream serverStream = servers[i].GetStream();
                 MessageChannelReader<RecordRequest<string>> requests = new(PipeReader.Create(serverStream), requestDeserialize);
-                MessageChannelWriter<RecordReply<string>> replies = new(PipeWriter.Create(serverStream, new StreamPipeWriterOptions(leaveOpen: true)), replySerialize);
-                nodeTasks.Add(node.RunAsync(requests.ReadAllAsync(TestContext.CancellationToken), (reply, token) => replies.WriteAsync(reply, token), cancellationToken: TestContext.CancellationToken));
+                MessageChannelWriter<RecordReply<string>> replies = new(PipeWriter.Create(serverStream, new StreamPipeWriterOptions(leaveOpen: true)), replySerialize, BaseMemoryPool.Shared);
+                nodeTasks.Add(node.RunAsync(requests.ReadAllAsync(TestContext.CancellationToken), async (reply, token) => await replies.WriteAsync(reply, token).ConfigureAwait(false), EphemeralPersistence.Recorder<string>(), TestContext.CancellationToken));
             }
 
             var endpoints = new RecorderEndpointDelegate<string>[count];
@@ -76,7 +77,7 @@ internal sealed class QuePaxaSocketClusterTests
             {
                 int connection = i;
                 NetworkStream clientStream = clients[i].GetStream();
-                MessageChannelWriter<RecordRequest<string>> requestWriter = new(PipeWriter.Create(clientStream, new StreamPipeWriterOptions(leaveOpen: true)), requestSerialize);
+                MessageChannelWriter<RecordRequest<string>> requestWriter = new(PipeWriter.Create(clientStream, new StreamPipeWriterOptions(leaveOpen: true)), requestSerialize, BaseMemoryPool.Shared);
                 MessageChannelReader<RecordReply<string>> replyReader = new(PipeReader.Create(clientStream), replyDeserialize);
                 IAsyncEnumerator<RecordReply<string>> replies = replyReader.ReadAllAsync(TestContext.CancellationToken).GetAsyncEnumerator(TestContext.CancellationToken);
                 replyReaders.Add(replyReader);
@@ -167,7 +168,7 @@ internal sealed class QuePaxaSocketClusterTests
                 QuePaxaNode<string> node = new(QuePaxaRecorder<string>.LedBy(leader));
                 NetworkStream serverStream = servers[i].GetStream();
                 MessageChannelReader<RecordRequest<string>> requests = new(PipeReader.Create(serverStream), requestDeserialize);
-                MessageChannelWriter<RecordReply<string>> replies = new(PipeWriter.Create(serverStream, new StreamPipeWriterOptions(leaveOpen: true)), replySerialize);
+                MessageChannelWriter<RecordReply<string>> replies = new(PipeWriter.Create(serverStream, new StreamPipeWriterOptions(leaveOpen: true)), replySerialize, BaseMemoryPool.Shared);
 
                 //The hook is the stand-in for a durable write, and it must fire before the reply crosses
                 //the wire: a fast-path decision rests on the recorded first proposal surviving a crash.
@@ -179,7 +180,7 @@ internal sealed class QuePaxaSocketClusterTests
                     return ValueTask.CompletedTask;
                 };
 
-                nodeTasks.Add(node.RunAsync(requests.ReadAllAsync(TestContext.CancellationToken), (reply, token) => replies.WriteAsync(reply, token), persist, TestContext.CancellationToken));
+                nodeTasks.Add(node.RunAsync(requests.ReadAllAsync(TestContext.CancellationToken), async (reply, token) => await replies.WriteAsync(reply, token).ConfigureAwait(false), persist, TestContext.CancellationToken));
             }
 
             var endpoints = new RecorderEndpointDelegate<string>[count];
@@ -187,7 +188,7 @@ internal sealed class QuePaxaSocketClusterTests
             {
                 int connection = i;
                 NetworkStream clientStream = clients[i].GetStream();
-                MessageChannelWriter<RecordRequest<string>> requestWriter = new(PipeWriter.Create(clientStream, new StreamPipeWriterOptions(leaveOpen: true)), requestSerialize);
+                MessageChannelWriter<RecordRequest<string>> requestWriter = new(PipeWriter.Create(clientStream, new StreamPipeWriterOptions(leaveOpen: true)), requestSerialize, BaseMemoryPool.Shared);
                 MessageChannelReader<RecordReply<string>> replyReader = new(PipeReader.Create(clientStream), replyDeserialize);
                 IAsyncEnumerator<RecordReply<string>> replies = replyReader.ReadAllAsync(TestContext.CancellationToken).GetAsyncEnumerator(TestContext.CancellationToken);
                 replyReaders.Add(replyReader);
@@ -281,7 +282,7 @@ internal sealed class QuePaxaSocketClusterTests
         for(int i = 0; i < count; i++)
         {
             runners[i] = new QuePaxaVersionedRunner<string>(new QuePaxaVersionedNode<string>(genesis, genesis.Members[i]));
-            runTasks[i] = runners[i].RunAsync(cancellationToken: TestContext.CancellationToken);
+            runTasks[i] = runners[i].RunAsync(EphemeralPersistence.VersionedNode<string>(), LoopEnds.Ignored, TestContext.CancellationToken);
         }
 
         var listeners = new List<TcpListener>();
@@ -301,7 +302,7 @@ internal sealed class QuePaxaSocketClusterTests
                 QuePaxaVersionedRunner<string> runner = runners[i];
                 NetworkStream serverStream = servers[i].GetStream();
                 MessageChannelReader<CorrelatedFrame> serverRequests = new(PipeReader.Create(serverStream), ReadFrame);
-                MessageChannelWriter<CorrelatedFrame> serverResponses = new(PipeWriter.Create(serverStream, new StreamPipeWriterOptions(leaveOpen: true)), WriteFrame);
+                MessageChannelWriter<CorrelatedFrame> serverResponses = new(PipeWriter.Create(serverStream, new StreamPipeWriterOptions(leaveOpen: true)), WriteFrame, BaseMemoryPool.Shared);
                 servingTasks.Add(Task.Run(async () =>
                 {
                     await foreach(CorrelatedFrame frame in serverRequests.ReadAllAsync(TestContext.CancellationToken).ConfigureAwait(false))
@@ -329,7 +330,7 @@ internal sealed class QuePaxaSocketClusterTests
             for(int i = 0; i < count; i++)
             {
                 NetworkStream clientStream = clients[i].GetStream();
-                MessageChannelWriter<CorrelatedFrame> clientRequests = new(PipeWriter.Create(clientStream, new StreamPipeWriterOptions(leaveOpen: true)), WriteFrame);
+                MessageChannelWriter<CorrelatedFrame> clientRequests = new(PipeWriter.Create(clientStream, new StreamPipeWriterOptions(leaveOpen: true)), WriteFrame, BaseMemoryPool.Shared);
                 MessageChannelReader<CorrelatedFrame> clientResponses = new(PipeReader.Create(clientStream), ReadFrame);
                 IAsyncEnumerator<CorrelatedFrame> responses = clientResponses.ReadAllAsync(TestContext.CancellationToken).GetAsyncEnumerator(TestContext.CancellationToken);
                 responseReaders.Add(clientResponses);
@@ -374,6 +375,7 @@ internal sealed class QuePaxaSocketClusterTests
             QuePaxaVersionedRegister<string> register = new(
                 genesis,
                 First,
+                ProposerEpoch.First,
                 schedule.Schedule.BaseDelay,
                 member => endpoints[order.IndexOf(member)],
                 source.Next,
@@ -389,7 +391,7 @@ internal sealed class QuePaxaSocketClusterTests
 
             //Dissemination is explicit, as in a deployment: every host learns the committed record through
             //its runner's queue, and only then can the next version gather a quorum.
-            VersionedValue<string> committed = new(firstWrite.Version, firstWrite.Writer!.Value, Configuration, firstWrite.Value!);
+            VersionedValue<string> committed = new(firstWrite.Version, firstWrite.Writer!.Value, firstWrite.Record!.WriterEpoch, firstWrite.Record!.WriterLane, Configuration, firstWrite.Value!);
             for(int i = 0; i < count; i++)
             {
                 Assert.IsTrue(await runners[i].LearnAsync(committed, LearnDurability.InMemory, TestContext.CancellationToken).ConfigureAwait(false));
@@ -414,10 +416,10 @@ internal sealed class QuePaxaSocketClusterTests
 
             foreach(QuePaxaVersionedRunner<string> runner in runners)
             {
-                runner.Complete();
+                RunEnds.Complete(runner, TestContext.CancellationToken);
             }
 
-            await Task.WhenAll(runTasks).WaitAsync(TimeSpan.FromSeconds(10), TestContext.CancellationToken).ConfigureAwait(false);
+            await Task.WhenAll(runTasks).WaitAsync(TestContext.CancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -462,7 +464,7 @@ internal sealed class QuePaxaSocketClusterTests
         for(int i = 0; i < count; i++)
         {
             runners[i] = new QuePaxaVersionedRunner<string>(new QuePaxaVersionedNode<string>(genesis, Membership.Member(hosts[i])));
-            runTasks[i] = runners[i].RunAsync(cancellationToken: TestContext.CancellationToken);
+            runTasks[i] = runners[i].RunAsync(EphemeralPersistence.VersionedNode<string>(), LoopEnds.Ignored, TestContext.CancellationToken);
         }
 
         //Which host answered at which version, written by the serve loops as they answer and read once those
@@ -491,7 +493,7 @@ internal sealed class QuePaxaSocketClusterTests
                 ReplicaId member = hosts[i];
                 NetworkStream serverStream = servers[i].GetStream();
                 MessageChannelReader<CorrelatedFrame> serverRequests = new(PipeReader.Create(serverStream), ReadFrame);
-                MessageChannelWriter<CorrelatedFrame> serverResponses = new(PipeWriter.Create(serverStream, new StreamPipeWriterOptions(leaveOpen: true)), WriteFrame);
+                MessageChannelWriter<CorrelatedFrame> serverResponses = new(PipeWriter.Create(serverStream, new StreamPipeWriterOptions(leaveOpen: true)), WriteFrame, BaseMemoryPool.Shared);
                 servingTasks.Add(Task.Run(async () =>
                 {
                     await foreach(CorrelatedFrame frame in serverRequests.ReadAllAsync(TestContext.CancellationToken).ConfigureAwait(false))
@@ -523,7 +525,7 @@ internal sealed class QuePaxaSocketClusterTests
             for(int i = 0; i < count; i++)
             {
                 NetworkStream clientStream = clients[i].GetStream();
-                MessageChannelWriter<CorrelatedFrame> clientRequests = new(PipeWriter.Create(clientStream, new StreamPipeWriterOptions(leaveOpen: true)), WriteFrame);
+                MessageChannelWriter<CorrelatedFrame> clientRequests = new(PipeWriter.Create(clientStream, new StreamPipeWriterOptions(leaveOpen: true)), WriteFrame, BaseMemoryPool.Shared);
                 MessageChannelReader<CorrelatedFrame> clientResponses = new(PipeReader.Create(clientStream), ReadFrame);
                 IAsyncEnumerator<CorrelatedFrame> responses = clientResponses.ReadAllAsync(TestContext.CancellationToken).GetAsyncEnumerator(TestContext.CancellationToken);
                 responseReaders.Add(clientResponses);
@@ -572,6 +574,7 @@ internal sealed class QuePaxaSocketClusterTests
             QuePaxaVersionedRegister<string> register = new(
                 genesis,
                 First,
+                ProposerEpoch.First,
                 TimeSpan.FromMilliseconds(20),
                 member => endpoints[hosts.IndexOf(member)],
                 source.Next,
@@ -629,7 +632,10 @@ internal sealed class QuePaxaSocketClusterTests
 
             QuePaxaWriteOutcome<string> across = await register.TryWriteAsync("two", TestContext.CancellationToken).ConfigureAwait(false);
 
-            Assert.AreEqual(QuePaxaWriteStatus.Committed, across.Status);
+            //The two incumbents hold the starved call's proposal, so the quorum decides that record. It differs
+            //from this call's in the writer's lane alone, and this call reports it as another attempt's.
+            Assert.AreEqual(QuePaxaWriteStatus.Superseded, across.Status);
+            Assert.AreEqual(starved.Proposed.Single(), across.Record);
             Assert.AreEqual(new RegisterVersion(3UL), across.Version);
             Assert.AreEqual("two", across.Value);
 
@@ -663,10 +669,10 @@ internal sealed class QuePaxaSocketClusterTests
 
             foreach(QuePaxaVersionedRunner<string> runner in runners)
             {
-                runner.Complete();
+                RunEnds.Complete(runner, TestContext.CancellationToken);
             }
 
-            await Task.WhenAll(runTasks).WaitAsync(TimeSpan.FromSeconds(10), TestContext.CancellationToken).ConfigureAwait(false);
+            await Task.WhenAll(runTasks).WaitAsync(TestContext.CancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -706,13 +712,13 @@ internal sealed class QuePaxaSocketClusterTests
         Assert.AreNotEqual(Configuration.Cluster, otherChain.Cluster, "The two genesis lists mint one identity, so the host below has nothing to refuse.");
 
         QuePaxaVersionedRunner<string> runner = new(new QuePaxaVersionedNode<string>(otherChain, Membership.Member(First)));
-        Task runTask = runner.RunAsync(cancellationToken: TestContext.CancellationToken);
+        Task runTask = runner.RunAsync(EphemeralPersistence.VersionedNode<string>(), LoopEnds.Ignored, TestContext.CancellationToken);
 
         VersionedRecordRequest<VersionedValue<string>> foreign = new(
             RegisterVersion.First,
             new RecordRequest<VersionedValue<string>>(
                 RecorderStep.RoundOnePhaseZero,
-                new PrioritizedProposal<VersionedValue<string>>(new ProposalKey(new ProposalPriority(5), ProposerLane.For(First)), new VersionedValue<string>(RegisterVersion.First, First, Configuration, "one"))));
+                new PrioritizedProposal<VersionedValue<string>>(new ProposalKey(new ProposalPriority(5), ProposerLane.For(First)), new VersionedValue<string>(RegisterVersion.First, First, ProposerEpoch.First, 0, Configuration, "one"))));
 
         //A second proposer identity for the second record, because one proposal key naming two values is what
         //the key's uniqueness contract forbids whether or not the first was ever recorded.
@@ -720,7 +726,7 @@ internal sealed class QuePaxaSocketClusterTests
             RegisterVersion.First,
             new RecordRequest<VersionedValue<string>>(
                 RecorderStep.RoundOnePhaseZero,
-                new PrioritizedProposal<VersionedValue<string>>(new ProposalKey(new ProposalPriority(5), new ProposerLane(First, 1)), new VersionedValue<string>(RegisterVersion.First, First, otherChain, "one"))));
+                new PrioritizedProposal<VersionedValue<string>>(new ProposalKey(new ProposalPriority(5), new ProposerLane(First, ProposerEpoch.First, 1)), new VersionedValue<string>(RegisterVersion.First, First, ProposerEpoch.First, 1, otherChain, "one"))));
 
         var listeners = new List<TcpListener>();
         var clients = new List<TcpClient>();
@@ -735,7 +741,7 @@ internal sealed class QuePaxaSocketClusterTests
 
             NetworkStream serverStream = servers[0].GetStream();
             MessageChannelReader<CorrelatedFrame> serverRequests = new(PipeReader.Create(serverStream), ReadFrame);
-            MessageChannelWriter<CorrelatedFrame> serverResponses = new(PipeWriter.Create(serverStream, new StreamPipeWriterOptions(leaveOpen: true)), WriteFrame);
+            MessageChannelWriter<CorrelatedFrame> serverResponses = new(PipeWriter.Create(serverStream, new StreamPipeWriterOptions(leaveOpen: true)), WriteFrame, BaseMemoryPool.Shared);
             Task servingTask = Task.Run(async () =>
             {
                 await foreach(CorrelatedFrame frame in serverRequests.ReadAllAsync(TestContext.CancellationToken).ConfigureAwait(false))
@@ -759,7 +765,7 @@ internal sealed class QuePaxaSocketClusterTests
             }, TestContext.CancellationToken);
 
             NetworkStream clientStream = clients[0].GetStream();
-            MessageChannelWriter<CorrelatedFrame> clientRequests = new(PipeWriter.Create(clientStream, new StreamPipeWriterOptions(leaveOpen: true)), WriteFrame);
+            MessageChannelWriter<CorrelatedFrame> clientRequests = new(PipeWriter.Create(clientStream, new StreamPipeWriterOptions(leaveOpen: true)), WriteFrame, BaseMemoryPool.Shared);
             MessageChannelReader<CorrelatedFrame> clientResponses = new(PipeReader.Create(clientStream), ReadFrame);
             IAsyncEnumerator<CorrelatedFrame> responses = clientResponses.ReadAllAsync(TestContext.CancellationToken).GetAsyncEnumerator(TestContext.CancellationToken);
             responseReaders.Add(clientResponses);
@@ -820,15 +826,15 @@ internal sealed class QuePaxaSocketClusterTests
 
             //A decline faults one call and a defect ends the loop, so a loop that drained its queue and
             //returned is what says the refusal was classified as the host's own act.
-            runner.Complete();
-            await runTask.WaitAsync(TimeSpan.FromSeconds(10), TestContext.CancellationToken).ConfigureAwait(false);
+            RunEnds.Complete(runner, TestContext.CancellationToken);
+            await runTask.WaitAsync(TestContext.CancellationToken).ConfigureAwait(false);
         }
         finally
         {
             await DisposeTransport(responseReaders, responseEnumerators, gates, clients, servers, listeners).ConfigureAwait(false);
 
-            runner.Complete();
-            await runTask.WaitAsync(TimeSpan.FromSeconds(10), TestContext.CancellationToken).ConfigureAwait(false);
+            RunEnds.Complete(runner, TestContext.CancellationToken);
+            await runTask.WaitAsync(TestContext.CancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -892,10 +898,10 @@ internal sealed class QuePaxaSocketClusterTests
 
             NetworkStream firstServerStream = firstServers[0].GetStream();
             MessageChannelReader<RecordRequest<string>> firstRequests = new(PipeReader.Create(firstServerStream), requestDeserialize);
-            MessageChannelWriter<RecordReply<string>> firstReplies = new(PipeWriter.Create(firstServerStream, new StreamPipeWriterOptions(leaveOpen: true)), replySerialize);
-            Task firstRun = node.RunAsync(firstRequests.ReadAllAsync(TestContext.CancellationToken), (reply, token) => firstReplies.WriteAsync(reply, token), Persist, TestContext.CancellationToken);
+            MessageChannelWriter<RecordReply<string>> firstReplies = new(PipeWriter.Create(firstServerStream, new StreamPipeWriterOptions(leaveOpen: true)), replySerialize, BaseMemoryPool.Shared);
+            Task firstRun = node.RunAsync(firstRequests.ReadAllAsync(TestContext.CancellationToken), async (reply, token) => await firstReplies.WriteAsync(reply, token).ConfigureAwait(false), Persist, TestContext.CancellationToken);
 
-            MessageChannelWriter<RecordRequest<string>> firstRequestWriter = new(PipeWriter.Create(firstClients[0].GetStream(), new StreamPipeWriterOptions(leaveOpen: true)), requestSerialize);
+            MessageChannelWriter<RecordRequest<string>> firstRequestWriter = new(PipeWriter.Create(firstClients[0].GetStream(), new StreamPipeWriterOptions(leaveOpen: true)), requestSerialize, BaseMemoryPool.Shared);
             await firstRequestWriter.WriteAsync(request, TestContext.CancellationToken).ConfigureAwait(false);
 
             await Assert.ThrowsExactlyAsync<IOException>(async () => await firstRun.ConfigureAwait(false)).ConfigureAwait(false);
@@ -924,11 +930,11 @@ internal sealed class QuePaxaSocketClusterTests
 
             NetworkStream secondServerStream = secondServers[0].GetStream();
             MessageChannelReader<RecordRequest<string>> secondRequests = new(PipeReader.Create(secondServerStream), requestDeserialize);
-            MessageChannelWriter<RecordReply<string>> secondReplies = new(PipeWriter.Create(secondServerStream, new StreamPipeWriterOptions(leaveOpen: true)), replySerialize);
-            Task secondRun = node.RunAsync(secondRequests.ReadAllAsync(TestContext.CancellationToken), (reply, token) => secondReplies.WriteAsync(reply, token), Persist, TestContext.CancellationToken);
+            MessageChannelWriter<RecordReply<string>> secondReplies = new(PipeWriter.Create(secondServerStream, new StreamPipeWriterOptions(leaveOpen: true)), replySerialize, BaseMemoryPool.Shared);
+            Task secondRun = node.RunAsync(secondRequests.ReadAllAsync(TestContext.CancellationToken), async (reply, token) => await secondReplies.WriteAsync(reply, token).ConfigureAwait(false), Persist, TestContext.CancellationToken);
 
             NetworkStream secondClientStream = secondClients[0].GetStream();
-            MessageChannelWriter<RecordRequest<string>> secondRequestWriter = new(PipeWriter.Create(secondClientStream, new StreamPipeWriterOptions(leaveOpen: true)), requestSerialize);
+            MessageChannelWriter<RecordRequest<string>> secondRequestWriter = new(PipeWriter.Create(secondClientStream, new StreamPipeWriterOptions(leaveOpen: true)), requestSerialize, BaseMemoryPool.Shared);
             MessageChannelReader<RecordReply<string>> secondReplyReader = new(PipeReader.Create(secondClientStream), replyDeserialize);
             IAsyncEnumerator<RecordReply<string>> secondAnswers = secondReplyReader.ReadAllAsync(TestContext.CancellationToken).GetAsyncEnumerator(TestContext.CancellationToken);
             replyReaders.Add(secondReplyReader);
@@ -957,11 +963,11 @@ internal sealed class QuePaxaSocketClusterTests
 
             NetworkStream thirdServerStream = thirdServers[0].GetStream();
             MessageChannelReader<RecordRequest<string>> thirdRequests = new(PipeReader.Create(thirdServerStream), requestDeserialize);
-            MessageChannelWriter<RecordReply<string>> thirdReplies = new(PipeWriter.Create(thirdServerStream, new StreamPipeWriterOptions(leaveOpen: true)), replySerialize);
-            Task thirdRun = node.RunAsync(thirdRequests.ReadAllAsync(TestContext.CancellationToken), (reply, token) => thirdReplies.WriteAsync(reply, token), Persist, TestContext.CancellationToken);
+            MessageChannelWriter<RecordReply<string>> thirdReplies = new(PipeWriter.Create(thirdServerStream, new StreamPipeWriterOptions(leaveOpen: true)), replySerialize, BaseMemoryPool.Shared);
+            Task thirdRun = node.RunAsync(thirdRequests.ReadAllAsync(TestContext.CancellationToken), async (reply, token) => await thirdReplies.WriteAsync(reply, token).ConfigureAwait(false), Persist, TestContext.CancellationToken);
 
             NetworkStream thirdClientStream = thirdClients[0].GetStream();
-            MessageChannelWriter<RecordRequest<string>> thirdRequestWriter = new(PipeWriter.Create(thirdClientStream, new StreamPipeWriterOptions(leaveOpen: true)), requestSerialize);
+            MessageChannelWriter<RecordRequest<string>> thirdRequestWriter = new(PipeWriter.Create(thirdClientStream, new StreamPipeWriterOptions(leaveOpen: true)), requestSerialize, BaseMemoryPool.Shared);
             MessageChannelReader<RecordReply<string>> thirdReplyReader = new(PipeReader.Create(thirdClientStream), replyDeserialize);
             IAsyncEnumerator<RecordReply<string>> thirdAnswers = thirdReplyReader.ReadAllAsync(TestContext.CancellationToken).GetAsyncEnumerator(TestContext.CancellationToken);
             replyReaders.Add(thirdReplyReader);
@@ -1039,13 +1045,11 @@ internal sealed class QuePaxaSocketClusterTests
         }
 
         //A gate taken proves its connection carries no call, because an endpoint releases the gate only once
-        //its MoveNextAsync has completed.
-        for(int index = 0; index < gates.Count; index++)
+        //its MoveNextAsync has completed. The wait carries no token, because a cancelled test still owes its
+        //transport the disposal below and the cancelled reads are what end the wait.
+        foreach(SemaphoreSlim gate in gates)
         {
-            if(!await gates[index].WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false))
-            {
-                throw new TimeoutException($"Connection {index}'s gate still carried a call at teardown, so its reply enumerator cannot be disposed.");
-            }
+            await gate.WaitAsync().ConfigureAwait(false);
         }
 
         foreach(IAsyncEnumerator<TReply> enumerator in enumerators)

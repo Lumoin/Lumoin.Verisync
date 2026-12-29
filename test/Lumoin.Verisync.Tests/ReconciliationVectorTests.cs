@@ -36,6 +36,19 @@ internal sealed class ReconciliationVectorTests
     private static ReconciliationContract StructuralContract { get; } =
         new(ReconciliationItemDomain.Structural, 8, 8, ReconciliationContract.WellKnownChecksumKeyLow, ReconciliationContract.WellKnownChecksumKeyHigh);
 
+    /// <summary>The test context supplying cancellation.</summary>
+    public TestContext TestContext { get; set; } = null!;
+
+
+    /// <summary>
+    /// The vectors of this class are those of symbol format 1, and a change to a vector comes with a new number.
+    /// </summary>
+    [TestMethod]
+    public void TheVectorsAreThoseOfSymbolFormatOne()
+    {
+        Assert.AreEqual(1, ReconciliationContract.SymbolFormat, "The vectors of this class are those of symbol format 1; a change to a vector comes with a new number.");
+    }
+
 
     [TestMethod]
     public void SipHashMatchesOfficialVectors()
@@ -131,6 +144,30 @@ internal sealed class ReconciliationVectorTests
         {
             AssertSymbol(expected[n].Sum, expected[n].Checksum, encoder.SymbolAt(n));
         }
+
+        //A run copied into lent memory is each symbol's sum and then its checksum, from either encoder.
+        using ReconciliationSnapshotEncoder snapshotEncoder = new(
+            StructuralContract,
+            (visit, _) =>
+            {
+                visit(W3);
+                visit(A2);
+                visit(A3);
+            },
+            BaseMemoryPool.Shared,
+            cellCapacityHint: 0);
+        snapshotEncoder.Produce(expected.Length, TestContext.CancellationToken);
+        foreach((int start, int count) in new[] { (0, expected.Length), (0, 1), (2, 4), (expected.Length - 1, 1) })
+        {
+            string expectedRun = string.Concat(expected.Skip(start).Take(count).Select(symbol => symbol.Sum + symbol.Checksum));
+            byte[] run = new byte[count * StructuralContract.SymbolWidth];
+            encoder.CopySymbolsTo(start, count, run);
+            Assert.AreEqual(expectedRun, Convert.ToHexString(run));
+
+            Array.Clear(run);
+            snapshotEncoder.CopySymbolsTo(start, count, run);
+            Assert.AreEqual(expectedRun, Convert.ToHexString(run));
+        }
     }
 
 
@@ -159,7 +196,7 @@ internal sealed class ReconciliationVectorTests
             ("0000000000000000", "0000000000000000")
         ];
 
-        using ReconciliationDecoder decoder = new(StructuralContract, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+        using ReconciliationDecoder decoder = new(StructuralContract, ReconciliationTestLimits.MaxAbsorbedSymbols, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
         for(int n = 0; n < expected.Length; n++)
         {
             ReconciliationSymbol difference = left.ProduceNext().Combine(right.ProduceNext());
@@ -203,7 +240,7 @@ internal sealed class ReconciliationVectorTests
         Assert.IsFalse(cellZero.IsNeutral);
         Assert.AreSequenceEqual(W3, cellZero.Sum.ToArray());
 
-        using ReconciliationDecoder decoder = new(StructuralContract, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+        using ReconciliationDecoder decoder = new(StructuralContract, ReconciliationTestLimits.MaxAbsorbedSymbols, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
         decoder.Absorb(cellZero);
 
         Assert.IsEmpty(decoder.DecodedItems);
@@ -242,7 +279,7 @@ internal sealed class ReconciliationVectorTests
         left.Add(W2);
         using ReconciliationEncoder right = new(ReconciliationContract.ContentHashDefault, ReconciliationInjectivityEnforcement.None, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
 
-        using ReconciliationDecoder decoder = new(ReconciliationContract.ContentHashDefault, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+        using ReconciliationDecoder decoder = new(ReconciliationContract.ContentHashDefault, ReconciliationTestLimits.MaxAbsorbedSymbols, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
 
         //Symbol 0: W1 XOR W2, a degree-two mix; neither decodes yet.
         decoder.Absorb(left.ProduceNext().Combine(right.ProduceNext()));

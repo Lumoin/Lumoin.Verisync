@@ -75,14 +75,12 @@ internal static class QuorumDistance
         for(int site = 0; site < replicaCount; site++)
         {
             long fast = QuorumRoundTrip(topology, site, fastQuorum);
-            long shipped = QuorumRoundTrip(topology, site, replicaCount);
             long majorityRoundTrip = QuorumRoundTrip(topology, site, majority);
 
             costs.Add(new ComputedSiteCost(
                 site,
                 topology.SiteRegions[site],
                 fast,
-                shipped,
                 majorityRoundTrip,
                 2 * majorityRoundTrip,
                 majorityRoundTrip,

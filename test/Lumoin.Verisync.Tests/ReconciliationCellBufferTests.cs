@@ -56,6 +56,101 @@ internal sealed class ReconciliationCellBufferTests
     }
 
 
+    /// <summary>Construction without a pool is refused by name.</summary>
+    [TestMethod]
+    public void ConstructionRejectsANullPool()
+    {
+        ArgumentNullException refused = Assert.ThrowsExactly<ArgumentNullException>(() => new ReconciliationCellBuffer(8, 8, null!));
+
+        Assert.AreEqual("pool", refused.ParamName);
+    }
+
+
+    /// <summary>One byte is the least width of a sum and of a checksum.</summary>
+    [TestMethod]
+    public void ConstructionAcceptsTheNarrowestWidths()
+    {
+        using ReconciliationCellBuffer buffer = new(1, 1, BaseMemoryPool.Shared);
+
+        Assert.AreEqual(1, buffer.SumWidth);
+        Assert.AreEqual(1, buffer.ChecksumWidth);
+    }
+
+
+    /// <summary>A negative capacity hint is refused by name.</summary>
+    [TestMethod]
+    public void ConstructionRejectsANegativeHint()
+    {
+        ArgumentOutOfRangeException refused = Assert.ThrowsExactly<ArgumentOutOfRangeException>(
+            () => new ReconciliationCellBuffer(8, 8, BaseMemoryPool.Shared, cellCapacityHint: -1));
+
+        Assert.AreEqual("cellCapacityHint", refused.ParamName);
+    }
+
+
+    /// <summary>
+    /// A hint whose checksum backing alone passes the largest array is refused by name before anything is rented.
+    /// </summary>
+    [TestMethod]
+    public void ConstructionRejectsAHintWhoseChecksumBackingAloneWouldOverflow()
+    {
+        //The hint rounds up to 2^28 cells: the sums take 2^28 bytes and the checksums 2^31.
+        using RefusingRentMemoryPool pool = new(BaseMemoryPool.Shared, refusedRent: 1);
+
+        ArgumentOutOfRangeException refused = Assert.ThrowsExactly<ArgumentOutOfRangeException>(
+            () => new ReconciliationCellBuffer(1, 8, pool, (1 << 27) + 1));
+
+        Assert.AreEqual("cellCapacityHint", refused.ParamName);
+        Assert.AreEqual(0, pool.RefusedRents);
+    }
+
+
+    /// <summary>A refused second rental during growth returns the first, and the cells in hand stay.</summary>
+    [TestMethod]
+    public void ARefusedSecondRentOnGrowthReturnsTheFirst()
+    {
+        using RefusingRentMemoryPool pool = new(BaseMemoryPool.Shared, refusedRent: 4);
+        using ReconciliationCellBuffer buffer = new(8, 8, pool);
+        for(int index = 0; index < 4; index++)
+        {
+            _ = buffer.Append();
+        }
+
+        Assert.ThrowsExactly<InvalidOperationException>(() => buffer.Append());
+
+        Assert.AreEqual(3, pool.Rented);
+        Assert.AreEqual(1, pool.Returned);
+        Assert.AreEqual(4, buffer.Count);
+    }
+
+
+    /// <summary>A cell appended by growth is zero in both fields, whatever the grown rentals held.</summary>
+    [TestMethod]
+    public void ACellAppendedByGrowthIsZeroOverADirtySegment()
+    {
+        using DirtyMemoryPool pool = new();
+        using ReconciliationCellBuffer buffer = new(8, 4, pool);
+        for(int index = 0; index < 5; index++)
+        {
+            _ = buffer.Append();
+        }
+
+        Assert.AreSequenceEqual(new byte[8], buffer.SumAt(4).ToArray());
+        Assert.AreSequenceEqual(new byte[4], buffer.ChecksumAt(4).ToArray());
+    }
+
+
+    /// <summary>A disposed buffer refuses a copy of no symbols.</summary>
+    [TestMethod]
+    public void ADisposedBufferCopiesNothingEvenForAnEmptyRange()
+    {
+        ReconciliationCellBuffer buffer = new(8, 4, BaseMemoryPool.Shared);
+        buffer.Dispose();
+
+        Assert.ThrowsExactly<ObjectDisposedException>(() => buffer.CopySymbolsTo(0, 0, []));
+    }
+
+
     [TestMethod]
     public void AppendReturnsConsecutiveIndicesAndYieldsZeroedCells()
     {

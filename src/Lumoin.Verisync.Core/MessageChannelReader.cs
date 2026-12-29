@@ -23,8 +23,9 @@ namespace Lumoin.Verisync.Core;
 /// yielded until that buffer is exhausted, so the stop takes effect at the next read from the pipe; a consumer
 /// that must not observe further messages stops consuming rather than relying on the cancel. A pipe that ends
 /// part-way through a frame is a protocol
-/// violation and throws, as is a frame whose declared length exceeds the configured maximum — the length
-/// prefix is attacker-controlled on an untrusted transport, so it is never trusted beyond that bound.
+/// violation and throws <see cref="PeerProtocolException"/>, as is a frame whose declared length exceeds the
+/// configured maximum — the length prefix is attacker-controlled on an untrusted transport, so it is never
+/// trusted beyond that bound.
 /// </para>
 /// <para>
 /// With a <see cref="FramePadding"/> policy, the outer prefix declares a padded bucket length and the frame
@@ -76,7 +77,7 @@ public sealed class MessageChannelReader<TMessage>
     /// in hand are yielded until that buffer is exhausted, so the stop takes effect at the next read from the
     /// pipe.
     /// </remarks>
-    /// <exception cref="InvalidOperationException">Thrown if the channel ends part-way through a frame, or a frame declares a payload longer than the configured maximum.</exception>
+    /// <exception cref="PeerProtocolException">Thrown if the channel ends part-way through a frame, a frame declares a payload longer than the configured maximum, or a padded frame's inner length does not fit the frame; <see cref="PeerProtocolException.Violation"/> names which.</exception>
     public async IAsyncEnumerable<TMessage> ReadAllAsync([EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         //Completion runs even when the deserializer or a protocol violation throws, so the writer side
@@ -106,7 +107,7 @@ public sealed class MessageChannelReader<TMessage>
                 {
                     if(!buffer.IsEmpty)
                     {
-                        throw new InvalidOperationException("The channel ended part-way through a frame.");
+                        throw new PeerProtocolException(PeerProtocolViolation.TornFrame, "The channel ended part-way through a frame.");
                     }
 
                     break;

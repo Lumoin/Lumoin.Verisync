@@ -1,3 +1,4 @@
+using Lumoin.Base;
 using Lumoin.Verisync.Core;
 using Lumoin.Verisync.Json;
 using System.Buffers;
@@ -62,15 +63,15 @@ internal sealed class SocketClusterTests
                 ConsensusNode<string> node = new();
                 NetworkStream serverStream = servers[i].GetStream();
                 MessageChannelReader<ConsensusRequest<string>> requests = new(PipeReader.Create(serverStream), requestDeserialize);
-                MessageChannelWriter<ConsensusReply<string>> replies = new(PipeWriter.Create(serverStream, new StreamPipeWriterOptions(leaveOpen: true)), replySerialize);
-                nodeTasks.Add(node.RunAsync(requests.ReadAllAsync(TestContext.CancellationToken), (reply, token) => replies.WriteAsync(reply, token), cancellationToken: TestContext.CancellationToken));
+                MessageChannelWriter<ConsensusReply<string>> replies = new(PipeWriter.Create(serverStream, new StreamPipeWriterOptions(leaveOpen: true)), replySerialize, BaseMemoryPool.Shared);
+                nodeTasks.Add(node.RunAsync(requests.ReadAllAsync(TestContext.CancellationToken), async (reply, token) => await replies.WriteAsync(reply, token).ConfigureAwait(false), EphemeralPersistence.Acceptor<string>(), TestContext.CancellationToken));
             }
 
             var endpoints = new ConsensusEndpointDelegate<string>[count];
             for(int i = 0; i < count; i++)
             {
                 NetworkStream clientStream = clients[i].GetStream();
-                MessageChannelWriter<ConsensusRequest<string>> requestWriter = new(PipeWriter.Create(clientStream, new StreamPipeWriterOptions(leaveOpen: true)), requestSerialize);
+                MessageChannelWriter<ConsensusRequest<string>> requestWriter = new(PipeWriter.Create(clientStream, new StreamPipeWriterOptions(leaveOpen: true)), requestSerialize, BaseMemoryPool.Shared);
                 MessageChannelReader<ConsensusReply<string>> replyReader = new(PipeReader.Create(clientStream), replyDeserialize);
                 IAsyncEnumerator<ConsensusReply<string>> replies = replyReader.ReadAllAsync(TestContext.CancellationToken).GetAsyncEnumerator(TestContext.CancellationToken);
                 replyEnumerators.Add(replies);
@@ -174,7 +175,7 @@ internal sealed class SocketClusterTests
                 ConsensusNode<string> node = new();
                 NetworkStream serverStream = servers[i].GetStream();
                 MessageChannelReader<ConsensusRequest<string>> requests = new(PipeReader.Create(serverStream), requestDeserialize);
-                MessageChannelWriter<ConsensusReply<string>> replies = new(PipeWriter.Create(serverStream, new StreamPipeWriterOptions(leaveOpen: true)), replySerialize);
+                MessageChannelWriter<ConsensusReply<string>> replies = new(PipeWriter.Create(serverStream, new StreamPipeWriterOptions(leaveOpen: true)), replySerialize, BaseMemoryPool.Shared);
 
                 //The hook records each acceptor state before its reply is sent: a stand-in for the fsync a
                 //durable host would do. RunAsync only invokes it when the acceptor is not already durable.
@@ -186,14 +187,14 @@ internal sealed class SocketClusterTests
                     return ValueTask.CompletedTask;
                 };
 
-                nodeTasks.Add(node.RunAsync(requests.ReadAllAsync(TestContext.CancellationToken), (reply, token) => replies.WriteAsync(reply, token), persist, TestContext.CancellationToken));
+                nodeTasks.Add(node.RunAsync(requests.ReadAllAsync(TestContext.CancellationToken), async (reply, token) => await replies.WriteAsync(reply, token).ConfigureAwait(false), persist, TestContext.CancellationToken));
             }
 
             var endpoints = new ConsensusEndpointDelegate<string>[count];
             for(int i = 0; i < count; i++)
             {
                 NetworkStream clientStream = clients[i].GetStream();
-                MessageChannelWriter<ConsensusRequest<string>> requestWriter = new(PipeWriter.Create(clientStream, new StreamPipeWriterOptions(leaveOpen: true)), requestSerialize);
+                MessageChannelWriter<ConsensusRequest<string>> requestWriter = new(PipeWriter.Create(clientStream, new StreamPipeWriterOptions(leaveOpen: true)), requestSerialize, BaseMemoryPool.Shared);
                 MessageChannelReader<ConsensusReply<string>> replyReader = new(PipeReader.Create(clientStream), replyDeserialize);
                 IAsyncEnumerator<ConsensusReply<string>> replies = replyReader.ReadAllAsync(TestContext.CancellationToken).GetAsyncEnumerator(TestContext.CancellationToken);
                 replyEnumerators.Add(replies);
@@ -285,11 +286,11 @@ internal sealed class SocketClusterTests
             ConsensusNode<string> node = new();
             NetworkStream serverStream = server.GetStream();
             MessageChannelReader<ConsensusRequest<string>> serverRequests = new(PipeReader.Create(serverStream), requestDeserialize, padding: padding);
-            MessageChannelWriter<ConsensusReply<string>> serverReplies = new(PipeWriter.Create(serverStream, new StreamPipeWriterOptions(leaveOpen: true)), replySerialize, padding: padding);
-            Task nodeTask = node.RunAsync(serverRequests.ReadAllAsync(TestContext.CancellationToken), (reply, token) => serverReplies.WriteAsync(reply, token), cancellationToken: TestContext.CancellationToken);
+            MessageChannelWriter<ConsensusReply<string>> serverReplies = new(PipeWriter.Create(serverStream, new StreamPipeWriterOptions(leaveOpen: true)), replySerialize, BaseMemoryPool.Shared, padding: padding);
+            Task nodeTask = node.RunAsync(serverRequests.ReadAllAsync(TestContext.CancellationToken), async (reply, token) => await serverReplies.WriteAsync(reply, token).ConfigureAwait(false), EphemeralPersistence.Acceptor<string>(), TestContext.CancellationToken);
 
             NetworkStream clientStream = client.GetStream();
-            MessageChannelWriter<ConsensusRequest<string>> requestWriter = new(PipeWriter.Create(clientStream, new StreamPipeWriterOptions(leaveOpen: true)), requestSerialize, padding: padding);
+            MessageChannelWriter<ConsensusRequest<string>> requestWriter = new(PipeWriter.Create(clientStream, new StreamPipeWriterOptions(leaveOpen: true)), requestSerialize, BaseMemoryPool.Shared, padding: padding);
             MessageChannelReader<ConsensusReply<string>> replyReader = new(PipeReader.Create(clientStream), replyDeserialize, padding: padding);
             replyEnumerator = replyReader.ReadAllAsync(TestContext.CancellationToken).GetAsyncEnumerator(TestContext.CancellationToken);
             IAsyncEnumerator<ConsensusReply<string>> replies = replyEnumerator;
@@ -353,7 +354,7 @@ internal sealed class SocketClusterTests
             server = await acceptTask.ConfigureAwait(false);
 
             NetworkStream clientStream = client.GetStream();
-            MessageChannelWriter<string> writer = new(PipeWriter.Create(clientStream, new StreamPipeWriterOptions(leaveOpen: true)), serialize, padding: padding);
+            MessageChannelWriter<string> writer = new(PipeWriter.Create(clientStream, new StreamPipeWriterOptions(leaveOpen: true)), serialize, BaseMemoryPool.Shared, padding: padding);
             foreach(string message in messages)
             {
                 await writer.WriteAsync(message, TestContext.CancellationToken).ConfigureAwait(false);
@@ -429,9 +430,9 @@ internal sealed class SocketClusterTests
             QuePaxaMessageJson.CreateVersionedReplyDeserializer(QuePaxaMessageJson.CreateVersionedValueReader<string>(element => element.GetString()!));
 
         ReplicaId second = VersionedReplica(2);
-        QuePaxaVersionedNode<string> host = new(VersionedMembership, Membership.Member(second), new VersionedValue<string>(new RegisterVersion(4UL), second, VersionedMembership, "committed"));
+        QuePaxaVersionedNode<string> host = new(VersionedMembership, Membership.Member(second), new VersionedValue<string>(new RegisterVersion(4UL), second, ProposerEpoch.First, 0, VersionedMembership, "committed"));
         QuePaxaVersionedRunner<string> runner = new(host);
-        Task run = runner.RunAsync(cancellationToken: TestContext.CancellationToken);
+        Task run = runner.RunAsync(EphemeralPersistence.VersionedNode<string>(), LoopEnds.Ignored, TestContext.CancellationToken);
 
         TcpListener listener = new(IPAddress.Loopback, 0);
         listener.Start();
@@ -447,7 +448,7 @@ internal sealed class SocketClusterTests
             //the opaque reduction the runner documents, since the decline names the live version in prose.
             NetworkStream serverStream = server.GetStream();
             MessageChannelReader<CorrelatedFrame> serverRequests = new(PipeReader.Create(serverStream), ReadFrame);
-            MessageChannelWriter<CorrelatedFrame> serverResponses = new(PipeWriter.Create(serverStream, new StreamPipeWriterOptions(leaveOpen: true)), WriteFrame);
+            MessageChannelWriter<CorrelatedFrame> serverResponses = new(PipeWriter.Create(serverStream, new StreamPipeWriterOptions(leaveOpen: true)), WriteFrame, BaseMemoryPool.Shared);
             Task serving = Task.Run(async () =>
             {
                 await foreach(CorrelatedFrame frame in serverRequests.ReadAllAsync(TestContext.CancellationToken).ConfigureAwait(false))
@@ -471,7 +472,7 @@ internal sealed class SocketClusterTests
             }, TestContext.CancellationToken);
 
             NetworkStream clientStream = client.GetStream();
-            MessageChannelWriter<CorrelatedFrame> clientRequests = new(PipeWriter.Create(clientStream, new StreamPipeWriterOptions(leaveOpen: true)), WriteFrame);
+            MessageChannelWriter<CorrelatedFrame> clientRequests = new(PipeWriter.Create(clientStream, new StreamPipeWriterOptions(leaveOpen: true)), WriteFrame, BaseMemoryPool.Shared);
             MessageChannelReader<CorrelatedFrame> clientResponses = new(PipeReader.Create(clientStream), ReadFrame);
             IAsyncEnumerator<CorrelatedFrame> responses = clientResponses.ReadAllAsync(TestContext.CancellationToken).GetAsyncEnumerator(TestContext.CancellationToken);
             try
@@ -506,7 +507,7 @@ internal sealed class SocketClusterTests
                 Assert.AreEqual(new RegisterVersion(5UL), reply.Version);
 
                 client.Client.Shutdown(SocketShutdown.Send);
-                await serving.WaitAsync(TimeSpan.FromSeconds(10), TestContext.CancellationToken).ConfigureAwait(false);
+                await serving.WaitAsync(TestContext.CancellationToken).ConfigureAwait(false);
             }
             finally
             {
@@ -518,8 +519,8 @@ internal sealed class SocketClusterTests
             listener.Dispose();
         }
 
-        runner.Complete();
-        await run.WaitAsync(TimeSpan.FromSeconds(10), TestContext.CancellationToken).ConfigureAwait(false);
+        RunEnds.Complete(runner, TestContext.CancellationToken);
+        await run.WaitAsync(TestContext.CancellationToken).ConfigureAwait(false);
     }
 
 
@@ -561,7 +562,7 @@ internal sealed class SocketClusterTests
     private static VersionedRecordRequest<VersionedValue<string>> VersionedSocketRequest(ulong version, ReplicaId owner)
     {
         RegisterVersion at = new(version);
-        VersionedValue<string> record = new(at, owner, VersionedMembership, "value");
+        VersionedValue<string> record = new(at, owner, ProposerEpoch.First, 0, VersionedMembership, "value");
         PrioritizedProposal<VersionedValue<string>> proposal = new(new ProposalKey(ProposalPriority.Lowest, ProposerLane.For(owner)), record);
 
         return new VersionedRecordRequest<VersionedValue<string>>(at, new RecordRequest<VersionedValue<string>>(RecorderStep.RoundOnePhaseZero, proposal));

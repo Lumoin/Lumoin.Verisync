@@ -96,7 +96,7 @@ internal sealed class QuePaxaVersionedRegisterSocketTests
                 Assert.IsTrue(outcome.TookFastPath, $"Version {version} did not take the fast path, so the rotation lost the leader its reserved claim.");
 
                 //Without dissemination the hosts stay on the version just decided and decline the next one.
-                await cluster.LearnAllAsync(new VersionedValue<string>(outcome.Version, outcome.Writer!.Value, Configuration, outcome.Value!), TestContext.CancellationToken).ConfigureAwait(false);
+                await cluster.LearnAllAsync(new VersionedValue<string>(outcome.Version, outcome.Writer!.Value, outcome.Record!.WriterEpoch, outcome.Record!.WriterLane, Configuration, outcome.Value!), TestContext.CancellationToken).ConfigureAwait(false);
             }
 
             Assert.AreEqual(new RegisterVersion(3UL), register.Committed!.Version);
@@ -112,6 +112,72 @@ internal sealed class QuePaxaVersionedRegisterSocketTests
             int answered = cluster.Served.Count(served => served > 0);
 
             Assert.IsGreaterThanOrEqualTo(cluster.Genesis.Quorum, answered, $"Only {answered} of {cluster.HostCount} hosts served anything across three committed versions, which is below the quorum those versions committed on.");
+        }
+        finally
+        {
+            await cluster.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+
+    /// <summary>
+    /// A register rebuilt under a new epoch writes over the wire at the version its predecessor left a reserved
+    /// proposal at, and the cluster agrees on one record there. Its epoch crosses the wire in the proposal's
+    /// owner and in the record, which is what gives it the next version's fast path.
+    /// </summary>
+    /// <remarks>
+    /// The epoch is above two to the fifty-third, so a codec that rounded it would name another register. Which
+    /// hosts each write reaches is chosen by partition, so the schedule does not depend on arrival order.
+    /// </remarks>
+    [TestMethod]
+    public async Task ARestartedRegisterUnderANewEpochAgreesWithTheClusterOverSockets()
+    {
+        ProposerEpoch epoch = new(ulong.MaxValue - 1);
+        SocketVersionedQuePaxaCluster<string> cluster = await ConnectAsync(Schedule()).ConfigureAwait(false);
+        try
+        {
+            cluster.Partition(1);
+            cluster.Partition(2);
+
+            QuePaxaVersionedRegister<string> stopped = Register(cluster, First);
+            QuePaxaWriteOutcome<string> abandoned = await stopped.TryWriteAsync("x", TestContext.CancellationToken).ConfigureAwait(false);
+
+            Assert.AreEqual(QuePaxaWriteStatus.Undecided, abandoned.Status);
+
+            cluster.Heal(1);
+            cluster.Heal(2);
+            cluster.Partition(0);
+
+            QuePaxaVersionedRegister<string> restarted = Register(cluster, First, epoch: epoch);
+            QuePaxaWriteOutcome<string> rewritten = await restarted.TryWriteAsync("y", TestContext.CancellationToken).ConfigureAwait(false);
+
+            Assert.AreEqual(QuePaxaWriteStatus.Committed, rewritten.Status);
+            Assert.IsFalse(rewritten.TookFastPath, "The restarted register led the instance its predecessor proposed at.");
+
+            cluster.Heal(0);
+            cluster.Partition(2);
+
+            QuePaxaVersionedRegister<string> third = Register(cluster, Second, baseDelay: TimeSpan.Zero);
+            QuePaxaWriteOutcome<string> observed = await third.TryWriteAsync("z", TestContext.CancellationToken).ConfigureAwait(false);
+
+            Assert.AreEqual(rewritten.Record, observed.Record, "Version one has two decided records.");
+            Assert.AreEqual(epoch, observed.Record!.WriterEpoch);
+
+            cluster.Heal(2);
+            await cluster.LearnAllAsync(rewritten.Record!, TestContext.CancellationToken).ConfigureAwait(false);
+
+            QuePaxaWriteOutcome<string> led = await restarted.TryWriteAsync("w", TestContext.CancellationToken).ConfigureAwait(false);
+
+            Assert.AreEqual(QuePaxaWriteStatus.Committed, led.Status);
+            Assert.IsTrue(led.TookFastPath, "The restarted register's epoch did not reach the hosts as the next version's leader.");
+
+            await cluster.DrainAsync(TestContext.CancellationToken).ConfigureAwait(false);
+
+            //The floor is the membership's quorum and not every host, because a proposer acts on the first quorum
+            //to answer and may abandon a frame that never crosses.
+            int answered = cluster.Answered.Where(entry => entry.Version == led.Version).Select(entry => entry.Member).Distinct().Count();
+
+            Assert.IsGreaterThanOrEqualTo(cluster.Genesis.Quorum, answered, $"Only {answered} hosts answered at the version the restarted register led.");
         }
         finally
         {
@@ -277,13 +343,16 @@ internal sealed class QuePaxaVersionedRegisterSocketTests
         SocketVersionedQuePaxaCluster<string> cluster = await ConnectAsync(Schedule()).ConfigureAwait(false);
         try
         {
-            QuePaxaVersionedRegister<string> other = Register(cluster, Second);
+            FakeTimeProvider clock = new();
+            QuePaxaVersionedRegister<string> other = Register(cluster, Second, clock);
 
             //The retry has nowhere to go until the version that beat it has reached the hosts.
             QuePaxaVersionedRegister<string> register = Register(cluster, First, publish: async (committed, _, token) =>
                 await cluster.LearnAllAsync(committed, token).ConfigureAwait(false));
 
-            QuePaxaWriteOutcome<string> theirs = await other.TryWriteAsync("theirs", TestContext.CancellationToken).ConfigureAwait(false);
+            Task<QuePaxaWriteOutcome<string>> delayed = other.TryWriteAsync("theirs", TestContext.CancellationToken);
+            clock.Advance(BaseDelay);
+            QuePaxaWriteOutcome<string> theirs = await delayed.ConfigureAwait(false);
 
             Assert.AreEqual(QuePaxaWriteStatus.Committed, theirs.Status);
 
@@ -318,10 +387,13 @@ internal sealed class QuePaxaVersionedRegisterSocketTests
         SocketVersionedQuePaxaCluster<string> cluster = await ConnectAsync(Schedule()).ConfigureAwait(false);
         try
         {
-            QuePaxaVersionedRegister<string> other = Register(cluster, Second);
+            FakeTimeProvider clock = new();
+            QuePaxaVersionedRegister<string> other = Register(cluster, Second, clock);
             QuePaxaVersionedRegister<string> register = Register(cluster, First);
 
-            _ = await other.TryWriteAsync("theirs", TestContext.CancellationToken).ConfigureAwait(false);
+            Task<QuePaxaWriteOutcome<string>> delayed = other.TryWriteAsync("theirs", TestContext.CancellationToken);
+            clock.Advance(BaseDelay);
+            _ = await delayed.ConfigureAwait(false);
 
             QuePaxaWriteOutcome<string> outcome = await register.TryWriteAsync("mine", TestContext.CancellationToken).ConfigureAwait(false);
 
@@ -481,8 +553,13 @@ internal sealed class QuePaxaVersionedRegisterSocketTests
 
 
     /// <summary>
-    /// This pins the liveness cost that the single-live-instance rule pays for its safety.
+    /// This pins the liveness cost that the single-live-instance rule pays for its safety, and that two calls
+    /// proposing one value at one version are told apart by the lane their records carry across the wire.
     /// </summary>
+    /// <remarks>
+    /// The third host never learns the first version and declines the second, so the last write's quorum is the
+    /// other two hosts, and the first of them holds the starved call's proposal.
+    /// </remarks>
     [TestMethod]
     public async Task AWriteReachesAQuorumOnlyWhereThePreviousVersionHasBeenDisseminatedOverSockets()
     {
@@ -495,7 +572,7 @@ internal sealed class QuePaxaVersionedRegisterSocketTests
 
             Assert.AreEqual(QuePaxaWriteStatus.Committed, first.Status);
 
-            VersionedValue<string> committed = new(first.Version, first.Writer!.Value, Configuration, first.Value!);
+            VersionedValue<string> committed = new(first.Version, first.Writer!.Value, first.Record!.WriterEpoch, first.Record!.WriterLane, Configuration, first.Value!);
 
             //One host learns, which leaves the quorum one short: two of three must serve.
             _ = await cluster.LearnAtAsync(0, committed, TestContext.CancellationToken).ConfigureAwait(false);
@@ -508,11 +585,20 @@ internal sealed class QuePaxaVersionedRegisterSocketTests
             //added server side before the write returned and this observation needs no drain.
             Assert.IsNotEmpty(cluster.Declined);
 
+            VersionedValue<string> left = starved.Proposed.Single();
+
+            Assert.AreEqual("b", left.Value);
+            Assert.AreEqual(0, left.WriterLane);
+
             _ = await cluster.LearnAtAsync(1, committed, TestContext.CancellationToken).ConfigureAwait(false);
 
             QuePaxaWriteOutcome<string> served = await register.TryWriteAsync("b", TestContext.CancellationToken).ConfigureAwait(false);
 
-            Assert.AreEqual(QuePaxaWriteStatus.Committed, served.Status);
+            //The record decided is the starved call's, which came back over the wire with its lane. The later call
+            //proposed the same value on the next lane, so it reports the decision as another attempt's.
+            Assert.AreEqual(QuePaxaWriteStatus.Superseded, served.Status);
+            Assert.AreEqual(left, served.Record);
+            Assert.AreEqual("b", served.Value);
             Assert.AreEqual(new RegisterVersion(2UL), served.Version);
         }
         finally
@@ -558,12 +644,13 @@ internal sealed class QuePaxaVersionedRegisterSocketTests
         SocketVersionedQuePaxaCluster<string> cluster = await ConnectAsync(Schedule()).ConfigureAwait(false);
         try
         {
-            VersionedValue<string> committed = new(new RegisterVersion(7UL), Second, Configuration, "learned");
+            VersionedValue<string> committed = new(new RegisterVersion(7UL), Second, ProposerEpoch.First, 0, Configuration, "learned");
             _ = await cluster.LearnAtAsync(2, committed, TestContext.CancellationToken).ConfigureAwait(false);
 
             QuePaxaVersionedRegister<string> register = new(
                 cluster.Genesis,
                 First,
+                ProposerEpoch.First,
                 BaseDelay,
                 cluster.Resolve,
                 ProposalPriority.Cryptographic,
@@ -769,7 +856,7 @@ internal sealed class QuePaxaVersionedRegisterSocketTests
 
             //The other half of the asymmetry, and the reason the reading above is taken over an ordinary
             //record: a record that installs a membership is written even where the sender required nothing.
-            VersionedValue<string> installing = new(record.Version.Next(), First, cluster.Genesis.With(Membership.Member(Fourth)), "b");
+            VersionedValue<string> installing = new(record.Version.Next(), First, ProposerEpoch.First, 0, cluster.Genesis.With(Membership.Member(Fourth)), "b");
             int writtenBeforeTheInstall = receiving.States.Count;
 
             Assert.IsTrue(await cluster.LearnInMemoryAtAsync(2, installing, TestContext.CancellationToken).ConfigureAwait(false));
@@ -1044,11 +1131,13 @@ internal sealed class QuePaxaVersionedRegisterSocketTests
         TimeSpan? baseDelay = null,
         PublishCommittedRecordDelegate<string>? publish = null,
         ObserveMemberVersionDelegate? observeMember = null,
-        ResolveCommittedRecordReaderDelegate<string>? reader = null)
+        ResolveCommittedRecordReaderDelegate<string>? reader = null,
+        ProposerEpoch? epoch = null)
     {
         return new QuePaxaVersionedRegister<string>(
             cluster.Genesis,
             self,
+            epoch ?? ProposerEpoch.First,
             baseDelay ?? BaseDelay,
             cluster.Resolve,
             ProposalPriority.Cryptographic,
@@ -1126,11 +1215,21 @@ internal sealed class QuePaxaVersionedRegisterSocketTests
         {
             QuePaxaVersionedRegister<string> register = Register(cluster, writer, publish: cluster.PublishAsync, reader: cluster.ResolveReader);
 
-            RegisterOperation? first = await AppendOverSocketsAsync(register, firstLabel, cancellationToken).ConfigureAwait(false);
-            firstDone?.Invoke();
+            RegisterOperation? first;
+            try
+            {
+                first = await AppendOverSocketsAsync(register, firstLabel, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                //A writer whose first append failed still reports it done, so the other writers are released and
+                //the failure reaches the caller.
+                firstDone?.Invoke();
+            }
+
             if(betweenAppends is not null)
             {
-                await betweenAppends.ConfigureAwait(false);
+                await betweenAppends.WaitAsync(cancellationToken).ConfigureAwait(false);
             }
 
             RegisterOperation? second = await AppendOverSocketsAsync(register, secondLabel, cancellationToken).ConfigureAwait(false);

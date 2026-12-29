@@ -102,7 +102,7 @@ public sealed class ItemStreamChannelReader<TItem>
     /// effect at the next read from the pipe.
     /// </remarks>
     /// <exception cref="ArgumentNullException">Thrown if <paramref name="handleItem"/> is <see langword="null"/>.</exception>
-    /// <exception cref="InvalidOperationException">Thrown if the channel ends part-way through a frame, a frame declares more items than its bytes can hold, or a frame carries bytes beyond its declared items.</exception>
+    /// <exception cref="PeerProtocolException">Thrown if the channel ends part-way through a frame, a frame declares a payload longer than the configured maximum, a padded frame's inner length does not fit the frame, or a frame is shorter than its item count, declares more items than its bytes can hold, or carries bytes beyond its declared items; <see cref="PeerProtocolException.Violation"/> names which.</exception>
     public async ValueTask ReadAllAsync(ItemHandlerDelegate<TItem> handleItem, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(handleItem);
@@ -134,7 +134,7 @@ public sealed class ItemStreamChannelReader<TItem>
                 {
                     if(!buffer.IsEmpty)
                     {
-                        throw new InvalidOperationException("The channel ended part-way through a frame.");
+                        throw new PeerProtocolException(PeerProtocolViolation.TornFrame, "The channel ended part-way through a frame.");
                     }
 
                     break;
@@ -164,7 +164,7 @@ public sealed class ItemStreamChannelReader<TItem>
         Span<byte> countBytes = stackalloc byte[FrameReader.FrameHeaderLength];
         if(!reader.TryCopyTo(countBytes))
         {
-            throw new InvalidOperationException("An item-stream frame is shorter than its four-byte item count.");
+            throw new PeerProtocolException(PeerProtocolViolation.MalformedItemStreamFrame, "An item-stream frame is shorter than its four-byte item count.");
         }
 
         reader.Advance(FrameReader.FrameHeaderLength);
@@ -175,7 +175,7 @@ public sealed class ItemStreamChannelReader<TItem>
         //payload before allocating the collection.
         if((long)count * MinimumItemByteLength > reader.Remaining)
         {
-            throw new InvalidOperationException($"An item-stream frame declares {count} items, more than its {reader.Remaining} remaining bytes can hold; the peer is faulty, hostile, or speaking another protocol.");
+            throw new PeerProtocolException(PeerProtocolViolation.MalformedItemStreamFrame, $"An item-stream frame declares {count} items, more than its {reader.Remaining} remaining bytes can hold; the peer is faulty, hostile, or speaking another protocol.");
         }
 
         for(uint index = 0; index < count; index++)
@@ -197,7 +197,7 @@ public sealed class ItemStreamChannelReader<TItem>
         //they are rejected rather than silently ignored.
         if(reader.Remaining != 0)
         {
-            throw new InvalidOperationException("An item-stream frame carried bytes beyond its declared items; the peer is faulty, hostile, or speaking another protocol.");
+            throw new PeerProtocolException(PeerProtocolViolation.MalformedItemStreamFrame, "An item-stream frame carried bytes beyond its declared items; the peer is faulty, hostile, or speaking another protocol.");
         }
     }
 }

@@ -36,6 +36,11 @@ namespace Lumoin.Verisync.Core;
 /// a torn one is refused rather than restored.
 /// </para>
 /// <para>
+/// A store that hands back an older state it once acknowledged, such as a restored backup or a write the
+/// store reported durable and lost, is indistinguishable to the library from a healthy store, and the
+/// protocol's safety rests on the host's store not doing that.
+/// </para>
+/// <para>
 /// A request that changes nothing still gets its reply, and once the state it found is durable it costs no
 /// fresh write. The recorder returns its own instance exactly when no field would have changed — a record
 /// below its step, or an identical same-step record — which is how the node knows the state it already
@@ -48,8 +53,8 @@ namespace Lumoin.Verisync.Core;
 /// reply escape. The exception then propagates out of <see cref="QuePaxaNode{TValue}.RunAsync"/>.
 /// </para>
 /// <para>
-/// The trivial no-durability implementation, <c>(recorder, cancellationToken) =&gt; ValueTask.CompletedTask</c>,
-/// reproduces the in-memory behavior and suits tests and ephemeral clusters that need not survive a restart.
+/// A host runs without durability by passing <see cref="EphemeralPersistence.Recorder{TValue}"/>. Nothing
+/// survives a restart then, which suits tests and clusters that need not survive one.
 /// </para>
 /// </remarks>
 public delegate ValueTask PersistRecorderDelegate<TValue>(QuePaxaRecorder<TValue> recorder, CancellationToken cancellationToken);

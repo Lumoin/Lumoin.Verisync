@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.Diagnostics;
 
 namespace Lumoin.Verisync.Core;
@@ -38,13 +39,14 @@ public sealed class Acceptor<TValue>
 
     /// <summary>
     /// Processes a prepare request for <paramref name="ballot"/>: promises it when it is higher than any
-    /// previously promised ballot, otherwise rejects it.
+    /// previously promised ballot, otherwise rejects it. An acceptor therefore promises each ballot at most
+    /// once. The zero ballot names no round and is rejected whatever the acceptor holds.
     /// </summary>
-    /// <param name="ballot">The proposing ballot.</param>
+    /// <param name="ballot">The proposing ballot, used by one change only as <see cref="Ballot"/> describes.</param>
     /// <returns>The acceptor after the request and the response to return to the proposer.</returns>
     public (Acceptor<TValue> Acceptor, PrepareResponse<TValue> Response) Prepare(Ballot ballot)
     {
-        if(Promise is null || ballot > Promise.Value)
+        if(!ballot.IsZero && (Promise is null || ballot > Promise.Value))
         {
             var promised = new Acceptor<TValue>(ballot, AcceptedBallot, AcceptedValue);
 
@@ -57,13 +59,34 @@ public sealed class Acceptor<TValue>
 
     /// <summary>
     /// Processes an accept request for <paramref name="ballot"/> and <paramref name="value"/>: accepts when
-    /// the ballot is at least the promised ballot, otherwise rejects it.
+    /// the ballot is at least the promised ballot and carries no value other than the one already accepted at
+    /// it, or when the pair is the one already accepted, and otherwise rejects it.
     /// </summary>
-    /// <param name="ballot">The proposing ballot.</param>
+    /// <param name="ballot">
+    /// The proposing ballot. It carries one value across all acceptors, restarts of its proposer included, as
+    /// <see cref="Ballot"/> describes.
+    /// </param>
     /// <param name="value">The value to accept.</param>
     /// <returns>The acceptor after the request and whether it accepted.</returns>
+    /// <remarks>
+    /// A different value at <see cref="AcceptedBallot"/> is rejected. A retransmission of the accepted pair
+    /// succeeds whatever ballot has been promised since, and leaves the acceptor as it is. The rule reads this
+    /// acceptor alone and cannot see a different value that another acceptor holds at the same ballot. The zero
+    /// ballot names no round and is rejected whatever the acceptor holds.
+    /// </remarks>
     public (Acceptor<TValue> Acceptor, bool Accepted) Accept(Ballot ballot, TValue value)
     {
+        if(ballot.IsZero)
+        {
+            return (this, false);
+        }
+
+        //The pair this acceptor holds is confirmed before the promise is read: confirming it adds no vote.
+        if(AcceptedBallot is { } standing && standing.Equals(ballot))
+        {
+            return (this, EqualityComparer<TValue>.Default.Equals(value, AcceptedValue));
+        }
+
         if(Promise is null || ballot >= Promise.Value)
         {
             var accepted = new Acceptor<TValue>(ballot, ballot, value);

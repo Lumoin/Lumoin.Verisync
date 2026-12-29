@@ -30,11 +30,7 @@ namespace Lumoin.Verisync.Tests;
 [TestClass]
 internal sealed class ReconciliationSocketTests
 {
-    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(30);
-
     private const int BatchSize = 4;
-
-    private const int StreamCap = 200;
 
     private static ReconciliationContract Contract { get; } = ReconciliationContract.ContentHashDefault;
 
@@ -120,11 +116,8 @@ internal sealed class ReconciliationSocketTests
         TcpClient? server = null;
         Task<OrSet<string>>? responder = null;
 
-        //The timeout -- not a fixed sleep -- bounds the deterministic choreography so a stalled side fails the
-        //test instead of hanging the run; the cancellation token is the synchronization boundary.
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        //No step sleeps; the test's token ends a choreography one side of which has stalled.
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         try
         {
@@ -142,18 +135,25 @@ internal sealed class ReconciliationSocketTests
             //Both readers leave the duplex stream open, so a read loop that ends never disposes the connection
             //under a peer that is still writing; the connection is closed once, in the finally, after both
             //sides have returned.
-            MessageChannelWriter<ReconciliationEnvelope<string>> aOut = new(PipeWriter.Create(clientStream, new StreamPipeWriterOptions(leaveOpen: true)), Serialize, padding: padding);
+            MessageChannelWriter<ReconciliationEnvelope<string>> aOut = new(PipeWriter.Create(clientStream, new StreamPipeWriterOptions(leaveOpen: true)), Serialize, BaseMemoryPool.Shared, padding: padding);
             MessageChannelReader<ReconciliationEnvelope<string>> aIn = new(PipeReader.Create(clientStream, new StreamPipeReaderOptions(leaveOpen: true)), Deserialize, padding: padding);
-            MessageChannelWriter<ReconciliationEnvelope<string>> bOut = new(PipeWriter.Create(serverStream, new StreamPipeWriterOptions(leaveOpen: true)), Serialize, padding: padding);
+            MessageChannelWriter<ReconciliationEnvelope<string>> bOut = new(PipeWriter.Create(serverStream, new StreamPipeWriterOptions(leaveOpen: true)), Serialize, BaseMemoryPool.Shared, padding: padding);
             MessageChannelReader<ReconciliationEnvelope<string>> bIn = new(PipeReader.Create(serverStream, new StreamPipeReaderOptions(leaveOpen: true)), Deserialize, padding: padding);
 
             Task<InitiatorResult> initiator = RunInitiatorAsync(sideA, aOut, aIn, cancellationToken);
-            responder = RunResponderAsync(sideB, bOut, bIn, cancellationToken);
+            int batches = ReconciliationPacing.BatchesToDecode(Contract, Project(sideA), Project(sideB), BatchSize);
+            responder = RunResponderAsync(sideB, bOut, bIn, batches, cancellationToken);
 
             //The initiator finishes its exchange first; only then is its send side half-closed. An end of
             //stream, unlike a reset, is ordered behind every frame already sent, so the close cannot destroy a
             //frame the responder has not yet read, and the responder writes into a live connection until it has
             //returned.
+            if(await Task.WhenAny(initiator, responder).ConfigureAwait(false) == responder)
+            {
+                //A responder that ends first sends nothing more, so the initiator's reader is given the end of stream.
+                server.Client.Shutdown(SocketShutdown.Send);
+            }
+
             InitiatorResult aResult = await initiator.ConfigureAwait(false);
             await aOut.CompleteAsync().ConfigureAwait(false);
             client.Client.Shutdown(SocketShutdown.Send);
@@ -193,7 +193,7 @@ internal sealed class ReconciliationSocketTests
         {
             await task.ConfigureAwait(false);
         }
-        catch(Exception exception) when(exception is OperationCanceledException or InvalidOperationException or IOException or ObjectDisposedException or SocketException or MessageDeserializationException or AssertFailedException)
+        catch(Exception exception) when(exception is OperationCanceledException or InvalidOperationException or PeerProtocolException or IOException or ObjectDisposedException or SocketException or MessageDeserializationException or AssertFailedException)
         {
             TestContext.WriteLine($"The responder wound down with {exception.GetType().Name}: {exception.Message}");
         }
@@ -225,7 +225,7 @@ internal sealed class ReconciliationSocketTests
             localEncoder.Add(item.Span);
         }
 
-        using ReconciliationDecoder decoder = new(Contract, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+        using ReconciliationDecoder decoder = new(Contract, ReconciliationTestLimits.MaxAbsorbedSymbols, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
 
         await outbound.WriteAsync(ReconciliationEnvelope<string>.ForOffer(ReconciliationOffer.FromContract(Contract)), cancellationToken).ConfigureAwait(false);
 
@@ -290,8 +290,8 @@ internal sealed class ReconciliationSocketTests
 
 
     /// <summary>
-    /// The responder pins its offer, streams symbol batches from a fresh encoder over its own projection until
-    /// the initiator signals done, answers any fetch from its directory, and applies any surplus elements the
+    /// The responder pins its offer, streams the symbol batches the initiator's decode takes from a fresh encoder
+    /// over its own projection, answers any fetch from its directory, and applies any surplus elements the
     /// initiator offered.
     /// </summary>
     /// <remarks>
@@ -302,6 +302,7 @@ internal sealed class ReconciliationSocketTests
         OrSet<string> set,
         MessageChannelWriter<ReconciliationEnvelope<string>> outbound,
         MessageChannelReader<ReconciliationEnvelope<string>> inbound,
+        int batches,
         CancellationToken cancellationToken)
     {
         ReadOnlyMemory<byte>[] items = Project(set);
@@ -310,7 +311,7 @@ internal sealed class ReconciliationSocketTests
         await outbound.WriteAsync(ReconciliationEnvelope<string>.ForOffer(ReconciliationOffer.FromContract(Contract)), cancellationToken).ConfigureAwait(false);
 
         var doneSignal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        Task streamer = StreamSymbolsAsync(items, outbound, doneSignal.Task, cancellationToken);
+        Task streamer = StreamSymbolsAsync(items, outbound, batches, doneSignal.Task, cancellationToken);
 
         try
         {
@@ -354,13 +355,13 @@ internal sealed class ReconciliationSocketTests
 
 
     /// <summary>
-    /// Streams consecutive symbol batches of a fixed size from a fresh encoder over the projected items,
-    /// checking the done signal between batches and capping the stream so a never-completing peer fails the
-    /// test.
+    /// Streams the given number of consecutive symbol batches of a fixed size from a fresh encoder over the
+    /// projected items, ending early on the done signal.
     /// </summary>
     private static async Task StreamSymbolsAsync(
         ReadOnlyMemory<byte>[] items,
         MessageChannelWriter<ReconciliationEnvelope<string>> outbound,
+        int batches,
         Task doneSignal,
         CancellationToken cancellationToken)
     {
@@ -370,8 +371,7 @@ internal sealed class ReconciliationSocketTests
             encoder.Add(item.Span);
         }
 
-        int produced = 0;
-        while(!doneSignal.IsCompleted && produced < StreamCap)
+        for(int produced = 0; produced < batches * BatchSize && !doneSignal.IsCompleted; produced += BatchSize)
         {
             var symbols = new ReconciliationSymbol[BatchSize];
             for(int i = 0; i < BatchSize; i++)
@@ -380,16 +380,8 @@ internal sealed class ReconciliationSocketTests
             }
 
             ReconciliationSymbolBatch batch = new(produced, [.. symbols]);
-            produced += BatchSize;
-
             await outbound.WriteAsync(ReconciliationEnvelope<string>.ForSymbols(batch), cancellationToken).ConfigureAwait(false);
-
-            //Pace the stream so the initiator's done signal can round-trip before the cap; the signal ends
-            //the wait early, so a completed peer never waits out the delay.
-            await Task.WhenAny(doneSignal, Task.Delay(10, cancellationToken)).ConfigureAwait(false);
         }
-
-        Assert.IsLessThan(StreamCap, produced, "The responder hit the stream cap without the initiator completing.");
     }
 
 
@@ -424,14 +416,14 @@ internal sealed class ReconciliationSocketTests
     /// <summary>Builds a fetch request from hexadecimal item identifiers.</summary>
     private static ReconciliationFetch BuildFetch(string[] hexes)
     {
-        return new ReconciliationFetch([.. hexes.Select(hex => (ReadOnlyMemory<byte>)Convert.FromHexString(hex))]);
+        return new ReconciliationFetch([.. hexes.Select(hex => (ReadOnlyMemory<byte>)Convert.FromHexString(hex))], isLast: true);
     }
 
 
     /// <summary>Builds element entries by resolving hexadecimal item identifiers through the directory.</summary>
     private static ReconciliationElements<string> BuildElements(string[] hexes, Dictionary<string, string> directory)
     {
-        return new ReconciliationElements<string>([.. hexes.Select(hex => new ReconciliationElementEntry<string>(Convert.FromHexString(hex), directory[hex]))]);
+        return new ReconciliationElements<string>([.. hexes.Select(hex => new ReconciliationElementEntry<string>(Convert.FromHexString(hex), directory[hex]))], isLast: true);
     }
 
 

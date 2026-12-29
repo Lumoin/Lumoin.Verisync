@@ -484,7 +484,7 @@ internal sealed class QuePaxaVersionedRegisterReconfigurationTests
     {
         //A witness nothing can fail certifies nothing, so it is read against divergences built by hand and
         //against the one shape that looks like divergence and is not.
-        VersionedValue<string> one = new(RegisterVersion.First, First, ThreeMemberGenesis, "a");
+        VersionedValue<string> one = new(RegisterVersion.First, First, ProposerEpoch.First, 0, ThreeMemberGenesis, "a");
 
         SafetyReading agreeing = ReadTwoHeldRecords(one, one, seed: 25);
 
@@ -492,20 +492,28 @@ internal sealed class QuePaxaVersionedRegisterReconfigurationTests
         Assert.AreEqual(1, agreeing.Versions);
 
         //A host that has not caught up holds an older version, which is availability and never divergence.
-        SafetyReading lagging = ReadTwoHeldRecords(one, new VersionedValue<string>(new RegisterVersion(2UL), Second, ThreeMemberGenesis, "b"), seed: 26);
+        SafetyReading lagging = ReadTwoHeldRecords(one, new VersionedValue<string>(new RegisterVersion(2UL), Second, ProposerEpoch.First, 0, ThreeMemberGenesis, "b"), seed: 26);
 
         Assert.IsNull(lagging.Disagreement, "A host holding an older version was read as a disagreement, so the witness compares hosts rather than versions.");
         Assert.AreEqual(2, lagging.Versions);
 
-        SafetyReading byValue = ReadTwoHeldRecords(one, new VersionedValue<string>(RegisterVersion.First, First, ThreeMemberGenesis, "b"), seed: 27);
+        SafetyReading byValue = ReadTwoHeldRecords(one, new VersionedValue<string>(RegisterVersion.First, First, ProposerEpoch.First, 0, ThreeMemberGenesis, "b"), seed: 27);
 
         Assert.IsNotNull(byValue.Disagreement, "Two records at one version differing in the value were read as agreement.");
 
-        SafetyReading byWriter = ReadTwoHeldRecords(one, new VersionedValue<string>(RegisterVersion.First, Second, ThreeMemberGenesis, "a"), seed: 28);
+        SafetyReading byWriter = ReadTwoHeldRecords(one, new VersionedValue<string>(RegisterVersion.First, Second, ProposerEpoch.First, 0, ThreeMemberGenesis, "a"), seed: 28);
 
         Assert.IsNotNull(byWriter.Disagreement, "Two records at one version differing in the writer were read as agreement.");
 
-        SafetyReading byMembership = ReadTwoHeldRecords(one, new VersionedValue<string>(RegisterVersion.First, First, ThreeMemberGenesis.With(Membership.Member(Fourth)), "a"), seed: 29);
+        SafetyReading byEpoch = ReadTwoHeldRecords(one, new VersionedValue<string>(RegisterVersion.First, First, new ProposerEpoch(1UL), 0, ThreeMemberGenesis, "a"), seed: 32);
+
+        Assert.IsNotNull(byEpoch.Disagreement, "Two records at one version differing in the writer's epoch were read as agreement.");
+
+        SafetyReading byLane = ReadTwoHeldRecords(one, one with { WriterLane = 1 }, seed: 33);
+
+        Assert.IsNotNull(byLane.Disagreement, "Two records at one version differing in the writer's lane were read as agreement.");
+
+        SafetyReading byMembership = ReadTwoHeldRecords(one, new VersionedValue<string>(RegisterVersion.First, First, ProposerEpoch.First, 0, ThreeMemberGenesis.With(Membership.Member(Fourth)), "a"), seed: 29);
 
         Assert.IsNotNull(byMembership.Disagreement, "Two records at one version differing in the membership they install were read as agreement.");
 

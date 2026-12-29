@@ -10,35 +10,35 @@
       "rollForward": false
     },
     "dotnet-trace": {
-      "version": "10.0.750501",
+      "version": "11.0.756701",
       "commands": [
         "dotnet-trace"
       ],
       "rollForward": false
     },
     "dotnet-counters": {
-      "version": "10.0.750501",
+      "version": "11.0.756701",
       "commands": [
         "dotnet-counters"
       ],
       "rollForward": false
     },
     "dotnet-gcdump": {
-      "version": "10.0.750501",
+      "version": "11.0.756701",
       "commands": [
         "dotnet-gcdump"
       ],
       "rollForward": false
     },
     "dotnet-stack": {
-      "version": "10.0.750501",
+      "version": "11.0.756701",
       "commands": [
         "dotnet-stack"
       ],
       "rollForward": false
     },
     "dotnet-dump": {
-      "version": "10.0.750501",
+      "version": "11.0.756701",
       "commands": [
         "dotnet-dump"
       ],

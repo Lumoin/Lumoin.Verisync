@@ -14,17 +14,28 @@ namespace Lumoin.Verisync.Core;
 /// Ballots order by round, then the fast ballot before any classic ballot of the same round, then by
 /// proposer. So a classic recovery ballot at round <c>r</c> always supersedes the fast ballot at round
 /// <c>r</c> — which is how a leadered recovery round takes over from a contended leaderless fast round.
+/// <para>
+/// A fast ballot is shared by design: any writer may propose at it, and recovery counts the values it finds
+/// there. A classic ballot names one value. The library allocates neither, so the caller that builds a classic
+/// ballot owes its uniqueness, as <see cref="Classic"/> states.
+/// </para>
 /// </remarks>
 [DebuggerDisplay("{DebuggerDisplay,nq}")]
 public readonly record struct FastBallot(int Round, ReplicaId? Proposer): IComparable<FastBallot>
 {
-    /// <summary>The zero ballot, below every real ballot, held before anything has been accepted.</summary>
+    /// <summary>
+    /// The zero ballot, below every real ballot, held before anything has been accepted. It is never a ballot
+    /// to propose at, and every member that takes a proposing ballot refuses it.
+    /// </summary>
     public static FastBallot Zero => default;
 
     /// <summary>Whether this is the zero/uninitialized ballot.</summary>
     public bool IsZero => Round == 0 && Proposer is null;
 
-    /// <summary>Whether this is a shared fast-round ballot (no owning proposer).</summary>
+    /// <summary>
+    /// Whether this ballot has no owning proposer. That holds for every shared fast-round ballot and for the
+    /// zero ballot, which <see cref="IsZero"/> tells apart.
+    /// </summary>
     public bool IsFast => Proposer is null;
 
 
@@ -49,6 +60,25 @@ public readonly record struct FastBallot(int Round, ReplicaId? Proposer): ICompa
     /// <summary>A classic recovery ballot owned by <paramref name="proposer"/> at the given round.</summary>
     /// <param name="round">The round number. Must be positive.</param>
     /// <param name="proposer">The owning proposer.</param>
+    /// <returns>The classic ballot.</returns>
+    /// <remarks>
+    /// <para>
+    /// A classic ballot belongs to one recovery and carries one value. The caller therefore never builds the
+    /// same round and proposer twice for two recoveries, restarts included. A round counter kept in memory
+    /// returns to its start when its process restarts, so it does not meet this alone. The caller either makes
+    /// a round durable before it prepares at it, or takes a fresh <paramref name="proposer"/> identity for
+    /// each lifetime of the proposing process. The identity only separates and orders ballots and is checked
+    /// against no membership.
+    /// </para>
+    /// <para>
+    /// Two values accepted at one classic ballot by different acceptors look like one accepted ballot to a
+    /// later recovery, which adopts the first it reads and can so lose a chosen value. The acceptor enforces
+    /// what it can see alone: it promises a ballot at most once and refuses a second value at its accepted
+    /// ballot. That stops a repeated ballot at the prepare of <see cref="FastProposer{TValue}.RecoverAsync"/>
+    /// while the acceptors keep their durable state, and costs the caller that recovery. It does not stop an
+    /// accept sent with no prepare before it.
+    /// </para>
+    /// </remarks>
     public static FastBallot Classic(int round, ReplicaId proposer)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(round, 1);

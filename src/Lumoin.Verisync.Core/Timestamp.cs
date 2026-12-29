@@ -15,8 +15,8 @@ namespace Lumoin.Verisync.Core;
 /// </para>
 /// <para>
 /// Last-writer-wins ordering compares timestamps first; ties are broken by the writing
-/// <see cref="ReplicaId"/>. Equal <see cref="Timestamp"/> and writer are assumed to identify the same
-/// write.
+/// <see cref="ReplicaId"/>. An equal <see cref="Timestamp"/> and writer identify one write, which
+/// <see cref="LwwRegister{TValue}"/> keeps when it writes and checks when it merges.
 /// </para>
 /// </remarks>
 [DebuggerDisplay("Timestamp({UtcTicks})")]

@@ -3,18 +3,20 @@ using System;
 namespace Lumoin.Verisync.Core;
 
 /// <summary>
-/// The message a remove-aware initiator sends at the end of a completed exchange, reporting how many transfer
-/// envelopes — carrying an elements or a drop payload — it sent in the session. The responder folds the
-/// initiator's exchanged context on receipt, its first and only terminal fold, once this count matches the
-/// transfers it has applied.
+/// The message an initiator sends as the last frame of an exchange, reporting how many transfer envelopes —
+/// carrying an elements or a drop payload — it sent in the session. Once this count matches the transfers the
+/// responder has received, a remove-aware responder folds the initiator's exchanged context, its one terminal
+/// fold, and the responder answers with a <see cref="ReconciliationCompletionAnswer"/>.
 /// </summary>
 /// <remarks>
-/// A quiescent remove-aware exchange transfers nothing, so a <see cref="TransferCount"/> of zero is legal and
+/// A quiescent exchange transfers nothing, so a <see cref="TransferCount"/> of zero is legal and
 /// meaningful — the responder still reaches the resolving phase because the done signal is sent
 /// unconditionally; a negative count is not a valid completion and is rejected at construction. The count is a
 /// cardinality consistency check layered on the ordered, exactly-once transport: a mismatch means a transfer
 /// envelope was lost, truncated, or duplicated, so the responder fails closed rather than folding a context
-/// that might cover entries it never received.
+/// that might cover entries it never received. Each part of a transfer counts once. A responder whose host refused
+/// a part has already answered and reads no completion frame, so a landed answer to this one says every transfer
+/// was applied.
 /// </remarks>
 public sealed record ReconciliationCompletion
 {
@@ -35,6 +37,6 @@ public sealed record ReconciliationCompletion
     }
 
 
-    /// <summary>The number of transfer envelopes the initiator sent; the responder checks it against its own applied-transfer count before the terminal fold.</summary>
+    /// <summary>The number of transfer envelopes the initiator sent; the responder checks it against its own received-transfer count before it answers.</summary>
     public int TransferCount { get; }
 }

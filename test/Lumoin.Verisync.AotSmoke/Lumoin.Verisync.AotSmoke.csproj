@@ -1,0 +1,50 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <IsPackable>false</IsPackable>
+    <PublishAot>true</PublishAot>
+
+    <!-- Each trim or AOT warning is reported by itself, and the repository's warnings-as-errors
+         setting makes any of them fail the publish. -->
+    <TrimmerSingleWarn>false</TrimmerSingleWarn>
+
+    <!-- The smoke drives the JSON and CBOR adapters and reports literal diagnostics to the console. -->
+    <EnableSerializationBan>false</EnableSerializationBan>
+    <NoWarn>$(NoWarn);CA1303</NoWarn>
+
+    <!-- This project stays outside Lumoin.Verisync.slnx and its locked restore because the native
+         compiler package follows the pinned SDK and the runtime identifier of the publish, so a
+         committed lock file would churn without adding integrity. A publish without a runtime
+         identifier argument targets the host and leaves the referenced projects' committed
+         packages.lock.json files unchanged; one that names it adds that target to them. -->
+    <RestorePackagesWithLockFile>false</RestorePackagesWithLockFile>
+  </PropertyGroup>
+
+  <!-- The repository marks browser a supported platform for every project that is not a test or a
+       benchmark project. This host is a native executable, and the browser has a smoke app of its own. -->
+  <ItemGroup>
+    <SupportedPlatform Remove="browser" />
+  </ItemGroup>
+
+  <!-- Both smoke apps compile the one program, so every host runs the same checks. -->
+  <ItemGroup>
+    <Compile Include="../Lumoin.Verisync.WasmSmoke/Program.cs" Link="Program.cs" />
+  </ItemGroup>
+
+  <!-- The libraries are rooted whole, so the publish analyses and compiles every member and not only
+       those the program reaches. -->
+  <ItemGroup>
+    <TrimmerRootAssembly Include="Lumoin.Verisync.Core" />
+    <TrimmerRootAssembly Include="Lumoin.Verisync.Json" />
+    <TrimmerRootAssembly Include="Lumoin.Verisync.Cbor" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../src/Lumoin.Verisync.Core/Lumoin.Verisync.Core.csproj" />
+    <ProjectReference Include="../../src/Lumoin.Verisync.Json/Lumoin.Verisync.Json.csproj" />
+    <ProjectReference Include="../../src/Lumoin.Verisync.Cbor/Lumoin.Verisync.Cbor.csproj" />
+  </ItemGroup>
+
+</Project>

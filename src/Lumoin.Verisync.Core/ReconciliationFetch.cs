@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Diagnostics.CodeAnalysis;
 
@@ -22,11 +23,12 @@ public sealed record ReconciliationFetch
     /// shares one item length, and has no duplicate, and copying every item so the caller may reuse its buffers.
     /// </summary>
     /// <param name="items">The fixed-width items this side decoded but does not hold locally.</param>
+    /// <param name="isLast">Whether this frame is the last part of the fetch.</param>
     /// <exception cref="ArgumentException">
     /// Thrown when <paramref name="items"/> is default or empty, when any item is empty, when the items do not
     /// all share the first item's length, or when two items are byte-equal.
     /// </exception>
-    public ReconciliationFetch(ImmutableArray<ReadOnlyMemory<byte>> items)
+    public ReconciliationFetch(ImmutableArray<ReadOnlyMemory<byte>> items, bool isLast)
     {
         if(items.IsDefaultOrEmpty)
         {
@@ -40,6 +42,7 @@ public sealed record ReconciliationFetch
         }
 
         ImmutableArray<ReadOnlyMemory<byte>>.Builder copies = ImmutableArray.CreateBuilder<ReadOnlyMemory<byte>>(items.Length);
+        HashSet<ContentAddress> seen = new(items.Length);
         for(int i = 0; i < items.Length; i++)
         {
             ReadOnlyMemory<byte> item = items[i];
@@ -48,28 +51,29 @@ public sealed record ReconciliationFetch
                 throw new ArgumentException("Every item in a fetch must share the first item's length.", nameof(items));
             }
 
-            for(int j = 0; j < i; j++)
+            if(!seen.Add(new ContentAddress(item)))
             {
-                if(items[j].Span.SequenceEqual(item.Span))
-                {
-                    throw new ArgumentException("A fetch cannot carry duplicate items.", nameof(items));
-                }
+                throw new ArgumentException("A fetch cannot carry duplicate items.", nameof(items));
             }
 
             copies.Add(item.ToArray());
         }
 
         ItemBytes = copies.MoveToImmutable();
+        IsLast = isLast;
     }
 
 
     /// <summary>The fixed-width items this side decoded but does not hold locally, requested from the peer.</summary>
     public ImmutableArray<ReadOnlyMemory<byte>> Items => ItemBytes;
 
+    /// <summary>Whether this frame is the last part of the fetch.</summary>
+    public bool IsLast { get; }
 
-    /// <summary>Determines whether <paramref name="other"/> carries the same items by element-wise byte equality.</summary>
+
+    /// <summary>Determines whether <paramref name="other"/> carries the same items by element-wise byte equality and the same <see cref="IsLast"/>.</summary>
     /// <param name="other">The fetch to compare with.</param>
-    /// <returns><see langword="true"/> when the items are element-wise byte-equal.</returns>
+    /// <returns><see langword="true"/> when the items are element-wise byte-equal and <see cref="IsLast"/> matches.</returns>
     /// <remarks>
     /// The synthesized record equality is replaced because it would compare the <see cref="ReadOnlyMemory{T}"/>
     /// items by reference identity; fetch equality is element-wise byte-sequence equality.
@@ -86,7 +90,7 @@ public sealed record ReconciliationFetch
             return true;
         }
 
-        if(ItemBytes.Length != other.ItemBytes.Length)
+        if(IsLast != other.IsLast || ItemBytes.Length != other.ItemBytes.Length)
         {
             return false;
         }
@@ -107,6 +111,7 @@ public sealed record ReconciliationFetch
     public override int GetHashCode()
     {
         var hash = new HashCode();
+        hash.Add(IsLast);
         foreach(ReadOnlyMemory<byte> item in ItemBytes)
         {
             hash.AddBytes(item.Span);

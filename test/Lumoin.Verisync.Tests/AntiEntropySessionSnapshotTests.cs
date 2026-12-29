@@ -11,11 +11,8 @@ namespace Lumoin.Verisync.Tests;
 [TestClass]
 internal sealed class AntiEntropySessionSnapshotTests
 {
-    /// <summary>The hang guard bounding a stalled exchange.</summary>
-    private static TimeSpan Timeout { get; } = TimeSpan.FromSeconds(30);
-
     /// <summary>The fetch server for an exchange with no requested items.</summary>
-    private static ServeReconciliationFetchDelegate<string> ServeNothing { get; } = _ => [];
+    private static ReadReconciliationEntriesDelegate<string> ServeNothing { get; } = _ => [];
 
     /// <summary>The contract for fixed-width structural guard vectors.</summary>
     private static ReconciliationContract StructuralContract { get; } =
@@ -106,9 +103,7 @@ internal sealed class AntiEntropySessionSnapshotTests
     private async Task<(OrSet<string> InitiatorSet, OrSet<string> ResponderSet)> RunRoundAsync(
         OrSet<string> initiatorSet, OrSet<string> responderSet, bool initiatorSnapshot, bool responderSnapshot, int batchSize, bool quiescent)
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         string label = $"Initiator {(initiatorSnapshot ? "snapshot" : "incremental")}, responder {(responderSnapshot ? "snapshot" : "incremental")}, batch size {batchSize}, quiescent {quiescent}";
         ReadOnlyMemory<byte>[] initiatorItems = ProjectHashes(initiatorSet);
@@ -117,11 +112,11 @@ internal sealed class AntiEntropySessionSnapshotTests
         CountingEnumeration initiatorEnumeration = new(initiatorItems);
         CountingEnumeration responderEnumeration = new(responderItems);
         using AntiEntropySession<string> initiator = initiatorSnapshot
-            ? new(AntiEntropyRole.Initiator, ContentHashContract, initiatorEnumeration.Enumerate, batchSize, BaseMemoryPool.Shared)
-            : new(AntiEntropyRole.Initiator, ContentHashContract, initiatorItems, batchSize, BaseMemoryPool.Shared);
+            ? new(AntiEntropyRole.Initiator, ContentHashContract, initiatorEnumeration.Enumerate, batchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared)
+            : new(AntiEntropyRole.Initiator, ContentHashContract, initiatorItems, batchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
         using AntiEntropySession<string> responder = responderSnapshot
-            ? new(AntiEntropyRole.Responder, ContentHashContract, responderEnumeration.Enumerate, batchSize, BaseMemoryPool.Shared)
-            : new(AntiEntropyRole.Responder, ContentHashContract, responderItems, batchSize, BaseMemoryPool.Shared);
+            ? new(AntiEntropyRole.Responder, ContentHashContract, responderEnumeration.Enumerate, batchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared)
+            : new(AntiEntropyRole.Responder, ContentHashContract, responderItems, batchSize, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
         Assert.AreEqual(0, initiatorEnumeration.Calls, $"{label}: initiator construction must not enumerate.");
         Assert.AreEqual(0, responderEnumeration.Calls, $"{label}: responder construction must not enumerate.");
         string[] fetched = [];
@@ -132,18 +127,18 @@ internal sealed class AntiEntropySessionSnapshotTests
         HashSet<string> initiatorHexes = [.. initiatorItems.Select(item => Convert.ToHexString(item.Span))];
 
         //The initiator partitions the decoded difference: digests it lacks become a fetch, digests it holds
-        //in surplus become pushed entries; the responder lookups serve fetches and both sides apply received
+        //in surplus are pushed; each side's lookup reads what it sends and both sides apply received
         //elements under their own replica id.
-        ResolveReconciliationDifferenceDelegate<string> resolve = (decoded, _) =>
+        ResolveReconciliationDifferenceDelegate resolve = (decoded, _) =>
         {
             ImmutableArray<ReadOnlyMemory<byte>>.Builder fetch = ImmutableArray.CreateBuilder<ReadOnlyMemory<byte>>();
-            ImmutableArray<ReconciliationElementEntry<string>>.Builder push = ImmutableArray.CreateBuilder<ReconciliationElementEntry<string>>();
+            ImmutableArray<ReadOnlyMemory<byte>>.Builder push = ImmutableArray.CreateBuilder<ReadOnlyMemory<byte>>();
             foreach(ReadOnlyMemory<byte> item in decoded)
             {
                 string hex = Convert.ToHexString(item.Span);
                 if(initiatorHexes.Contains(hex))
                 {
-                    push.Add(new ReconciliationElementEntry<string>(item, initiatorDirectory[hex]));
+                    push.Add(item);
                 }
                 else
                 {
@@ -151,15 +146,18 @@ internal sealed class AntiEntropySessionSnapshotTests
                 }
             }
 
-            ReconciliationDifferenceResolution<string> resolution = new(fetch.ToImmutable(), push.ToImmutable());
+            ReconciliationDifferenceResolution resolution = new(fetch.ToImmutable(), push.ToImmutable());
             fetched = [.. resolution.Fetch.Select(item => Convert.ToHexString(item.Span)).Order(StringComparer.Ordinal)];
-            pushed = [.. resolution.Push.Select(entry => Convert.ToHexString(entry.Item.Span)).Order(StringComparer.Ordinal)];
+            pushed = [.. resolution.Push.Select(item => Convert.ToHexString(item.Span)).Order(StringComparer.Ordinal)];
 
             return resolution;
         };
 
-        ServeReconciliationFetchDelegate<string> serve = items =>
-            [.. items.Select(item => new ReconciliationElementEntry<string>(item, responderDirectory[Convert.ToHexString(item.Span)]))];
+        ReadReconciliationEntriesDelegate<string> readPush = items =>
+            [.. items.Select(item => new ReconciliationElementEntry<string>(item, initiatorDirectory[Convert.ToHexString(item.Span)]))];
+
+        ReadReconciliationEntriesDelegate<string> serve = items =>
+            [.. items.Select(item => responderDirectory.TryGetValue(Convert.ToHexString(item.Span), out string? value) ? new ReconciliationElementEntry<string>(item, value) : null)];
 
         OrSet<string> initiatorResult = initiatorSet;
         ApplyReconciliationElementsDelegate<string> applyToInitiator = (entries, _, ct) =>
@@ -169,7 +167,7 @@ internal sealed class AntiEntropySessionSnapshotTests
                 initiatorResult = initiatorResult.Add(entry.Element, R2);
             }
 
-            return new ValueTask<ImmutableArray<DotState>>(ImmutableArray<DotState>.Empty);
+            return ValueTask.CompletedTask;
         };
 
         OrSet<string> responderResult = responderSet;
@@ -180,13 +178,13 @@ internal sealed class AntiEntropySessionSnapshotTests
                 responderResult = responderResult.Add(entry.Element, R3);
             }
 
-            return new ValueTask<ImmutableArray<DotState>>(ImmutableArray<DotState>.Empty);
+            return ValueTask.CompletedTask;
         };
 
-        Task initiatorRun = initiator.RunAsync(Forward(responder), resolve, null, applyToInitiator, cancellationToken: cancellationToken);
-        Task responderRun = responder.RunAsync(Forward(initiator), null, serve, applyToResponder, cancellationToken: cancellationToken);
+        Task initiatorRun = initiator.RunAsync(Forward(responder), resolve, readPush, null, null, applyToInitiator, cancellationToken: cancellationToken);
+        Task responderRun = responder.RunAsync(Forward(initiator), null, serve, null, null, applyToResponder, cancellationToken: cancellationToken);
 
-        int batches = await DriveInitiatorToCompletionAsync(initiatorRun, responder, ContentHashContract, initiatorItems, responderItems, cancellationToken).ConfigureAwait(false);
+        int batches = await DriveInitiatorToCompletionAsync(initiator, initiatorRun, responder, responderRun, batchSize, ContentHashContract, initiatorItems, responderItems, cancellationToken).ConfigureAwait(false);
 
         responder.Complete();
         await Task.WhenAll(initiatorRun, responderRun).ConfigureAwait(false);
@@ -229,9 +227,7 @@ internal sealed class AntiEntropySessionSnapshotTests
     [TestMethod]
     public async Task AStragglerBatchAfterResolvingDoesNotEnumerate()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
 
         OrSet<string> ancestor = OrSet<string>.Empty.Add("alpha", R1).Add("beta", R1);
         OrSet<string> initiatorSet = ancestor;
@@ -241,14 +237,14 @@ internal sealed class AntiEntropySessionSnapshotTests
         ReadOnlyMemory<byte>[] responderItems = ProjectHashes(responderSet);
 
         CountingEnumeration counting = new(initiatorItems);
-        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, ContentHashContract, counting.Enumerate, 4, BaseMemoryPool.Shared);
+        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, ContentHashContract, counting.Enumerate, 4, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
 
         //The initiator lacks zeta, so after decoding it fetches and parks in Resolving with an outstanding answer.
-        ResolveReconciliationDifferenceDelegate<string> resolve = (decoded, _) =>
-            new ReconciliationDifferenceResolution<string>([.. decoded], []);
-        ApplyReconciliationElementsDelegate<string> applyNothing = (_, _, ct) => new ValueTask<ImmutableArray<DotState>>(ImmutableArray<DotState>.Empty);
+        ResolveReconciliationDifferenceDelegate resolve = (decoded, _) =>
+            new ReconciliationDifferenceResolution([.. decoded], []);
+        ApplyReconciliationElementsDelegate<string> applyNothing = (_, _, ct) => ValueTask.CompletedTask;
 
-        Task initiatorRun = initiator.RunAsync(Discard, resolve, null, applyNothing, cancellationToken: cancellationToken);
+        Task initiatorRun = initiator.RunAsync(Discard, resolve, ServeNothing, null, null, applyNothing, cancellationToken: cancellationToken);
 
         await initiator.SubmitAsync(ReconciliationEnvelope<string>.ForOffer(ReconciliationOffer.FromContract(ContentHashContract)), cancellationToken).ConfigureAwait(false);
 
@@ -267,7 +263,7 @@ internal sealed class AntiEntropySessionSnapshotTests
             remote.Add(item.Span);
         }
 
-        using ReconciliationDecoder mirror = new(ContentHashContract, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+        using ReconciliationDecoder mirror = new(ContentHashContract, ReconciliationTestLimits.MaxAbsorbedSymbols, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
         while(!mirror.IsComplete)
         {
             int startIndex = remote.ProducedCount;
@@ -285,11 +281,14 @@ internal sealed class AntiEntropySessionSnapshotTests
         ReconciliationSymbol stragglerSymbol = remote.ProduceNext();
         await initiator.SubmitAsync(ReconciliationEnvelope<string>.ForSymbols(new ReconciliationSymbolBatch(stragglerIndex, [stragglerSymbol])), cancellationToken).ConfigureAwait(false);
 
-        //The outstanding fetch is answered directly, so the initiator applies it and completes; the straggler that
-        //preceded it in the channel left the decoded difference unchanged.
+        //The outstanding fetch is answered directly, so the initiator applies it, sends its completion frame and
+        //completes on the landed answer; the straggler that preceded them in the channel left the decoded
+        //difference unchanged.
         ReadOnlyMemory<byte> zetaItem = SHA256.HashData(Encoding.UTF8.GetBytes("zeta"));
-        ReconciliationElements<string> answer = new([new ReconciliationElementEntry<string>(zetaItem, "zeta")]);
+        ReconciliationElements<string> answer = new([new ReconciliationElementEntry<string>(zetaItem, "zeta")], isLast: true);
         await initiator.SubmitAsync(ReconciliationEnvelope<string>.ForElements(answer), cancellationToken).ConfigureAwait(false);
+        await initiator.SubmitAsync(ReconciliationEnvelope<string>.ForCompletionAnswer(ReconciliationCompletionAnswer.Landed), cancellationToken).ConfigureAwait(false);
+        initiator.Complete();
 
         await initiatorRun.ConfigureAwait(false);
 
@@ -303,20 +302,19 @@ internal sealed class AntiEntropySessionSnapshotTests
     [TestMethod]
     public async Task AThrowingEnumerationFaultsTheResponderRun()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
         int calls = 0;
         EnumerateReconciliationItemsDelegate enumerate = (_, _) =>
         {
             calls++;
             throw new IOException("The snapshot store is unavailable.");
         };
-        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, enumerate, 4, BaseMemoryPool.Shared);
-        Task responderRun = responder.RunAsync(Discard, null, ServeNothing, null, cancellationToken: cancellationToken);
+        using AntiEntropySession<string> responder = new(AntiEntropyRole.Responder, StructuralContract, enumerate, 4, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
+        Task responderRun = responder.RunAsync(Discard, null, ServeNothing, cancellationToken: cancellationToken);
 
         await responder.SubmitAsync(ReconciliationEnvelope<string>.ForOffer(ReconciliationOffer.FromContract(StructuralContract)), cancellationToken).ConfigureAwait(false);
-        await responder.TriggerBatchAsync(cancellationToken).ConfigureAwait(false);
+        await responder.TriggerBatchAsync(4, cancellationToken).ConfigureAwait(false);
+        responder.Complete();
 
         IOException fault = await Assert.ThrowsExactlyAsync<IOException>(() => responderRun).ConfigureAwait(false);
         Assert.AreEqual("The snapshot store is unavailable.", fault.Message);
@@ -329,9 +327,7 @@ internal sealed class AntiEntropySessionSnapshotTests
     [TestMethod]
     public async Task AThrowingEnumerationFaultsTheInitiatorRun()
     {
-        using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeoutSource.CancelAfter(Timeout);
-        CancellationToken cancellationToken = timeoutSource.Token;
+        CancellationToken cancellationToken = TestContext.CancellationToken;
         int calls = 0;
         EnumerateReconciliationItemsDelegate enumerate = (_, _) =>
         {
@@ -339,17 +335,18 @@ internal sealed class AntiEntropySessionSnapshotTests
             throw new IOException("The snapshot store is unavailable.");
         };
         int resolverCalls = 0;
-        ResolveReconciliationDifferenceDelegate<string> resolve = (_, _) =>
+        ResolveReconciliationDifferenceDelegate resolve = (_, _) =>
         {
             resolverCalls++;
 
-            return ReconciliationDifferenceResolution<string>.Empty;
+            return ReconciliationDifferenceResolution.Empty;
         };
-        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, enumerate, 4, BaseMemoryPool.Shared);
-        Task initiatorRun = initiator.RunAsync(Discard, resolve, null, null, cancellationToken: cancellationToken);
+        using AntiEntropySession<string> initiator = new(AntiEntropyRole.Initiator, StructuralContract, enumerate, 4, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
+        Task initiatorRun = initiator.RunAsync(Discard, resolve, ServeNothing, cancellationToken: cancellationToken);
 
         await initiator.SubmitAsync(ReconciliationEnvelope<string>.ForOffer(ReconciliationOffer.FromContract(StructuralContract)), cancellationToken).ConfigureAwait(false);
         await initiator.SubmitAsync(ReconciliationEnvelope<string>.ForSymbols(new ReconciliationSymbolBatch(0, [new ReconciliationSymbol(A1, new byte[8])])), cancellationToken).ConfigureAwait(false);
+        initiator.Complete();
 
         IOException fault = await Assert.ThrowsExactlyAsync<IOException>(() => initiatorRun).ConfigureAwait(false);
         Assert.AreEqual("The snapshot store is unavailable.", fault.Message);
@@ -365,24 +362,40 @@ internal sealed class AntiEntropySessionSnapshotTests
     {
         CountingEnumeration counting = new([A1]);
         ArgumentOutOfRangeException roleFault = Assert.ThrowsExactly<ArgumentOutOfRangeException>(() =>
-            new AntiEntropySession<string>((AntiEntropyRole)0, StructuralContract, counting.Enumerate, batchSize: 0, BaseMemoryPool.Shared));
+            new AntiEntropySession<string>((AntiEntropyRole)0, StructuralContract, counting.Enumerate, symbolCapacityHint: 0, maxAbsorbedSymbols: 0, maxCounterAdvance: 0, maxTransferPartEntries: 0, BaseMemoryPool.Shared));
         Assert.AreEqual("role", roleFault.ParamName);
 
         ArgumentNullException contractFault = Assert.ThrowsExactly<ArgumentNullException>(() =>
-            new AntiEntropySession<string>(AntiEntropyRole.Initiator, null!, counting.Enumerate, batchSize: 0, BaseMemoryPool.Shared));
+            new AntiEntropySession<string>(AntiEntropyRole.Initiator, null!, counting.Enumerate, symbolCapacityHint: 0, maxAbsorbedSymbols: 0, maxCounterAdvance: 0, maxTransferPartEntries: 0, BaseMemoryPool.Shared));
         Assert.AreEqual("contract", contractFault.ParamName);
 
         ArgumentNullException enumerateFault = Assert.ThrowsExactly<ArgumentNullException>(() =>
-            new AntiEntropySession<string>(AntiEntropyRole.Initiator, StructuralContract, enumerate: null!, batchSize: 0, BaseMemoryPool.Shared));
+            new AntiEntropySession<string>(AntiEntropyRole.Initiator, StructuralContract, enumerate: null!, symbolCapacityHint: 0, maxAbsorbedSymbols: 0, maxCounterAdvance: 0, maxTransferPartEntries: 0, BaseMemoryPool.Shared));
         Assert.AreEqual("enumerate", enumerateFault.ParamName);
 
         ArgumentNullException poolFault = Assert.ThrowsExactly<ArgumentNullException>(() =>
-            new AntiEntropySession<string>(AntiEntropyRole.Initiator, StructuralContract, counting.Enumerate, batchSize: 0, pool: null!));
+            new AntiEntropySession<string>(AntiEntropyRole.Initiator, StructuralContract, counting.Enumerate, symbolCapacityHint: 0, maxAbsorbedSymbols: 0, maxCounterAdvance: 0, maxTransferPartEntries: 0, pool: null!));
         Assert.AreEqual("pool", poolFault.ParamName);
 
-        ArgumentOutOfRangeException batchSizeFault = Assert.ThrowsExactly<ArgumentOutOfRangeException>(() =>
-            new AntiEntropySession<string>(AntiEntropyRole.Initiator, StructuralContract, counting.Enumerate, batchSize: 0, BaseMemoryPool.Shared));
-        Assert.AreEqual("batchSize", batchSizeFault.ParamName);
+        ArgumentOutOfRangeException hintFault = Assert.ThrowsExactly<ArgumentOutOfRangeException>(() =>
+            new AntiEntropySession<string>(AntiEntropyRole.Initiator, StructuralContract, counting.Enumerate, symbolCapacityHint: 0, maxAbsorbedSymbols: 0, maxCounterAdvance: 0, maxTransferPartEntries: 0, BaseMemoryPool.Shared));
+        Assert.AreEqual("symbolCapacityHint", hintFault.ParamName);
+
+        ArgumentOutOfRangeException limitFault = Assert.ThrowsExactly<ArgumentOutOfRangeException>(() =>
+            new AntiEntropySession<string>(AntiEntropyRole.Initiator, StructuralContract, counting.Enumerate, symbolCapacityHint: 1, maxAbsorbedSymbols: 0, maxCounterAdvance: 0, maxTransferPartEntries: 0, BaseMemoryPool.Shared));
+        Assert.AreEqual("maxAbsorbedSymbols", limitFault.ParamName);
+
+        ArgumentOutOfRangeException advanceFault = Assert.ThrowsExactly<ArgumentOutOfRangeException>(() =>
+            new AntiEntropySession<string>(AntiEntropyRole.Initiator, StructuralContract, counting.Enumerate, symbolCapacityHint: 1, maxAbsorbedSymbols: 1, maxCounterAdvance: 0, maxTransferPartEntries: 0, BaseMemoryPool.Shared));
+        Assert.AreEqual("maxCounterAdvance", advanceFault.ParamName);
+
+        ArgumentOutOfRangeException partFault = Assert.ThrowsExactly<ArgumentOutOfRangeException>(() =>
+            new AntiEntropySession<string>(AntiEntropyRole.Initiator, StructuralContract, counting.Enumerate, symbolCapacityHint: 1, maxAbsorbedSymbols: 1, maxCounterAdvance: 1, maxTransferPartEntries: 0, BaseMemoryPool.Shared));
+        Assert.AreEqual("maxTransferPartEntries", partFault.ParamName);
+        using AntiEntropySession<string> smallest = new(AntiEntropyRole.Initiator, StructuralContract, counting.Enumerate, symbolCapacityHint: 1, maxAbsorbedSymbols: 1, maxCounterAdvance: 1, maxTransferPartEntries: 1, BaseMemoryPool.Shared);
+        Assert.AreEqual(1, smallest.MaxAbsorbedSymbols);
+        Assert.AreEqual(1L, smallest.MaxCounterAdvance);
+        Assert.AreEqual(1, smallest.MaxTransferPartEntries);
     }
 
 
@@ -395,7 +408,7 @@ internal sealed class AntiEntropySessionSnapshotTests
 
         ArgumentException fault = Assert.ThrowsExactly<ArgumentException>(() =>
         {
-            using AntiEntropySession<string> session = new(AntiEntropyRole.Responder, StructuralContract, counting.Enumerate, 4, BaseMemoryPool.Shared, malformed);
+            using AntiEntropySession<string> session = new(AntiEntropyRole.Responder, StructuralContract, counting.Enumerate, 4, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared, malformed);
         });
 
         Assert.AreEqual("state", fault.ParamName);
@@ -410,7 +423,7 @@ internal sealed class AntiEntropySessionSnapshotTests
         foreach(AntiEntropyRole role in new[] { AntiEntropyRole.Initiator, AntiEntropyRole.Responder })
         {
             CountingEnumeration counting = new([A1]);
-            using AntiEntropySession<string> session = new(role, StructuralContract, counting.Enumerate, 4, BaseMemoryPool.Shared);
+            using AntiEntropySession<string> session = new(role, StructuralContract, counting.Enumerate, 4, ReconciliationTestLimits.MaxAbsorbedSymbols, ReconciliationTestLimits.MaxCounterAdvance, ReconciliationTestLimits.MaxTransferPartEntries, BaseMemoryPool.Shared);
             Assert.AreEqual(0, counting.Calls, $"{role}: construction must not enumerate.");
             session.Dispose();
             Assert.AreEqual(0, counting.Calls, $"{role}: disposal must not enumerate.");
@@ -420,8 +433,11 @@ internal sealed class AntiEntropySessionSnapshotTests
 
     /// <summary>Drives the exact mirrored prefix to completion and returns the number of batch triggers sent.</summary>
     private static async Task<int> DriveInitiatorToCompletionAsync(
+        AntiEntropySession<string> initiator,
         Task initiatorRun,
         AntiEntropySession<string> responder,
+        Task responderRun,
+        int batchSize,
         ReconciliationContract contract,
         IReadOnlyList<ReadOnlyMemory<byte>> initiatorItems,
         IReadOnlyList<ReadOnlyMemory<byte>> responderItems,
@@ -439,7 +455,7 @@ internal sealed class AntiEntropySessionSnapshotTests
             remote.Add(item.Span);
         }
 
-        using ReconciliationDecoder mirror = new(contract, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+        using ReconciliationDecoder mirror = new(contract, ReconciliationTestLimits.MaxAbsorbedSymbols, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
         int symbols = 0;
         while(!mirror.IsComplete)
         {
@@ -447,13 +463,13 @@ internal sealed class AntiEntropySessionSnapshotTests
             symbols++;
         }
 
-        int batches = (symbols + responder.BatchSize - 1) / responder.BatchSize;
+        int batches = (symbols + batchSize - 1) / batchSize;
         for(int batch = 0; batch < batches; batch++)
         {
-            await responder.TriggerBatchAsync(cancellationToken).ConfigureAwait(false);
+            await responder.TriggerBatchAsync(batchSize, cancellationToken).ConfigureAwait(false);
         }
 
-        await initiatorRun.ConfigureAwait(false);
+        await ReconciliationPacing.EndInitiatorAsync(initiator, initiatorRun, responderRun).ConfigureAwait(false);
 
         return batches;
     }

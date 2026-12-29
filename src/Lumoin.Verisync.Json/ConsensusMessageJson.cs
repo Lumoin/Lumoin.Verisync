@@ -73,7 +73,7 @@ public static class ConsensusMessageJson
 
         return JsonMessageGuard.FailClosed<ConsensusRequest<TValue>>(payload =>
         {
-            using JsonDocument document = JsonDocument.Parse(payload);
+            using JsonDocument document = JsonDocument.Parse(payload, JsonMessageGuard.DocumentOptions);
             JsonElement root = document.RootElement;
             string kind = RequireProperty(root, "kind", "A consensus request").GetString()!;
             FastBallot ballot = ReadBallot(RequireProperty(root, "ballot", "A consensus request"));
@@ -151,7 +151,7 @@ public static class ConsensusMessageJson
 
         return JsonMessageGuard.FailClosed<ConsensusReply<TValue>>(payload =>
         {
-            using JsonDocument document = JsonDocument.Parse(payload);
+            using JsonDocument document = JsonDocument.Parse(payload, JsonMessageGuard.DocumentOptions);
             JsonElement root = document.RootElement;
             string kind = RequireProperty(root, "kind", "A consensus reply").GetString()!;
 
@@ -237,7 +237,7 @@ public static class ConsensusMessageJson
 
         return JsonMessageGuard.FailClosed<FastAcceptorState<TValue>>(payload =>
         {
-            using JsonDocument document = JsonDocument.Parse(payload);
+            using JsonDocument document = JsonDocument.Parse(payload, JsonMessageGuard.DocumentOptions);
             JsonElement root = document.RootElement;
             JsonElement acceptedValue = RequireProperty(root, "acceptedValue", "An acceptor state");
 

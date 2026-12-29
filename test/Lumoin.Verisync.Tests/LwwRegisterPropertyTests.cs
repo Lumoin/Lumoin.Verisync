@@ -12,7 +12,7 @@ internal sealed class LwwRegisterPropertyTests
 
     /// <summary>
     /// Value is derived from (writer, timestamp) so an equal (timestamp, writer) pair always carries an equal
-    /// value; that is the well-definedness assumption the register's tie-break relies on.
+    /// value, the contract without which the register refuses a merge.
     /// </summary>
     private static Gen<LwwRegister<int>> GenRegister { get; } =
         Gen.Select(Gen.Int[0, 2], Gen.Int[0, 5], Gen.Bool, (writer, ticks, present) => Build(writer, ticks, present));
@@ -23,7 +23,7 @@ internal sealed class LwwRegisterPropertyTests
     {
         Gen.Select(GenRegister, GenRegister, (a, b) => (a, b)).Sample(pair =>
         {
-            Assert.AreEqual(pair.a.Merge(pair.b), pair.b.Merge(pair.a));
+            Assert.AreEqual(RestorableMerge.Check(pair.a.Merge(pair.b)), pair.b.Merge(pair.a));
         });
     }
 

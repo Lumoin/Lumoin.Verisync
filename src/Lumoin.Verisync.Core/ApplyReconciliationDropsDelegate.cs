@@ -5,23 +5,25 @@ using System.Threading.Tasks;
 namespace Lumoin.Verisync.Core;
 
 /// <summary>
-/// How a remove propagates into the local replica: the session awaits this both for a received drop message —
-/// the initiator's tombstones the responder must honour — and for the initiator's own local drops, the entries
-/// it holds that the peer's context proves were observed and removed. For each dot the host removes the present
-/// entry that dot names, keeping the context, then folds the peer's context so the merged context dominates the
-/// dropped dot and the entry never resurrects on a later reconcile.
+/// How a remove propagates into the local replica. The session awaits this for the initiator's own local drops,
+/// the entries it holds that the peer's context proves were observed and removed, and on a responder for a received
+/// drop message, the initiator's tombstones. For each dot the host removes the present entry that dot names.
 /// </summary>
-/// <typeparam name="TElement">The application element type the dropped entries carried, matching the session's.</typeparam>
 /// <param name="dots">The dots whose present entries the local replica must drop.</param>
-/// <param name="peerContext">
-/// The peer's causal context, its <see cref="VectorClockState"/>, folded into the local context after the drops
-/// so the merged context dominates every dropped dot.
-/// </param>
 /// <param name="cancellationToken">The cancellation token.</param>
-/// <returns>A task that completes once the dots have been dropped and the context folded.</returns>
+/// <returns>A task that completes once the entries have been dropped.</returns>
 /// <remarks>
-/// The session awaits this only from its single consumer loop, so an implementation needs no synchronization of
-/// its own. Throwing fails closed: the exception propagates out of
+/// The local context is left as it is: it already covers every dot named, so a dropped entry never resurrects on a
+/// later reconcile. A dot whose entry is no longer held is not a fault.
+/// <para>
+/// The session awaits this only from its single consumer loop, so an implementation needs no synchronization of its
+/// own. On a responder, throwing <see cref="ReconciliationRefusedException"/> refuses the exchange: none of the dots
+/// may have been dropped, the peer is answered with the exception's words at once, and nothing further is handed
+/// over. On an initiator that exception, and on either role any other, fails closed: it propagates out of
 /// <see cref="AntiEntropySession{TElement}.RunAsync"/> and ends the loop.
+/// </para>
+/// <para>
+/// A responder is handed only dots of entries it served in the same exchange.
+/// </para>
 /// </remarks>
-public delegate ValueTask ApplyReconciliationDropsDelegate<TElement>(IReadOnlyList<DotState> dots, VectorClockState peerContext, CancellationToken cancellationToken);
+public delegate ValueTask ApplyReconciliationDropsDelegate(IReadOnlyList<DotState> dots, CancellationToken cancellationToken);

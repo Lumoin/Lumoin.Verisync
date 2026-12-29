@@ -14,7 +14,8 @@ namespace Lumoin.Verisync.Core;
 /// return a new acceptor alongside their response. The accept rules mirror the reference engine: a retry of
 /// the exact accepted (ballot, value) pair is idempotent, a ballot below the promise is rejected, and a
 /// ballot equal to the accepted ballot but carrying a different value is rejected because a ballot may carry
-/// only one value. Accepting raises the promise to the accepted ballot, so the promise never trails the
+/// only one value. The zero ballot is rejected by both, and a prepare is promised only above the standing
+/// promise. Accepting raises the promise to the accepted ballot, so the promise never trails the
 /// accepted ballot — otherwise a stale lower-ballot accept arriving late could overwrite the record of a
 /// possibly-chosen value. A fast ballot is accepted only while it equals the current promise: only the
 /// pre-promised initial fast round ever satisfies this, because prepares promise classic ballots exclusively,
@@ -52,20 +53,31 @@ public sealed class FastAcceptor<TValue>
 
 
     /// <summary>
-    /// Processes a prepare request: promises <paramref name="ballot"/> when it is a classic ballot at least
-    /// the promised ballot, otherwise rejects it. The response always reports the currently accepted ballot
-    /// and value so the proposer can recover an in-progress value.
+    /// Processes a prepare request: promises <paramref name="ballot"/> when it is a classic ballot above the
+    /// promised ballot, otherwise rejects it. The response always reports the currently accepted ballot and
+    /// value so the proposer can recover an in-progress value.
     /// </summary>
-    /// <param name="ballot">The proposing ballot.</param>
+    /// <param name="ballot">The proposing ballot, used by one recovery only as <see cref="FastBallot.Classic"/> describes.</param>
     /// <returns>The acceptor after the request and the response.</returns>
     /// <remarks>
-    /// Fast ballots are rejected outright: promising one would re-open uncoordinated blind writes at that
-    /// round, and nothing in the protocol performs the recovery a fast round needs before it is writable.
-    /// Only the initial fast round is safe to blind-write, by construction of <see cref="Initial"/>.
+    /// <para>
+    /// Fast ballots, the zero ballot among them, are rejected outright: promising one would re-open
+    /// uncoordinated blind writes at that round, and nothing in the protocol performs the recovery a fast
+    /// round needs before it is writable. Only the initial fast round is safe to blind-write, by construction
+    /// of <see cref="Initial"/>.
+    /// </para>
+    /// <para>
+    /// A ballot equal to the promise is rejected, so an acceptor promises each classic ballot at most once.
+    /// Two majorities share an acceptor, so of all the proposers that prepare at one classic ballot at most
+    /// one gathers a majority of promises, a proposer that restarted with a lost round counter included. A
+    /// prepare delivered twice is therefore answered with a rejection the second time, whose conflicting
+    /// ballot is the prepared ballot itself, and a proposer that lost the first answer recovers at a higher
+    /// ballot.
+    /// </para>
     /// </remarks>
     public (FastAcceptor<TValue> Acceptor, FastPrepareResponse<TValue> Response) Prepare(FastBallot ballot)
     {
-        if(ballot.IsFast || ballot < Promised)
+        if(ballot.IsFast || ballot <= Promised)
         {
             return (this, new FastPrepareResponse<TValue>(false, AcceptedBallot, AcceptedValue, Promised));
         }
@@ -80,7 +92,10 @@ public sealed class FastAcceptor<TValue>
     /// Processes an accept request for <paramref name="ballot"/> and <paramref name="value"/>, optionally
     /// piggybacking <paramref name="next"/> as the next fast round to establish.
     /// </summary>
-    /// <param name="ballot">The proposing ballot.</param>
+    /// <param name="ballot">
+    /// The proposing ballot. A classic ballot carries one value across all acceptors, restarts of its proposer
+    /// included, as <see cref="FastBallot.Classic"/> describes.
+    /// </param>
     /// <param name="value">The value to accept.</param>
     /// <param name="next">
     /// An optional fast ballot to piggyback. On a successful accept the new promise becomes the maximum of
@@ -89,6 +104,18 @@ public sealed class FastAcceptor<TValue>
     /// </param>
     /// <returns>The acceptor after the request and whether it accepted.</returns>
     /// <remarks>
+    /// <para>
+    /// The zero ballot is rejected whatever the value. It records that nothing was accepted, so it is never a
+    /// ballot to propose at, and an acceptor that has accepted nothing holds it beside the default value.
+    /// </para>
+    /// <para>
+    /// A different value at the accepted ballot is rejected, fast and classic ballots alike, and a
+    /// retransmission of the accepted pair succeeds. The rule reads this acceptor alone: it cannot see a
+    /// different value that another acceptor holds at the same ballot. For a fast ballot recovery resolves
+    /// that split by counting; for a classic ballot nothing does, which is why its uniqueness is the
+    /// proposer's obligation.
+    /// </para>
+    /// <para>
     /// The piggybacked promise is exactly the coordination that makes the next fast round writable: an
     /// acceptor that took the raise will later satisfy the fast-ballot equality rule at <paramref name="next"/>
     /// and accept it without a prepare, while an acceptor that never saw the piggyback keeps rejecting that
@@ -100,9 +127,17 @@ public sealed class FastAcceptor<TValue>
     /// proposer-side counterpart of this rule is the arming rule documented on
     /// <see cref="FastProposer{TValue}.TryFastWriteAsync"/>: because an acceptor that missed the raise keeps
     /// rejecting, a round armed on fewer than a fast quorum is one no later fast write can complete.
+    /// </para>
     /// </remarks>
     public (FastAcceptor<TValue> Acceptor, bool Accepted) Accept(FastBallot ballot, TValue value, FastBallot? next = null)
     {
+        //An acceptor that accepted nothing holds the zero ballot beside the default value, so the retry rule
+        //below would take a proposal of exactly that pair for a retransmission of an accept nobody made.
+        if(ballot.IsZero)
+        {
+            return (this, false);
+        }
+
         if(ballot == AcceptedBallot && EqualityComparer<TValue>.Default.Equals(value, AcceptedValue))
         {
             //An idempotent retry keeps the accepted pair identical, but a piggybacked next ballot must still
@@ -167,20 +202,23 @@ public sealed class FastAcceptor<TValue>
     /// Thrown when the durable state is one no acceptor can hold: a
     /// <see cref="FastAcceptorState{TValue}.Promised"/> below <see cref="FastBallot.InitialFast"/>; a
     /// <see cref="FastAcceptorState{TValue}.AcceptedBallot"/> that is neither <see cref="FastBallot.Zero"/>
-    /// nor at least <see cref="FastBallot.InitialFast"/>; an accepted ballot above the promise; or a
-    /// non-default <see cref="FastAcceptorState{TValue}.AcceptedValue"/> under the zero accepted ballot.
+    /// nor at least <see cref="FastBallot.InitialFast"/>; an accepted ballot above the promise; a
+    /// non-default <see cref="FastAcceptorState{TValue}.AcceptedValue"/> under the zero accepted ballot; or a
+    /// promise to a fast ballot above <see cref="FastBallot.InitialFast"/> under the zero accepted ballot.
     /// Which rule refused the state is <see cref="StateRestoreException.Refusal"/>, one of
     /// <see cref="StateRestoreRefusal.AcceptorPromiseBelowInitialBallot"/>,
     /// <see cref="StateRestoreRefusal.AcceptorAcceptedBallotBelowInitialBallot"/>,
-    /// <see cref="StateRestoreRefusal.AcceptorPromiseTrailsAcceptedBallot"/> or
-    /// <see cref="StateRestoreRefusal.AcceptorValueWithoutAcceptedBallot"/>, so a caller switches on the rule
-    /// rather than on the message.
+    /// <see cref="StateRestoreRefusal.AcceptorPromiseTrailsAcceptedBallot"/>,
+    /// <see cref="StateRestoreRefusal.AcceptorValueWithoutAcceptedBallot"/> or
+    /// <see cref="StateRestoreRefusal.AcceptorFastPromiseWithoutAcceptedBallot"/>, so a caller switches on the
+    /// rule rather than on the message.
     /// </exception>
     /// <remarks>
     /// <para>
     /// The rules are read off <see cref="Prepare"/> and <see cref="Accept"/>: the promise starts pre-promised
     /// at the initial fast ballot and only ever rises, and the accepted ballot is written only beside the
-    /// value and only by an accept whose ballot stood at or above the promise. That makes them exact in both
+    /// value and only by an accept whose ballot stood at or above the promise. A prepare raises the promise to
+    /// a classic ballot, so only an accept leaves a later fast ballot promised. That makes the rules exact in both
     /// directions — they refuse every state those transitions cannot produce and admit every state they can —
     /// so a state a host produced through this type restores unchanged, including the initial acceptor. Two
     /// of the rules are range checks over a single slot, which would normally live in a value constructor,
@@ -216,7 +254,7 @@ public sealed class FastAcceptor<TValue>
 
         if(state.Promised < FastBallot.InitialFast())
         {
-            throw new StateRestoreException(StateRestoreRefusal.AcceptorPromiseBelowInitialBallot, $"A restored promise cannot stand below the initial fast ballot, got {Describe(state.Promised)}. An acceptor is pre-promised to that ballot, a prepare promises only a ballot at or above the standing promise, and an accept raises the promise rather than lowering it, so no acceptor holds a promise below it.", nameof(state));
+            throw new StateRestoreException(StateRestoreRefusal.AcceptorPromiseBelowInitialBallot, $"A restored promise cannot stand below the initial fast ballot, got {Describe(state.Promised)}. An acceptor is pre-promised to that ballot, a prepare promises only a ballot above the standing promise, and an accept raises the promise rather than lowering it, so no acceptor holds a promise below it.", nameof(state));
         }
 
         if(!state.AcceptedBallot.IsZero && state.AcceptedBallot < FastBallot.InitialFast())
@@ -232,6 +270,11 @@ public sealed class FastAcceptor<TValue>
         if(state.AcceptedBallot.IsZero && !EqualityComparer<TValue>.Default.Equals(state.AcceptedValue, default))
         {
             throw new StateRestoreException(StateRestoreRefusal.AcceptorValueWithoutAcceptedBallot, "A restored acceptor holding the zero accepted ballot cannot carry a value, because the accepted ballot and the accepted value are assigned together and only by an accept, whose ballot stands at or above the promise and so is never the zero ballot.", nameof(state));
+        }
+
+        if(state.AcceptedBallot.IsZero && state.Promised.IsFast && state.Promised != FastBallot.InitialFast())
+        {
+            throw new StateRestoreException(StateRestoreRefusal.AcceptorFastPromiseWithoutAcceptedBallot, $"A restored acceptor holding the zero accepted ballot cannot stand promised to a fast ballot above the initial one, got {Describe(state.Promised)}. A prepare promises classic ballots only, so a later fast round is promised only by an accept that piggybacked it, and that accept records its own ballot.", nameof(state));
         }
 
         return new FastAcceptor<TValue>(state.Promised, state.AcceptedBallot, state.AcceptedValue);

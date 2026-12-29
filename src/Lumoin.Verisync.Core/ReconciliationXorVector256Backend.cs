@@ -7,7 +7,7 @@ namespace Lumoin.Verisync.Core;
 /// <summary>
 /// The 256-bit vector backend for the reconciliation XOR fold. Full <see cref="Vector256{T}"/> chunks are
 /// XORed in one operation each and the trailing bytes fall through to
-/// <see cref="ReconciliationXorScalarBackend"/>, so the result is byte-identical to the scalar reference. The
+/// <see cref="ReconciliationXorWordBackend"/>, so the result is byte-identical to the scalar reference. The
 /// width maps to a host's 256-bit instruction set and sits between the 128-bit and 512-bit tiers.
 /// </summary>
 /// <remarks>
@@ -54,7 +54,7 @@ public static class ReconciliationXorVector256Backend
             offset += width;
         }
 
-        ReconciliationXorScalarBackend.Fold(destination[blockEnd..], source[blockEnd..]);
+        ReconciliationXorWordBackend.Fold(destination[blockEnd..], source[blockEnd..]);
     }
 
 
@@ -91,7 +91,7 @@ public static class ReconciliationXorVector256Backend
             offset += width;
         }
 
-        ReconciliationXorScalarBackend.Combine(left[blockEnd..], right[blockEnd..], destination[blockEnd..]);
+        ReconciliationXorWordBackend.Combine(left[blockEnd..], right[blockEnd..], destination[blockEnd..]);
     }
 
 
@@ -124,6 +124,6 @@ public static class ReconciliationXorVector256Backend
             return false;
         }
 
-        return ReconciliationXorScalarBackend.IsNeutral(bytes[blockEnd..]);
+        return ReconciliationXorWordBackend.IsNeutral(bytes[blockEnd..]);
     }
 }

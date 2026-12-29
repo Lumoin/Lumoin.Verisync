@@ -34,9 +34,9 @@ namespace Lumoin.Verisync.Core;
 /// </para>
 /// <para>
 /// Absorbing after completion is legal and changes nothing: decoded knowledge is monotone. Cross-implementation
-/// the order of <see cref="DecodedItems"/> is unspecified, but the set is determined by the absorbed prefix
-/// because peeling is confluent. Which side actually holds a decoded item is the caller's to resolve through a
-/// membership probe, because the symbols deliberately omit any count field.
+/// the order of <see cref="DecodedItems"/> is unspecified, but when the absorbed prefix is one of a difference stream
+/// it determines the set, barring a checksum collision, because peeling is confluent. Which side actually holds a
+/// decoded item is the caller's to resolve through a membership probe, because the symbols deliberately omit any count field.
 /// </para>
 /// <para>
 /// The cell invariant the decoder maintains is this: after each <see cref="Absorb(ReconciliationSymbol)"/>,
@@ -68,8 +68,6 @@ public sealed class ReconciliationDecoder: IDisposable
     //Cell indices that may have become pure: the newly absorbed cell and every cell a peel just modified.
     private Queue<int> Worklist { get; } = new();
 
-    private const int BitsPerByte = 8;
-
     private bool disposed;
 
 
@@ -77,17 +75,25 @@ public sealed class ReconciliationDecoder: IDisposable
     /// Initializes a decoder over <paramref name="contract"/>, renting the absorbed-cell store from
     /// <paramref name="pool"/> and pre-sizing the cells and item arena independently with <paramref name="hint"/>.
     /// </summary>
+    /// <remarks>
+    /// Every absorbed symbol costs one pooled cell for as long as the decoder lives, and a stream that is not a
+    /// difference stream never completes, so the limit is what bounds the memory a hostile stream can take. See
+    /// <see cref="AntiEntropySession{TElement}.MaxAbsorbedSymbols"/> for how to size it.
+    /// </remarks>
     /// <param name="contract">The contract the difference stream was produced under; both peers must share it.</param>
+    /// <param name="maxAbsorbedSymbols">The most symbols the decoder absorbs; at least one.</param>
     /// <param name="pool">The pool the cell store rents from. The decoder never disposes the pool.</param>
     /// <param name="hint">The item hint sizes the item arena; the cell hint sizes the cell store.</param>
     /// <exception cref="ArgumentNullException">Thrown if <paramref name="contract"/> or <paramref name="pool"/> is <see langword="null"/>.</exception>
-    /// <exception cref="ArgumentOutOfRangeException">Thrown if the cell hint rounds up to a capacity whose backing would exceed the maximum array length.</exception>
-    public ReconciliationDecoder(ReconciliationContract contract, MemoryPool<byte> pool, ReconciliationCapacityHint hint)
+    /// <exception cref="ArgumentOutOfRangeException">Thrown if <paramref name="maxAbsorbedSymbols"/> is below one, or the cell hint rounds up to a capacity whose backing would exceed the maximum array length.</exception>
+    public ReconciliationDecoder(ReconciliationContract contract, int maxAbsorbedSymbols, MemoryPool<byte> pool, ReconciliationCapacityHint hint)
     {
         ArgumentNullException.ThrowIfNull(contract);
+        ArgumentOutOfRangeException.ThrowIfLessThan(maxAbsorbedSymbols, 1);
         ArgumentNullException.ThrowIfNull(pool);
 
         Contract = contract;
+        MaxAbsorbedSymbols = maxAbsorbedSymbols;
         Items = new ReconciliationItemArena(contract.ItemWidth, pool, hint.Items);
 
         //The cell store is rented last so that no later step can fail.
@@ -101,12 +107,18 @@ public sealed class ReconciliationDecoder: IDisposable
     /// <summary>The number of difference symbols absorbed so far, which is the index assigned to the next absorbed symbol.</summary>
     public int AbsorbedCount => Cells.Count;
 
+    /// <summary>The most symbols this decoder absorbs; <see cref="Absorb(ReadOnlySpan{byte}, ReadOnlySpan{byte})"/> refuses every symbol past it.</summary>
+    public int MaxAbsorbedSymbols { get; }
+
     /// <summary>
     /// Whether the difference has been fully recovered: at least one symbol absorbed and cell zero neutral.
     /// Sound because every item's walk visits index zero, so cell zero is the last to clear; an equal-set
     /// reconciliation is complete after the very first absorbed symbol with no decoded items.
     /// </summary>
     public bool IsComplete => AbsorbedCount > 0 && IsCellNeutral(0);
+
+    /// <summary>The number of items recovered so far.</summary>
+    public int DecodedCount => Decoded.Count;
 
     /// <summary>
     /// The recovered items in peel order, each an owned copy of <c>Contract.ItemWidth</c> bytes that outlives
@@ -115,10 +127,13 @@ public sealed class ReconciliationDecoder: IDisposable
     /// caller read pooled memory after the decoder and its arena are disposed and the segment recycled -- a
     /// use-after-dispose hazard. The <c>O(d)</c> copy at the boundary is the deliberate cost of that contract.
     /// </summary>
+    /// <exception cref="ObjectDisposedException">Thrown when the decoder has been disposed.</exception>
     public IReadOnlyList<ReadOnlyMemory<byte>> DecodedItems
     {
         get
         {
+            ObjectDisposedException.ThrowIf(disposed, this);
+
             var items = new ReadOnlyMemory<byte>[Decoded.Count];
             for(int i = 0; i < Decoded.Count; i++)
             {
@@ -145,13 +160,12 @@ public sealed class ReconciliationDecoder: IDisposable
     /// difference. The bound is against random corruption, not an adversary holding the checksum key -- the
     /// contract's key discipline covers that adversary.
     /// </summary>
-    public double FalseDecodeProbabilityBound => Math.Min(1.0, Math.ScaleB((double)PurityCheckCount, -BitsPerByte * Contract.ChecksumWidth));
+    public double FalseDecodeProbabilityBound => Contract.FalseDecodeProbabilityBound(PurityCheckCount);
 
 
     /// <summary>
-    /// Absorbs the next difference <paramref name="symbol"/>, assigning it the index <see cref="AbsorbedCount"/>,
-    /// then peels to a fixpoint. Each peel reads a pure cell's sum as a decoded item and XORs that item's
-    /// contribution out of every cell its walk visits, possibly exposing further pure cells.
+    /// Absorbs the next difference <paramref name="symbol"/> as
+    /// <see cref="Absorb(ReadOnlySpan{byte}, ReadOnlySpan{byte})"/> absorbs its two fields.
     /// </summary>
     /// <param name="symbol">The difference symbol, whose field widths must match the contract.</param>
     /// <exception cref="ArgumentNullException">Thrown if <paramref name="symbol"/> is <see langword="null"/>.</exception>
@@ -159,26 +173,53 @@ public sealed class ReconciliationDecoder: IDisposable
     /// Thrown when <paramref name="symbol"/>'s sum length differs from <c>Contract.ItemWidth</c> or its checksum
     /// length differs from <c>Contract.ChecksumWidth</c>.
     /// </exception>
+    /// <exception cref="InvalidOperationException">Thrown when <see cref="MaxAbsorbedSymbols"/> symbols are already absorbed; the decoder is left unchanged.</exception>
+    /// <exception cref="ObjectDisposedException">Thrown when the decoder has been disposed.</exception>
     public void Absorb(ReconciliationSymbol symbol)
     {
         ObjectDisposedException.ThrowIf(disposed, this);
         ArgumentNullException.ThrowIfNull(symbol);
 
-        if(symbol.Sum.Length != Contract.ItemWidth)
+        Absorb(symbol.Sum.Span, symbol.Checksum.Span);
+    }
+
+
+    /// <summary>
+    /// Absorbs the next difference symbol from memory the caller lends, assigning it the index
+    /// <see cref="AbsorbedCount"/>, then peels to a fixpoint. Each peel reads a pure cell's sum as a decoded item and
+    /// XORs that item's contribution out of every cell its walk visits, possibly exposing further pure cells. The
+    /// decoder copies what it keeps, so the memory is the caller's again when the call returns.
+    /// </summary>
+    /// <remarks>No managed object is made for a symbol or an item. The cells and the items are stored in memory from the pool.</remarks>
+    /// <param name="sum">The symbol's sum, exactly <c>Contract.ItemWidth</c> bytes.</param>
+    /// <param name="checksum">The symbol's checksum, exactly <c>Contract.ChecksumWidth</c> bytes.</param>
+    /// <exception cref="ArgumentException">Thrown when <paramref name="sum"/> or <paramref name="checksum"/> has another length than the contract's.</exception>
+    /// <exception cref="InvalidOperationException">Thrown when <see cref="MaxAbsorbedSymbols"/> symbols are already absorbed; the decoder is left unchanged.</exception>
+    /// <exception cref="ObjectDisposedException">Thrown when the decoder has been disposed.</exception>
+    public void Absorb(ReadOnlySpan<byte> sum, ReadOnlySpan<byte> checksum)
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+
+        if(sum.Length != Contract.ItemWidth)
         {
-            throw new ArgumentException($"A difference symbol's sum must be exactly {Contract.ItemWidth} bytes.", nameof(symbol));
+            throw new ArgumentException($"A difference symbol's sum must be exactly {Contract.ItemWidth} bytes.", nameof(sum));
         }
 
-        if(symbol.Checksum.Length != Contract.ChecksumWidth)
+        if(checksum.Length != Contract.ChecksumWidth)
         {
-            throw new ArgumentException($"A difference symbol's checksum must be exactly {Contract.ChecksumWidth} bytes.", nameof(symbol));
+            throw new ArgumentException($"A difference symbol's checksum must be exactly {Contract.ChecksumWidth} bytes.", nameof(checksum));
+        }
+
+        if(AbsorbedCount >= MaxAbsorbedSymbols)
+        {
+            throw new InvalidOperationException($"The decoder has absorbed its maximum of {MaxAbsorbedSymbols} symbols.");
         }
 
         //Append the new cell (it starts all zero) and copy the raw difference symbol into it. No Append
         //happens again until the next Absorb, so spans at this index stay valid through the drain below.
         int index = Cells.Append();
-        symbol.Sum.Span.CopyTo(Cells.SumAt(index));
-        symbol.Checksum.Span.CopyTo(Cells.ChecksumAt(index));
+        sum.CopyTo(Cells.SumAt(index));
+        checksum.CopyTo(Cells.ChecksumAt(index));
 
         //Maintain the cell invariant against everything already decoded: drain every pending cursor that
         //visits this new index, fold its item out of the new cell, then advance and re-queue it past the index.
@@ -204,8 +245,36 @@ public sealed class ReconciliationDecoder: IDisposable
 
 
     /// <summary>
+    /// Copies one recovered item into memory the caller lends. The items are numbered in peel order, as in
+    /// <see cref="DecodedItems"/>, and an item keeps its number. Every argument is checked before anything is written.
+    /// </summary>
+    /// <remarks>No managed object is made for an item.</remarks>
+    /// <param name="index">The item's number, from zero up to but not including <see cref="DecodedCount"/>.</param>
+    /// <param name="destination">The memory to write to, from its start, of at least <c>Contract.ItemWidth</c> bytes. What is left over is not written.</param>
+    /// <exception cref="ArgumentOutOfRangeException">Thrown when <paramref name="index"/> is outside the recovered items.</exception>
+    /// <exception cref="ArgumentException">Thrown when <paramref name="destination"/> is too short for an item.</exception>
+    /// <exception cref="ObjectDisposedException">Thrown when the decoder has been disposed.</exception>
+    public void CopyDecodedItemTo(int index, Span<byte> destination)
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+
+        if(index < 0 || index >= Decoded.Count)
+        {
+            throw new ArgumentOutOfRangeException(nameof(index), index, "The item index must be within the recovered items.");
+        }
+
+        if(destination.Length < Contract.ItemWidth)
+        {
+            throw new ArgumentException($"The destination must hold an item of {Contract.ItemWidth} bytes.", nameof(destination));
+        }
+
+        Decoded[index].Span.CopyTo(destination);
+    }
+
+
+    /// <summary>
     /// Releases the cell and item rentals, pending cursors, and decoded-key storage; the call is idempotent.
-    /// After it, <see cref="Absorb(ReconciliationSymbol)"/> throws <see cref="ObjectDisposedException"/>.
+    /// After it, both forms of <see cref="Absorb(ReconciliationSymbol)"/> throw <see cref="ObjectDisposedException"/>.
     /// The injected pool is not disposed.
     /// If a component's release throws, every remaining component is still released and the first failure propagates afterwards.
     /// </summary>

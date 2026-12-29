@@ -95,6 +95,33 @@ internal sealed class QuePaxaConsensusTelemetryTests
 
 
     /// <summary>
+    /// A write whose version the register skipped is counted as indeterminate, so an operator can tell a write
+    /// that needs a read to resolve it from one that merely reached no decision.
+    /// </summary>
+    [TestMethod]
+    public async Task AWriteWhoseVersionWasSkippedIsCountedAsIndeterminate()
+    {
+        VersionedQuePaxaCluster<string> cluster = new(Schedule(), 3);
+        VersionedValue<string> later = new(new RegisterVersion(2UL), Second, ProposerEpoch.First, 0, cluster.Genesis, "later");
+
+        using MetricCollector<long> writes = new(VerisyncMetrics.ConsensusWrites);
+
+        QuePaxaVersionedRegister<string> register = null!;
+        register = Register(cluster, First, resolve: member => (_, _) =>
+        {
+            _ = register.Learn(later);
+
+            throw new IOException($"The version was overtaken while the request to {member} was on its way.");
+        });
+
+        QuePaxaWriteOutcome<string> outcome = await register.WriteAsync(static _ => "a", maxAttempts: 3, TestContext.CancellationToken).ConfigureAwait(false);
+
+        Assert.AreEqual(QuePaxaWriteStatus.Indeterminate, outcome.Status);
+        Assert.AreEqual(nameof(QuePaxaWriteStatus.Indeterminate), Only(writes, cluster).Tags[VerisyncTelemetry.TagWriteStatus]);
+    }
+
+
+    /// <summary>
     /// The membership a register runs under is reported with the quorum it implies, at construction and
     /// wherever a record moves it.
     /// </summary>
@@ -233,6 +260,44 @@ internal sealed class QuePaxaConsensusTelemetryTests
 
 
     /// <summary>
+    /// A listener that throws while a write's span starts or stops fails that write alone, and the register admits
+    /// the next one.
+    /// </summary>
+    /// <param name="throwsOnStart">Whether the listener throws at the start of the span or at its end.</param>
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task AListenerThatThrowsLeavesTheRegisterFreeForTheNextWrite(bool throwsOnStart)
+    {
+        VersionedQuePaxaCluster<string> cluster = new(Schedule(), 3);
+        QuePaxaVersionedRegister<string> register = Register(cluster, First, publish: (committed, _, _) =>
+        {
+            cluster.LearnAll(committed);
+
+            return ValueTask.CompletedTask;
+        });
+
+        using(ActivityListener listener = new()
+        {
+            ShouldListenTo = source => source.Name == VerisyncActivitySource.Name,
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
+            ActivityStarted = throwsOnStart ? static _ => throw new IOException("The exporter is down.") : null,
+            ActivityStopped = throwsOnStart ? null : static _ => throw new IOException("The exporter is down.")
+        })
+        {
+            ActivitySource.AddActivityListener(listener);
+
+            _ = await Assert.ThrowsExactlyAsync<IOException>(
+                async () => await register.TryWriteAsync("a", TestContext.CancellationToken).ConfigureAwait(false)).ConfigureAwait(false);
+        }
+
+        QuePaxaWriteOutcome<string> outcome = await register.TryWriteAsync("b", TestContext.CancellationToken).ConfigureAwait(false);
+
+        Assert.AreEqual(QuePaxaWriteStatus.Committed, outcome.Status);
+    }
+
+
+    /// <summary>
     /// A readiness report raises a span carrying how many members were measured and how many answered.
     /// </summary>
     [TestMethod]
@@ -302,16 +367,18 @@ internal sealed class QuePaxaConsensusTelemetryTests
         ReplicaId self,
         TimeProvider? clock = null,
         PublishCommittedRecordDelegate<string>? publish = null,
-        ObserveMemberVersionDelegate? observeMember = null)
+        ObserveMemberVersionDelegate? observeMember = null,
+        ResolveRecorderEndpointDelegate<string>? resolve = null)
     {
         return new QuePaxaVersionedRegister<string>(
             cluster.Genesis,
             self,
+            ProposerEpoch.First,
             TimeSpan.Zero,
-            cluster.Resolve,
+            resolve ?? cluster.Resolve,
             ProposalPriority.Cryptographic,
             AttemptsPerRecorder,
-            clock ?? TimeProvider.System,
+            clock ?? new UnwaitedTimeProvider(),
             publishCommittedRecord: publish,
             observeMemberVersion: observeMember);
     }

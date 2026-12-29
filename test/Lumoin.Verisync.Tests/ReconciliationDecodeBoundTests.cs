@@ -26,7 +26,7 @@ internal sealed class ReconciliationDecodeBoundTests
     [TestMethod]
     public void FreshDecoderHasNoPurityChecksAndAVacantBound()
     {
-        using ReconciliationDecoder decoder = new(ProductionContract, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+        using ReconciliationDecoder decoder = new(ProductionContract, ReconciliationTestLimits.MaxAbsorbedSymbols, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
 
         Assert.AreEqual(0L, decoder.PurityCheckCount);
         Assert.AreEqual(0.0, decoder.FalseDecodeProbabilityBound);
@@ -80,7 +80,7 @@ internal sealed class ReconciliationDecodeBoundTests
 
         using ReconciliationEncoder empty = new(contract, ReconciliationInjectivityEnforcement.None, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
 
-        ReconciliationDecoder decoder = new(contract, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+        ReconciliationDecoder decoder = new(contract, ReconciliationTestLimits.MaxAbsorbedSymbols, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
         for(int n = 0; n < absorbCount; n++)
         {
             decoder.Absorb(left.ProduceNext().Combine(empty.ProduceNext()));

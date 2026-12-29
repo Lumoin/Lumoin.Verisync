@@ -65,15 +65,15 @@ internal sealed class RgaRemoveCertificationLawTests
 
         //D is dropped in both operands, so the merged map serves it; the max-counter rule picks the nearer
         //retained ancestor P over a. TranslateAnchor(D) agrees across both merge orders.
-        Assert.AreEqual(idP, forward.TranslateAnchor(idD));
-        Assert.AreEqual(idP, backward.TranslateAnchor(idD));
+        Assert.AreEqual(Translated.Nearest(idP), forward.TranslateAnchor(idD));
+        Assert.AreEqual(Translated.Nearest(idP), backward.TranslateAnchor(idD));
 
         //P re-enters as a live ghost, so it serves itself and its latent P->a map entry is shadowed.
         //Compacting the merge at F2 certifies P's remove, drops it, and the composed map then routes both D
         //and P through to a — the max-counter resolution held.
         Rga<int> recompacted = forward.Compact(f2, checkpointB);
-        Assert.AreEqual(idA, recompacted.TranslateAnchor(idP));
-        Assert.AreEqual(idA, recompacted.TranslateAnchor(idD));
+        Assert.AreEqual(Translated.Nearest(idA), recompacted.TranslateAnchor(idP));
+        Assert.AreEqual(Translated.Nearest(idA), recompacted.TranslateAnchor(idD));
     }
 
 
@@ -272,7 +272,7 @@ internal sealed class RgaRemoveCertificationLawTests
         bool everyDroppedDotTranslatesToHead = true;
         for(int i = 1; i <= Depth; i++)
         {
-            if(!idA.Equals(compacted.TranslateAnchor(new Dot(R1, i + 1))))
+            if(!Translated.Nearest(idA).Equals(compacted.TranslateAnchor(new Dot(R1, i + 1))))
             {
                 everyDroppedDotTranslatesToHead = false;
 
@@ -382,7 +382,7 @@ internal sealed class RgaRemoveCertificationLawTests
         Assert.IsEmpty(checkpoint);
         Rga<int> compacted = forward.Compact(frontier, checkpoint);
         Assert.IsEmpty(compacted.Values);
-        Assert.AreEqual(idA, compacted.TranslateAnchor(idA));
+        Assert.AreEqual(Translated.Exact(idA), compacted.TranslateAnchor(idA));
     }
 
 
@@ -408,7 +408,7 @@ internal sealed class RgaRemoveCertificationLawTests
         Assert.IsEmpty(silentCheckpoint);
         Rga<int> underSilence = removed.Compact(silentFrontier, silentCheckpoint);
         Assert.AreEqual(removed, underSilence);
-        Assert.AreEqual(idB, underSilence.TranslateAnchor(idB));
+        Assert.AreEqual(Translated.Exact(idB), underSilence.TranslateAnchor(idB));
 
         //A remove whose INSERT sits on the pinned axis cannot drop: R2 removes an R1-inserted element, and a
         //member behind on the R1 axis pins it below the insert, so the certified R2 remove still cannot fold it.
@@ -420,7 +420,7 @@ internal sealed class RgaRemoveCertificationLawTests
         ImmutableArray<SequenceCheckpointEntry<int>> partialCheckpoint = removedByR2.CertifiedProjection(partialFrontier);
         Rga<int> underPartialSilence = removedByR2.Compact(partialFrontier, partialCheckpoint);
         Assert.AreEqual(removedByR2, underPartialSilence);
-        Assert.AreEqual(idD, underPartialSilence.TranslateAnchor(idD));
+        Assert.AreEqual(Translated.Exact(idD), underPartialSilence.TranslateAnchor(idD));
     }
 
 
@@ -565,9 +565,7 @@ internal sealed class RgaRemoveCertificationLawTests
 
     private static bool IsDropped(Rga<int> compacted, Dot dot)
     {
-        Dot? translated = compacted.TranslateAnchor(dot);
-
-        return translated is not null && !translated.Equals(dot);
+        return compacted.TranslateAnchor(dot) is { IsExact: false };
     }
 
 

@@ -54,7 +54,7 @@ internal sealed class WalkVersionDivergenceProbe
 
         using ReconciliationEncoder a = LoadEncoder(Contract, left);
         using ReconciliationEncoder b = LoadEncoder(Contract, right);
-        using ReconciliationDecoder decoder = new(Contract, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+        using ReconciliationDecoder decoder = new(Contract, ReconciliationTestLimits.MaxAbsorbedSymbols, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
 
         const int cap = 256;
         for(int i = 0; i < cap && !decoder.IsComplete; i++)
@@ -86,7 +86,7 @@ internal sealed class WalkVersionDivergenceProbe
         const int cap = 512;
         using ReconciliationEncoder a = LoadEncoder(Contract, left);
         ReconciliationSymbol[] b = ForkedEncode(Contract, right, cap, gapConstant: 3.0);
-        using ReconciliationDecoder decoder = new(Contract, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+        using ReconciliationDecoder decoder = new(Contract, ReconciliationTestLimits.MaxAbsorbedSymbols, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
 
         bool everCompletedWrong = false;
         bool sharedLeaked = false;

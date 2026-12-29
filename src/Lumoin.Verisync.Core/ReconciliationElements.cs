@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Diagnostics.CodeAnalysis;
 
@@ -20,11 +21,12 @@ public sealed record ReconciliationElements<TElement>
     /// shares one item length, and has no duplicate item.
     /// </summary>
     /// <param name="entries">The item-to-element resolutions, one per requested item.</param>
+    /// <param name="isLast">Whether this frame is the last part of its transfer.</param>
     /// <exception cref="ArgumentException">
     /// Thrown when <paramref name="entries"/> is default or empty, when any entry is <see langword="null"/>,
     /// when two entries share an item, or when the entries do not all share the first entry's item length.
     /// </exception>
-    public ReconciliationElements(ImmutableArray<ReconciliationElementEntry<TElement>> entries)
+    public ReconciliationElements(ImmutableArray<ReconciliationElementEntry<TElement>> entries, bool isLast)
     {
         if(entries.IsDefaultOrEmpty)
         {
@@ -38,6 +40,7 @@ public sealed record ReconciliationElements<TElement>
         }
 
         int itemLength = first.Item.Length;
+        HashSet<ContentAddress> seen = new(entries.Length);
         for(int i = 0; i < entries.Length; i++)
         {
             ReconciliationElementEntry<TElement> entry = entries[i];
@@ -51,26 +54,27 @@ public sealed record ReconciliationElements<TElement>
                 throw new ArgumentException("Every entry in an elements message must share the first entry's item length.", nameof(entries));
             }
 
-            for(int j = 0; j < i; j++)
+            if(!seen.Add(new ContentAddress(entry.Item)))
             {
-                if(entries[j].Item.Span.SequenceEqual(entry.Item.Span))
-                {
-                    throw new ArgumentException("An elements message cannot carry duplicate items.", nameof(entries));
-                }
+                throw new ArgumentException("An elements message cannot carry duplicate items.", nameof(entries));
             }
         }
 
         Entries = entries;
+        IsLast = isLast;
     }
 
 
     /// <summary>The item-to-element resolutions, one per requested item.</summary>
     public ImmutableArray<ReconciliationElementEntry<TElement>> Entries { get; }
 
+    /// <summary>Whether this frame is the last part of its transfer.</summary>
+    public bool IsLast { get; }
 
-    /// <summary>Determines whether <paramref name="other"/> carries element-wise equal entries.</summary>
+
+    /// <summary>Determines whether <paramref name="other"/> carries element-wise equal entries and the same <see cref="IsLast"/>.</summary>
     /// <param name="other">The resolution set to compare with.</param>
-    /// <returns><see langword="true"/> when the entries are element-wise equal.</returns>
+    /// <returns><see langword="true"/> when the entries are element-wise equal and <see cref="IsLast"/> matches.</returns>
     /// <remarks>
     /// The synthesized record equality is replaced because it would compare the <see cref="ImmutableArray{T}"/>
     /// by reference identity; elements equality is element-wise entry equality.
@@ -87,7 +91,7 @@ public sealed record ReconciliationElements<TElement>
             return true;
         }
 
-        if(Entries.Length != other.Entries.Length)
+        if(IsLast != other.IsLast || Entries.Length != other.Entries.Length)
         {
             return false;
         }
@@ -108,6 +112,7 @@ public sealed record ReconciliationElements<TElement>
     public override int GetHashCode()
     {
         var hash = new HashCode();
+        hash.Add(IsLast);
         foreach(ReconciliationElementEntry<TElement> entry in Entries)
         {
             hash.Add(entry);

@@ -91,7 +91,8 @@ internal static class ReconciliationOverheadReport
             right.Add(BuildItem(differenceBase + (CorpusSize / 2) + i));
         }
 
-        using var decoder = new ReconciliationDecoder(contract, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+        //Both streams are generated here, so the decode is known to complete and needs no limit.
+        using var decoder = new ReconciliationDecoder(contract, maxAbsorbedSymbols: int.MaxValue, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
         int index = 0;
         while(true)
         {

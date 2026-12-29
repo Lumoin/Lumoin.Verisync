@@ -1,9 +1,10 @@
 #Requires -Version 7.4
 
-# Runs Stryker.NET mutation testing over Lumoin.Verisync.Core against the suite in test/Lumoin.Verisync.Tests.
+# Runs Stryker.NET mutation testing over one library project against the suite in test/Lumoin.Verisync.Tests.
 # Stryker is invoked from inside the test project directory with the mutated project named explicitly, because the
 # test project references Core, Json and Cbor and Stryker's auto-detection refuses a test project with more than one
-# project reference.
+# project reference. -Project names the mutated project as Core, Json or Cbor and defaults to Core; a round mutates
+# exactly one project, and its -Mutate globs are relative to that project.
 #
 # The suite and CI run under Microsoft.Testing.Platform, but Stryker drives the suite through its VSTest runner
 # (stryker-config.json sets "test-runner": "vstest"). The script switches the test project onto VSTest for the
@@ -218,8 +219,9 @@
 #   6 not enough free commit memory for the requested ceiling and concurrency
 #   7 invalid parameters (a -Mutate pattern with a quote or a comma, a non-finite or negative ceiling, a ceiling
 #     under 1 GB without -AllowLowCeiling, a missing -Round, a -Round containing anything but letters, digits,
-#     '.', '_' or '-', or equal to '.' or '..', a -MaxRunMinutes that is not finite, is negative, or is above
-#     30000, or an -AnalyzeOnly folder that is not one of this script's own run folders)
+#     '.', '_' or '-', or equal to '.' or '..', a -Project other than Core, Json or Cbor, a -MaxRunMinutes that
+#     is not finite, is negative, or is above 30000, or an -AnalyzeOnly folder that is not one of this script's
+#     own run folders)
 #   8 revert failed (REVERTFAILED; the switched files could not be restored -- the tree is left switched)
 #   9 Stryker itself failed (its own raw exit code is printed alongside this one)
 #  10 zero mutants tested
@@ -293,6 +295,7 @@
 # Usage:
 #   & .\run-stryker.ps1 -Round consensus -Mutate 'QuePaxa*.cs','HostId.cs'
 #   & .\run-stryker.ps1 -Round all
+#   & .\run-stryker.ps1 -Round json-all -Project Json
 #   & .\run-stryker.ps1 -Round r2-smoke-clusterid -Mutate 'ClusterId.cs' -Concurrency 2 -AdditionalTimeoutMs 30000
 #   & .\run-stryker.ps1 -Round r2-smoke-clusterid -Mutate 'ClusterId.cs' -MSBuildPath 'C:\MsBuild\MSBuild.exe' -Diagnostics
 #   pwsh -NoProfile -Command "& 'C:\full\path\to\run-stryker.ps1' -Round r2-smoke-clusterid -Mutate 'a.cs','b.cs'; exit $LASTEXITCODE"
@@ -312,6 +315,8 @@ param(
     [string]$Round = '',
 
     [string[]]$Mutate = @(),
+
+    [string]$Project = 'Core',
 
     [int]$Concurrency = 0,
 
@@ -1217,6 +1222,18 @@ function Test-RoundNameOrExit
     }
 }
 
+# Refuses (exit 7) a -Project that is not exactly Core, Json or Cbor: the name becomes the project file handed to
+# Stryker, and only those three library projects are referenced by the test project.
+function Test-ProjectNameOrExit
+{
+    param([string]$Name)
+
+    if($Name -cnotin @('Core', 'Json', 'Cbor'))
+    {
+        Exit-Runner -Code 7 -Message "Refusing to start: -Project '$Name' must be Core, Json or Cbor. No file was changed."
+    }
+}
+
 # Refuses (exit 7) a -MaxRunMinutes that is not a finite number, is negative, or is above 30000 (about 20.8 days):
 # the millisecond value this script computes from -MaxRunMinutes would overflow a 32-bit timeout well past that, so
 # a value with no realistic use is refused outright rather than left to fail later, mid-run, with the tree already
@@ -1476,6 +1493,7 @@ if($InJob)
 
     $Round = [string]$roundTrippedParameters.Round
     $Mutate = @($roundTrippedParameters.Mutate)
+    $Project = [string]$roundTrippedParameters.Project
     $Concurrency = [int]$roundTrippedParameters.Concurrency
     $AdditionalTimeoutMs = [int]$roundTrippedParameters.AdditionalTimeoutMs
     $Verbosity = [string]$roundTrippedParameters.Verbosity
@@ -1488,11 +1506,12 @@ if($InJob)
 
 if([string]::IsNullOrEmpty($Round))
 {
-    Exit-Runner -Code 7 -Message 'Usage: & .\run-stryker.ps1 -Round <name> [-Mutate <pattern>[,<pattern>...]] [-Concurrency <n>] [-AdditionalTimeoutMs <ms>] [-Verbosity <level>] [-ProcessMemoryCeilingGB <gb>] [-AllowLowCeiling] [-MaxRunMinutes <n>] [-MSBuildPath <path>] [-Diagnostics] -- or -AnalyzeOnly <run folder>. See the header for the verified unattended launch form.'
+    Exit-Runner -Code 7 -Message 'Usage: & .\run-stryker.ps1 -Round <name> [-Mutate <pattern>[,<pattern>...]] [-Project <Core|Json|Cbor>] [-Concurrency <n>] [-AdditionalTimeoutMs <ms>] [-Verbosity <level>] [-ProcessMemoryCeilingGB <gb>] [-AllowLowCeiling] [-MaxRunMinutes <n>] [-MSBuildPath <path>] [-Diagnostics] -- or -AnalyzeOnly <run folder>. See the header for the verified unattended launch form.'
 }
 
 Test-RoundNameOrExit -Name $Round
 Test-MutatePatternsOrExit -Patterns $Mutate
+Test-ProjectNameOrExit -Name $Project
 Test-CeilingShapeOrExit -CeilingGB $ProcessMemoryCeilingGB -AllowLow ([bool]$AllowLowCeiling)
 Test-MaxRunMinutesOrExit -Minutes $MaxRunMinutes
 Test-GitResolvesOrExit
@@ -1544,6 +1563,7 @@ if(-not $InJob)
     $roundTripPayload = [ordered]@{
         Round                  = $Round
         Mutate                 = @($Mutate)
+        Project                = $Project
         Concurrency            = $Concurrency
         AdditionalTimeoutMs    = $AdditionalTimeoutMs
         Verbosity              = $Verbosity
@@ -2497,7 +2517,7 @@ try
             'stryker'
             '--config-file', $strykerConfigFile
             '--output', $outputDir
-            '--project', 'Lumoin.Verisync.Core.csproj'
+            '--project', "Lumoin.Verisync.$Project.csproj"
             '--log-to-file'
             '--msbuild-path', $resolvedMsBuildPath
         )
@@ -2522,7 +2542,7 @@ try
             $arguments += @('--mutate', $pattern)
         }
 
-        Write-Host "Running Stryker round '$Round' over Lumoin.Verisync.Core with $($Mutate.Count) mutate pattern(s)."
+        Write-Host "Running Stryker round '$Round' over Lumoin.Verisync.$Project with $($Mutate.Count) mutate pattern(s)."
 
         # Started through ProcessStartInfo, rather than "& dotnet @arguments", so this script learns Stryker's own
         # launcher process id up front (needed to attribute job-object events to it and to its engine) and so every
@@ -2688,6 +2708,7 @@ finally
 
     $manifest = [ordered]@{
         Round                   = $Round
+        Project                 = $Project
         RunStartUtc             = $runStartUtc.ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)
         ProcessMemoryCeilingGB  = $ProcessMemoryCeilingGB
         PreflightFailed         = $preflightFailed

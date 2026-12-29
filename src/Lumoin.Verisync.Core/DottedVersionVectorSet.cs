@@ -134,6 +134,17 @@ public sealed class DottedVersionVectorSet<T>: IEquatable<DottedVersionVectorSet
     /// <param name="other">The set to merge with.</param>
     /// <returns>A new <see cref="DottedVersionVectorSet{T}"/>; neither operand is modified.</returns>
     /// <exception cref="ArgumentNullException">Thrown if <paramref name="other"/> is <see langword="null"/>.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// Thrown, in either operand order, when the operands carry different values under one dot. A dot names one
+    /// event and an event carries one value, so the state is forged, or one replica identity minted from two
+    /// diverged states; keeping either value would let merge order choose silently.
+    /// </exception>
+    /// <remarks>
+    /// Values under a shared dot are compared with <see cref="EqualityComparer{T}.Default"/>, the comparison
+    /// <see cref="Equals(DottedVersionVectorSet{T})"/> and <see cref="RemoveValue(T)"/> use, so
+    /// <typeparamref name="T"/> must carry value equality: a reference-equality type compares honest copies of one
+    /// value unequal after a serialization boundary, and an honest merge is then refused.
+    /// </remarks>
     public DottedVersionVectorSet<T> Merge(DottedVersionVectorSet<T> other)
     {
         ArgumentNullException.ThrowIfNull(other);
@@ -151,7 +162,16 @@ public sealed class DottedVersionVectorSet<T>: IEquatable<DottedVersionVectorSet
 
         foreach(KeyValuePair<Dot, T> entry in other.Entries)
         {
-            if(Entries.ContainsKey(entry.Key) || Context[entry.Key.Replica] < entry.Key.Counter)
+            if(Entries.TryGetValue(entry.Key, out T? mine))
+            {
+                //The loop above already kept the shared entry. Only a contradiction about its value is left to
+                //settle, and keeping either value would make the result depend on the operand order.
+                if(!EqualityComparer<T>.Default.Equals(mine, entry.Value))
+                {
+                    throw new InvalidOperationException("The operands carry conflicting values for one dot: a dot names exactly one event and an event carries exactly one value, so this state is forged, or one replica identity minted from two diverged states. Merging would let merge order choose silently; the divergent member must rejoin by wholesale adoption.");
+                }
+            }
+            else if(Context[entry.Key.Replica] < entry.Key.Counter)
             {
                 dict[entry.Key] = entry.Value;
             }
@@ -188,16 +208,29 @@ public sealed class DottedVersionVectorSet<T>: IEquatable<DottedVersionVectorSet
     /// dot counter must be at least one (a dot is minted by advancing the context past zero) and must not
     /// exceed the context entry for its replica (every retained dot is an event the context has observed).
     /// No honest history produces a dot outside this range, and accepting one would let a later merge fail
-    /// to dominate the dot and so misjudge whether the value was observed and dropped.
+    /// to dominate the dot and so misjudge whether the value was observed and dropped. Also thrown if the
+    /// entries are a default array or carry a <see langword="null"/>, if an entry's replica is not
+    /// <see cref="ReplicaId.Size"/> bytes, if two entries carry one dot, or if the context is one
+    /// <see cref="VectorClock.FromState"/> refuses.
     /// </exception>
     public static DottedVersionVectorSet<T> FromState(DottedVersionVectorSetState<T> state)
     {
         ArgumentNullException.ThrowIfNull(state);
 
+        if(state.Entries.IsDefault)
+        {
+            throw new ArgumentException("A set state's entries cannot be a default array.", nameof(state));
+        }
+
         VectorClock context = VectorClock.FromState(state.Context);
         var dict = new Dictionary<Dot, T>(state.Entries.Length);
         foreach(DottedEntry<T> entry in state.Entries)
         {
+            if(entry is null)
+            {
+                throw new ArgumentException("A set state cannot carry a null entry.", nameof(state));
+            }
+
             if(entry.Counter < 1)
             {
                 throw new ArgumentException("A dot counter must be at least one.", nameof(state));
@@ -209,7 +242,10 @@ public sealed class DottedVersionVectorSet<T>: IEquatable<DottedVersionVectorSet
                 throw new ArgumentException("A dot counter cannot exceed its replica's context entry.", nameof(state));
             }
 
-            dict[new Dot(replica, entry.Counter)] = entry.Value;
+            if(!dict.TryAdd(new Dot(replica, entry.Counter), entry.Value))
+            {
+                throw new ArgumentException("A set state names a dot more than once.", nameof(state));
+            }
         }
 
         return new DottedVersionVectorSet<T>(context, dict.ToFrozenDictionary());

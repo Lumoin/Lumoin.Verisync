@@ -11,4 +11,4 @@ namespace Lumoin.Verisync.Core;
 /// The replica is held as raw bytes rather than a live <see cref="ReplicaId"/> so the state record is pure,
 /// serialization-trivial data with no owned memory — suitable for persistence in any host store.
 /// </remarks>
-public sealed record ReplicaCounterEntry(ImmutableArray<byte> Replica, int Count);
+public sealed record ReplicaCounterEntry(ImmutableArray<byte> Replica, long Count);

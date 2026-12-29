@@ -18,6 +18,19 @@ internal sealed class OffsetAnchorTests
     }
 
 
+    /// <summary>An offset address deconstructs into the anchor and the base generation it carries.</summary>
+    [TestMethod]
+    public void AnOffsetAddressDeconstructsIntoItsAnchorAndGeneration()
+    {
+        OffsetAnchor carried = OffsetAnchor.AtBase(2);
+
+        (OffsetAnchor anchor, int generation) = new OffsetAddress(carried, 3);
+
+        Assert.AreSame(carried, anchor);
+        Assert.AreEqual(3, generation);
+    }
+
+
     /// <summary>A typed null anchor, so the Equals overload under test is the IEquatable one.</summary>
     private static OffsetAnchor? NullOfT() => null;
 }

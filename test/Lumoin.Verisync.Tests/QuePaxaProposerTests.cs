@@ -11,7 +11,7 @@ namespace Lumoin.Verisync.Tests;
 /// </summary>
 /// <remarks>
 /// <para>
-/// EVERY AWAIT OF A PROPOSAL IS BOUNDED BY AN EXPLICIT TIMEOUT AND ITS COMPLETION IS ASSERTED. Several of the
+/// EVERY AWAIT OF A PROPOSAL OBSERVES THE TEST'S TOKEN AND ITS COMPLETION IS ASSERTED. Several of the
 /// rules here — acting on the first quorum rather than on every endpoint, and the terminal condition — turn a
 /// wrong implementation into a HANG rather than into a failure, and a hung suite reports nothing at all.
 /// </para>
@@ -34,8 +34,6 @@ internal sealed class QuePaxaProposerTests
     private static RecorderStep Four { get; } = RecorderStep.RoundOnePhaseZero;
     private static RecorderStep Five { get; } = RecorderStep.FromRoundAndPhase(1, 1);
     private static RecorderStep Six { get; } = RecorderStep.FromRoundAndPhase(1, 2);
-
-    private static TimeSpan ProposalTimeout { get; } = TimeSpan.FromSeconds(30);
 
 
     public TestContext TestContext { get; set; } = null!;
@@ -112,7 +110,7 @@ internal sealed class QuePaxaProposerTests
     /// The proposer acts on the FIRST quorum and does not wait for the remaining endpoints, which is
     /// model-legal because a proposer there acts on any majority subset of the replies it holds. The two
     /// never-completing endpoints are asserted STILL INCOMPLETE after the proposal returned, because an
-    /// implementation that awaited every endpoint would otherwise only be caught by the timeout.
+    /// implementation that awaited every endpoint would otherwise only be caught by the harness's bound on the test.
     /// </remarks>
     [TestMethod]
     public async Task TheProposalCompletesOnTheFirstQuorumWithoutWaitingForEveryRecorder()
@@ -193,7 +191,7 @@ internal sealed class QuePaxaProposerTests
 
         Task<QuePaxaOutcome<string>> proposal = proposer.ProposeAsync(null, "a", TestContext.CancellationToken);
 
-        await resent.Task.WaitAsync(ProposalTimeout, TestContext.CancellationToken).ConfigureAwait(false);
+        await resent.Task.WaitAsync(TestContext.CancellationToken).ConfigureAwait(false);
 
         Assert.IsTrue(othersOutstandingAtReSend, "The faulting recorder was re-sent only after the other endpoints completed, so eligibility is gated globally.");
         Assert.HasCount(2, recorders[0].ReceivedAt(Four));
@@ -327,7 +325,7 @@ internal sealed class QuePaxaProposerTests
 
         Task<QuePaxaOutcome<string>> proposal = proposer.ProposeAsync(null, "a", cancelled.Token);
 
-        await Assert.ThrowsAsync<OperationCanceledException>(() => proposal.WaitAsync(ProposalTimeout, TestContext.CancellationToken)).ConfigureAwait(false);
+        await Assert.ThrowsAsync<OperationCanceledException>(() => proposal.WaitAsync(TestContext.CancellationToken)).ConfigureAwait(false);
 
         Assert.AreEqual(0, source.DrawCount);
         foreach(ScriptedRecorder recorder in recorders)
@@ -662,7 +660,7 @@ internal sealed class QuePaxaProposerTests
 
 
     /// <summary>
-    /// Every await of a proposal is bounded and its completion is asserted, because a wrong implementation of
+    /// Every await of a proposal observes the test's token and its completion is asserted, because a wrong implementation of
     /// the first-quorum rule or of the terminal condition hangs rather than fails, and a hung suite reports
     /// nothing at all.
     /// </summary>
@@ -878,7 +876,7 @@ internal sealed class QuePaxaProposerTests
             recorder.Hung[0].SetCanceled(cancelledTaskCaller.Token);
         }
 
-        await Assert.ThrowsAsync<OperationCanceledException>(() => cancelledTaskProposal.WaitAsync(ProposalTimeout, TestContext.CancellationToken)).ConfigureAwait(false);
+        await Assert.ThrowsAsync<OperationCanceledException>(() => cancelledTaskProposal.WaitAsync(TestContext.CancellationToken)).ConfigureAwait(false);
         foreach(ScriptedRecorder recorder in cancelledTask)
         {
             Assert.HasCount(1, recorder.Received);
@@ -902,7 +900,7 @@ internal sealed class QuePaxaProposerTests
             recorder.Hung[0].SetException(new OperationCanceledException(cancellationFaultCaller.Token));
         }
 
-        await Assert.ThrowsAsync<OperationCanceledException>(() => cancellationFaultProposal.WaitAsync(ProposalTimeout, TestContext.CancellationToken)).ConfigureAwait(false);
+        await Assert.ThrowsAsync<OperationCanceledException>(() => cancellationFaultProposal.WaitAsync(TestContext.CancellationToken)).ConfigureAwait(false);
         foreach(ScriptedRecorder recorder in cancellationFault)
         {
             Assert.HasCount(1, recorder.Received);
@@ -1047,9 +1045,9 @@ internal sealed class QuePaxaProposerTests
 
     private async Task<QuePaxaOutcome<string>> AwaitProposalAsync(Task<QuePaxaOutcome<string>> proposal)
     {
-        QuePaxaOutcome<string> outcome = await proposal.WaitAsync(ProposalTimeout, TestContext.CancellationToken).ConfigureAwait(false);
+        QuePaxaOutcome<string> outcome = await proposal.WaitAsync(TestContext.CancellationToken).ConfigureAwait(false);
 
-        Assert.IsTrue(proposal.IsCompletedSuccessfully, "The proposal did not complete under its timeout.");
+        Assert.IsTrue(proposal.IsCompletedSuccessfully, "The proposal did not complete successfully.");
 
         return outcome;
     }

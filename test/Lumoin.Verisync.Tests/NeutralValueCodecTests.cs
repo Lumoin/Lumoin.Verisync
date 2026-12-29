@@ -3,6 +3,7 @@ using Lumoin.Verisync.Core;
 using Lumoin.Verisync.Json;
 using System.Buffers;
 using System.Text;
+using System.Text.Json;
 
 namespace Lumoin.Verisync.Tests;
 
@@ -63,9 +64,42 @@ internal sealed class NeutralValueCodecTests
         DecodeValueDelegate<Payload> decode = static payload => new Payload(Encoding.UTF8.GetString(payload));
         DeserializeMessageDelegate<RecordRequest<Payload>> read = QuePaxaMessageJson.CreateRequestDeserializer(JsonValueCodec.CreateReader(decode));
 
-        string json = """{"step":4,"proposal":{"priority":7,"owner":{"replica":"0100000000000000000000000000000000000000000000000000000000000000","lane":0},"value":{"not":"base64"}}}""";
+        string json = """{"step":4,"proposal":{"priority":7,"owner":{"replica":"0100000000000000000000000000000000000000000000000000000000000000","epoch":0,"lane":0},"value":{"not":"base64"}}}""";
 
         _ = Assert.ThrowsExactly<MessageDeserializationException>(() => read(new ReadOnlySequence<byte>(Encoding.UTF8.GetBytes(json))));
+    }
+
+
+    /// <summary>
+    /// The JSON binding refuses a null encode or decode delegate when it is built, naming the argument.
+    /// </summary>
+    [TestMethod]
+    public void JsonValueCodecRejectsNullDelegates()
+    {
+        Assert.AreEqual("encode", Assert.ThrowsExactly<ArgumentNullException>(() => JsonValueCodec.CreateWriter<string>(null!)).ParamName);
+        Assert.AreEqual("decode", Assert.ThrowsExactly<ArgumentNullException>(() => JsonValueCodec.CreateReader<string>(null!)).ParamName);
+    }
+
+
+    /// <summary>
+    /// A string slot that is not base64 text is refused before the caller's decoder runs.
+    /// </summary>
+    [TestMethod]
+    public void AValueSlotThatIsNotBase64IsRefused()
+    {
+        int decodes = 0;
+        ReadValueDelegate<JsonElement, string> read = JsonValueCodec.CreateReader<string>(_ =>
+        {
+            decodes++;
+
+            return "decoded";
+        });
+        using JsonDocument document = JsonDocument.Parse("\"not base64!\"");
+
+        JsonException refusal = Assert.ThrowsExactly<JsonException>(() => read(document.RootElement));
+
+        Assert.AreEqual("A value slot written by the neutral value codec carries base64 text, and this one does not.", refusal.Message);
+        Assert.AreEqual(0, decodes);
     }
 
 

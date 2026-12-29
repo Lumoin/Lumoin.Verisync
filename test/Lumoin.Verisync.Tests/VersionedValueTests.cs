@@ -38,7 +38,7 @@ internal sealed class VersionedValueTests
     [TestMethod]
     public void ARecordCarriesTheVersionTheWriterTheConfigurationAndTheValue()
     {
-        VersionedValue<string> record = new(new RegisterVersion(3UL), Second, Configuration, "v");
+        VersionedValue<string> record = new(new RegisterVersion(3UL), Second, ProposerEpoch.First, 0, Configuration, "v");
 
         Assert.AreEqual(new RegisterVersion(3UL), record.Version);
         Assert.AreEqual(Second, record.Writer);
@@ -51,11 +51,11 @@ internal sealed class VersionedValueTests
     public void TheUnwrittenVersionIsRefusedOnConstructionAndOnAWithExpression()
     {
         ArgumentOutOfRangeException constructed = Assert.ThrowsExactly<ArgumentOutOfRangeException>(
-            () => _ = new VersionedValue<string>(RegisterVersion.Unwritten, Second, Configuration, "v"));
+            () => _ = new VersionedValue<string>(RegisterVersion.Unwritten, Second, ProposerEpoch.First, 0, Configuration, "v"));
 
         Assert.AreEqual("Version", constructed.ParamName);
 
-        VersionedValue<string> valid = new(new RegisterVersion(3UL), Second, Configuration, "v");
+        VersionedValue<string> valid = new(new RegisterVersion(3UL), Second, ProposerEpoch.First, 0, Configuration, "v");
 
         ArgumentOutOfRangeException rewritten = Assert.ThrowsExactly<ArgumentOutOfRangeException>(
             () => _ = valid with { Version = RegisterVersion.Unwritten });
@@ -70,11 +70,11 @@ internal sealed class VersionedValueTests
         //A record with no membership names no recorder set for the version after it, and every other field of
         //this vector is valid, so the null configuration is the only rule it can trip.
         ArgumentNullException constructed = Assert.ThrowsExactly<ArgumentNullException>(
-            () => _ = new VersionedValue<string>(new RegisterVersion(3UL), Second, null!, "v"));
+            () => _ = new VersionedValue<string>(new RegisterVersion(3UL), Second, ProposerEpoch.First, 0, null!, "v"));
 
         Assert.AreEqual("NextConfiguration", constructed.ParamName);
 
-        VersionedValue<string> valid = new(new RegisterVersion(3UL), Second, Configuration, "v");
+        VersionedValue<string> valid = new(new RegisterVersion(3UL), Second, ProposerEpoch.First, 0, Configuration, "v");
 
         //The initializer wrote the backing field directly, so this is the only path the init accessor runs on
         //and the only vector an unvalidated auto-property is visible from.
@@ -88,7 +88,7 @@ internal sealed class VersionedValueTests
     [TestMethod]
     public void AWithExpressionOverTheConfigurationKeepsEveryOtherFieldAndTakesTheNewMembership()
     {
-        VersionedValue<string> record = new(new RegisterVersion(3UL), Second, Configuration, "v");
+        VersionedValue<string> record = new(new RegisterVersion(3UL), Second, ProposerEpoch.First, 0, Configuration, "v");
 
         VersionedValue<string> reconfigured = record with { NextConfiguration = Grown };
 
@@ -107,13 +107,67 @@ internal sealed class VersionedValueTests
     }
 
 
+    /// <summary>
+    /// The writer's epoch is part of the decided value, so two records that agree on everything else are two
+    /// records, and every epoch is legal through the constructor and through a <c>with</c> expression alike.
+    /// </summary>
+    [TestMethod]
+    public void TheWritersEpochSeparatesTwoOtherwiseEqualRecords()
+    {
+        ProposerEpoch epoch = new(ulong.MaxValue);
+        VersionedValue<string> record = new(new RegisterVersion(3UL), Second, epoch, 0, Configuration, "v");
+        VersionedValue<string> first = record with { WriterEpoch = ProposerEpoch.First };
+
+        Assert.AreEqual(epoch, record.WriterEpoch);
+        Assert.AreEqual(ProposerEpoch.First, first.WriterEpoch);
+        Assert.AreEqual(record.Writer, first.Writer);
+        Assert.AreNotEqual(record, first);
+        Assert.AreEqual(record, first with { WriterEpoch = epoch });
+    }
+
+
+    /// <summary>
+    /// The writer's lane is part of the decided value, so two attempts of one register that computed the same
+    /// value at one version are two records and neither can be taken for the other.
+    /// </summary>
+    [TestMethod]
+    public void TheWritersLaneSeparatesTwoOtherwiseEqualRecords()
+    {
+        VersionedValue<string> second = new(new RegisterVersion(3UL), Second, ProposerEpoch.First, 1, Configuration, "v");
+        VersionedValue<string> first = second with { WriterLane = 0 };
+
+        Assert.AreEqual(1, second.WriterLane);
+        Assert.AreEqual(0, first.WriterLane);
+        Assert.AreNotEqual(second, first);
+        Assert.AreEqual(second, first with { WriterLane = 1 });
+        Assert.AreEqual(second.GetHashCode(), (first with { WriterLane = 1 }).GetHashCode());
+    }
+
+
+    [TestMethod]
+    public void ANegativeLaneIsRefusedOnConstructionAndOnAWithExpression()
+    {
+        ArgumentOutOfRangeException constructed = Assert.ThrowsExactly<ArgumentOutOfRangeException>(
+            () => _ = new VersionedValue<string>(new RegisterVersion(3UL), Second, ProposerEpoch.First, -1, Configuration, "v"));
+
+        Assert.AreEqual("WriterLane", constructed.ParamName);
+
+        VersionedValue<string> valid = new(new RegisterVersion(3UL), Second, ProposerEpoch.First, 0, Configuration, "v");
+
+        ArgumentOutOfRangeException rewritten = Assert.ThrowsExactly<ArgumentOutOfRangeException>(
+            () => _ = valid with { WriterLane = -1 });
+
+        Assert.AreEqual("WriterLane", rewritten.ParamName);
+    }
+
+
     [TestMethod]
     public void TwoRecordsOverIndependentlyBuiltEqualConfigurationsAreEqual()
     {
         //The register compares whole proposals, so a record's equality has to read the configuration's members
         //rather than the identity of the array holding them.
-        VersionedValue<string> left = new(new RegisterVersion(3UL), Second, QuePaxaConfiguration.CreateGenesis(Membership.Of(First, Second, Third)), "v");
-        VersionedValue<string> right = new(new RegisterVersion(3UL), Second, QuePaxaConfiguration.CreateGenesis(Membership.Of(Replica(1), Replica(2), Replica(3))), "v");
+        VersionedValue<string> left = new(new RegisterVersion(3UL), Second, ProposerEpoch.First, 0, QuePaxaConfiguration.CreateGenesis(Membership.Of(First, Second, Third)), "v");
+        VersionedValue<string> right = new(new RegisterVersion(3UL), Second, ProposerEpoch.First, 0, QuePaxaConfiguration.CreateGenesis(Membership.Of(Replica(1), Replica(2), Replica(3))), "v");
 
         Assert.AreNotSame(left.NextConfiguration, right.NextConfiguration);
         Assert.AreEqual(left, right);

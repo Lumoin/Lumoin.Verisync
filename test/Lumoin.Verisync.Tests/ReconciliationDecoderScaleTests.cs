@@ -64,7 +64,7 @@ internal sealed class ReconciliationDecoderScaleTests
                 }
 
                 int cap = 100 + (20 * d);
-                using ReconciliationDecoder decoder = new(Contract, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+                using ReconciliationDecoder decoder = new(Contract, ReconciliationTestLimits.MaxAbsorbedSymbols, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
                 int absorbed = 0;
                 while(!decoder.IsComplete && absorbed < cap)
                 {
@@ -96,8 +96,8 @@ internal sealed class ReconciliationDecoderScaleTests
         int d = leftOnly.Length + rightOnly.Length;
         int cap = 100 + (20 * d);
 
-        using ReconciliationDecoder decoderOne = new(Contract, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
-        using ReconciliationDecoder decoderTwo = new(Contract, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+        using ReconciliationDecoder decoderOne = new(Contract, ReconciliationTestLimits.MaxAbsorbedSymbols, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+        using ReconciliationDecoder decoderTwo = new(Contract, ReconciliationTestLimits.MaxAbsorbedSymbols, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
         int absorbed = 0;
         while((!decoderOne.IsComplete || !decoderTwo.IsComplete) && absorbed < cap)
         {
@@ -125,7 +125,7 @@ internal sealed class ReconciliationDecoderScaleTests
         using ReconciliationEncoder left = Encoder(shared);
         using ReconciliationEncoder right = Encoder(shared);
 
-        using ReconciliationDecoder decoder = new(Contract, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+        using ReconciliationDecoder decoder = new(Contract, ReconciliationTestLimits.MaxAbsorbedSymbols, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
         decoder.Absorb(left.ProduceNext().Combine(right.ProduceNext()));
 
         //An equal set difference is complete on the very first absorbed symbol with nothing decoded, even
@@ -143,7 +143,7 @@ internal sealed class ReconciliationDecoderScaleTests
         using ReconciliationEncoder left = Encoder([A1, A2, A3]);
         using ReconciliationEncoder right = Encoder([A1, B1]);
 
-        using ReconciliationDecoder decoder = new(Contract, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
+        using ReconciliationDecoder decoder = new(Contract, ReconciliationTestLimits.MaxAbsorbedSymbols, BaseMemoryPool.Shared, ReconciliationCapacityHint.None);
         int absorbed = 0;
         while(!decoder.IsComplete)
         {

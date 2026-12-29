@@ -9,10 +9,10 @@ namespace Lumoin.Verisync.Tests;
 
 /// <summary>
 /// Envelope-factory and JSON-codec coverage for the remove-aware wire payloads: the causal-context exchange
-/// (<see cref="ReconciliationContext"/>), the remove push (<see cref="ReconciliationDrop"/>), and the session
-/// completion frame (<see cref="ReconciliationCompletion"/>). The factories must each set exactly one slot and
-/// leave the other seven null, mirroring the landed payloads — the context and drop slot tests now also assert
-/// the completion slot stays null, so a new slot cannot slip past their census. The codec round-trips each: a
+/// (<see cref="ReconciliationContext"/>), the remove push (<see cref="ReconciliationDrop"/>), the session
+/// completion frame (<see cref="ReconciliationCompletion"/>), and the answer to it
+/// (<see cref="ReconciliationCompletionAnswer"/>). The factories must each set exactly one slot and leave the
+/// other eight null. The codec round-trips each: a
 /// context is compared by reconstructing its <see cref="VectorClock"/> with <see cref="VectorClock.FromState"/>
 /// (value equality), not by record reference equality; a drop is compared by its dots as a set, because the
 /// underlying <see cref="ImmutableArray{T}"/> members compare by reference under synthesized record equality;
@@ -46,6 +46,7 @@ internal sealed class ReconciliationRemoveWireTests
         Assert.IsNull(envelope.Elements);
         Assert.IsNull(envelope.Drop);
         Assert.IsNull(envelope.Completion);
+        Assert.IsNull(envelope.CompletionAnswer);
     }
 
 
@@ -65,6 +66,7 @@ internal sealed class ReconciliationRemoveWireTests
         Assert.IsNull(envelope.Elements);
         Assert.IsNull(envelope.Context);
         Assert.IsNull(envelope.Completion);
+        Assert.IsNull(envelope.CompletionAnswer);
     }
 
 
@@ -84,6 +86,24 @@ internal sealed class ReconciliationRemoveWireTests
         Assert.IsNull(envelope.Elements);
         Assert.IsNull(envelope.Context);
         Assert.IsNull(envelope.Drop);
+        Assert.IsNull(envelope.CompletionAnswer);
+    }
+
+
+    [TestMethod]
+    public void ForCompletionAnswerSetsOnlyTheCompletionAnswerSlot()
+    {
+        ReconciliationEnvelope<string> envelope = ReconciliationEnvelope<string>.ForCompletionAnswer(ReconciliationCompletionAnswer.Landed);
+
+        Assert.AreEqual(ReconciliationCompletionAnswer.Landed, envelope.CompletionAnswer);
+        Assert.IsNull(envelope.Offer);
+        Assert.IsNull(envelope.Symbols);
+        Assert.IsNull(envelope.Done);
+        Assert.IsNull(envelope.Fetch);
+        Assert.IsNull(envelope.Elements);
+        Assert.IsNull(envelope.Context);
+        Assert.IsNull(envelope.Drop);
+        Assert.IsNull(envelope.Completion);
     }
 
 
@@ -137,7 +157,7 @@ internal sealed class ReconciliationRemoveWireTests
         Assert.AreEqual(drop, back.Drop);
         Assert.HasCount(3, back.Drop.Dots);
 
-        HashSet<(string Replica, int Counter)> decodedPairs = [.. back.Drop.Dots.Select(dot => (Convert.ToHexStringLower(dot.Replica.AsSpan()), dot.Counter))];
+        HashSet<(string Replica, long Counter)> decodedPairs = [.. back.Drop.Dots.Select(dot => (Convert.ToHexStringLower(dot.Replica.AsSpan()), dot.Counter))];
         Assert.Contains((Convert.ToHexStringLower(first.Replica.AsSpan()), first.Counter), decodedPairs);
         Assert.Contains((Convert.ToHexStringLower(second.Replica.AsSpan()), second.Counter), decodedPairs);
         Assert.Contains((Convert.ToHexStringLower(third.Replica.AsSpan()), third.Counter), decodedPairs);
@@ -152,6 +172,19 @@ internal sealed class ReconciliationRemoveWireTests
 
         //A context document cut off mid-frame cannot parse; the reader exception is wrapped as MessageDeserializationException.
         Assert.Throws<MessageDeserializationException>(() => Deserialize("""{"type":"context","payload":{"entries":["""));
+    }
+
+
+    /// <summary>A context that names one replica twice is refused, and the same payload under two replicas decodes.</summary>
+    [TestMethod]
+    public void AContextThatRepeatsAReplicaIsRefused()
+    {
+        static string Context(string second) => $$$"""{"type":"context","payload":{"entries":[{"replica":"{{{new string('1', 2 * ReplicaId.Size)}}}","count":2},{"replica":"{{{second}}}","count":3}]}}""";
+
+        MessageDeserializationException refused = Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize(Context(new string('1', 2 * ReplicaId.Size))));
+
+        Assert.Contains("names a replica more than once", $"{refused.Message} {refused.InnerException?.Message}");
+        Assert.HasCount(2, Deserialize(Context(new string('2', 2 * ReplicaId.Size))).Context!.Clock.Entries);
     }
 
 
@@ -199,6 +232,70 @@ internal sealed class ReconciliationRemoveWireTests
 
         //A completion document cut off mid-frame cannot parse; the reader exception is wrapped as MessageDeserializationException.
         Assert.Throws<MessageDeserializationException>(() => Deserialize("""{"type":"completion","payload":{"transferCount":"""));
+    }
+
+
+    [TestMethod]
+    public void LandedAnswerEnvelopeRoundTrips()
+    {
+        ReconciliationEnvelope<string> back = RoundTrip(ReconciliationEnvelope<string>.ForCompletionAnswer(ReconciliationCompletionAnswer.Landed));
+
+        Assert.IsNotNull(back.CompletionAnswer);
+        Assert.IsTrue(back.CompletionAnswer.IsLanded);
+        Assert.IsNull(back.CompletionAnswer.Refusal);
+    }
+
+
+    [TestMethod]
+    [DataRow("The store is read-only.")]
+    [DataRow("Quota \"tenant\" exceeded\n\U0001F600")]
+    public void RefusedAnswerEnvelopeRoundTripsItsWords(string words)
+    {
+        ReconciliationEnvelope<string> back = RoundTrip(ReconciliationEnvelope<string>.ForCompletionAnswer(ReconciliationCompletionAnswer.Refused(words)));
+
+        Assert.IsNotNull(back.CompletionAnswer);
+        Assert.IsFalse(back.CompletionAnswer.IsLanded);
+        Assert.AreEqual(words, back.CompletionAnswer.Refusal);
+    }
+
+
+    [TestMethod]
+    public void AnswerWithTheLongestWordsRoundTripsAndALongerOneFailsClosed()
+    {
+        string longest = new('w', ReconciliationCompletionAnswer.MaxRefusalLength);
+
+        ReconciliationEnvelope<string> back = RoundTrip(ReconciliationEnvelope<string>.ForCompletionAnswer(ReconciliationCompletionAnswer.Refused(longest)));
+
+        Assert.AreEqual(longest, back.CompletionAnswer?.Refusal);
+        Assert.ThrowsExactly<MessageDeserializationException>(
+            () => Deserialize("{\"type\":\"completionAnswer\",\"payload\":{\"landed\":false,\"refusal\":\"" + longest + "w\"}}"));
+    }
+
+
+    [TestMethod]
+    public void AnswersUseTheDocumentedWireShape()
+    {
+        Assert.IsTrue(Deserialize("""{"type":"completionAnswer","payload":{"landed":true}}""").CompletionAnswer?.IsLanded);
+        Assert.AreEqual("full", Deserialize("""{"type":"completionAnswer","payload":{"landed":false,"refusal":"full"}}""").CompletionAnswer?.Refusal);
+    }
+
+
+    [TestMethod]
+    [DataRow("42", DisplayName = "The payload is not an object.")]
+    [DataRow("{}", DisplayName = "The outcome is missing.")]
+    [DataRow("""{"refusal":"full"}""", DisplayName = "The outcome is missing beside words.")]
+    [DataRow("""{"landed":"true"}""", DisplayName = "The outcome is a string.")]
+    [DataRow("""{"landed":1}""", DisplayName = "The outcome is a number.")]
+    [DataRow("""{"landed":null}""", DisplayName = "The outcome is null.")]
+    [DataRow("""{"landed":true,"refusal":"full"}""", DisplayName = "A landed answer carries words.")]
+    [DataRow("""{"landed":true,"refusal":null}""", DisplayName = "A landed answer carries a null refusal.")]
+    [DataRow("""{"landed":false}""", DisplayName = "A refused answer carries no words.")]
+    [DataRow("""{"landed":false,"refusal":null}""", DisplayName = "A refused answer carries null words.")]
+    [DataRow("""{"landed":false,"refusal":42}""", DisplayName = "A refused answer carries a number.")]
+    [DataRow("""{"landed":false,"refusal":""}""", DisplayName = "A refused answer carries empty words.")]
+    public void MalformedAnswerFrameFailsClosed(string payload)
+    {
+        Assert.ThrowsExactly<MessageDeserializationException>(() => Deserialize("{\"type\":\"completionAnswer\",\"payload\":" + payload + "}"));
     }
 
 
@@ -290,6 +387,20 @@ internal sealed class ReconciliationRemoveWireTests
             () => ReconciliationEnvelope<string>.ForCompletion(null!));
 
         Assert.AreEqual("completion", exception.ParamName);
+    }
+
+
+    /// <summary>
+    /// Pins that <see cref="ReconciliationEnvelope{TElement}.ForCompletionAnswer"/> throws for a null answer
+    /// instead of silently constructing an envelope with no payload slot set.
+    /// </summary>
+    [TestMethod]
+    public void ForCompletionAnswerRejectsNullAnswer()
+    {
+        ArgumentNullException exception = Assert.ThrowsExactly<ArgumentNullException>(
+            () => ReconciliationEnvelope<string>.ForCompletionAnswer(null!));
+
+        Assert.AreEqual("completionAnswer", exception.ParamName);
     }
 
 

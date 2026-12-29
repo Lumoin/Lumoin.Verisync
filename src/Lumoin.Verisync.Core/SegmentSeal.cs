@@ -145,6 +145,10 @@ public sealed class SegmentSeal<TProof>: IEquatable<SegmentSeal<TProof>>
     /// </summary>
     /// <param name="previous">The preceding seal, or <see langword="null"/> when this should be the first seal.</param>
     /// <returns><see langword="null"/> when the link holds, or an error message describing the break.</returns>
+    /// <remarks>
+    /// A seal that ends at <see cref="ulong.MaxValue"/> covers the last entry index there is, so no link onto
+    /// it holds: entry index zero does not follow it.
+    /// </remarks>
     public string? VerifyLink(SegmentSeal<TProof>? previous)
     {
         if(previous is null)
@@ -170,6 +174,12 @@ public sealed class SegmentSeal<TProof>: IEquatable<SegmentSeal<TProof>>
         if(!PreviousSealDigest.Value.Span.SequenceEqual(previous.Digest.Span))
         {
             return "the previous seal digest does not match the preceding seal";
+        }
+
+        //The successor's start is computed below by adding one, which would wrap to entry index zero here.
+        if(previous.LastIndex == ulong.MaxValue)
+        {
+            return "the preceding seal ends at the last entry index, so no seal can follow it";
         }
 
         if(FirstIndex != previous.LastIndex + 1)

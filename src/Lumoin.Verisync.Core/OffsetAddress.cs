@@ -11,10 +11,8 @@ namespace Lumoin.Verisync.Core;
 /// </summary>
 /// <remarks>
 /// <para>
-/// A reference type is load-bearing: the anchor-translation seam returns <c>TAnchor?</c> for an
-/// unconstrained <c>TAnchor</c>, which is a real nullable only when the type is a reference type, so a
-/// class is what carries the fail-closed <see langword="null"/> through the seam and keeps every null
-/// assertion meaningful.
+/// It is a reference type so no default value of it exists: a zeroed struct would name the first base
+/// element of generation zero without anyone having said so.
 /// </para>
 /// <para>
 /// Every construction path is canonical, so structural equality is meaningful for every shape: a base

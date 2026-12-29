@@ -59,7 +59,7 @@ internal sealed class CheckpointSealTests
         //The live sequence is compacted: b is dropped and served through the translation map onto a.
         string[] expectedValues = ["a"];
         Assert.AreSequenceEqual(expectedValues, afterSeal.Values.ToArray());
-        Assert.AreEqual(idA, afterSeal.Live.TranslateAnchor(idB));
+        Assert.AreEqual(Translated.Nearest(idA), afterSeal.Live.TranslateAnchor(idB));
     }
 
 
@@ -308,7 +308,7 @@ internal sealed class CheckpointSealTests
     /// A strategy that certifies no projection cannot seal: the plain non-compacting RGA strategy throws.
     /// </summary>
     /// <remarks>
-    /// offset.v2 satisfies the seal preconditions, pinned here by a minimal smoke seal — the offset seal
+    /// The offset strategy satisfies the seal preconditions, pinned here by a minimal smoke seal — the offset seal
     /// end-to-end suite lives in OffsetCheckpointSealTests.
     /// </remarks>
     [TestMethod]

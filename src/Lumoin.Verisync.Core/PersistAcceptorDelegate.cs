@@ -41,15 +41,19 @@ namespace Lumoin.Verisync.Core;
 /// than restored.
 /// </para>
 /// <para>
+/// A store that hands back an older state it once acknowledged, such as a restored backup or a write the
+/// store reported durable and lost, is indistinguishable to the library from a healthy store, and the
+/// protocol's safety rests on the host's store not doing that.
+/// </para>
+/// <para>
 /// Throwing prevents the reply from being sent, which is the correct fail-closed behavior: an unpersisted
 /// promise must never be observable, so a host whose durable store is unavailable should throw rather than
 /// let the reply escape. The exception then propagates out of <see cref="ConsensusNode{TValue}.RunAsync"/>,
 /// and a later delivery finds the state still unpersisted and retries the write before any reply is sent.
 /// </para>
 /// <para>
-/// The trivial no-durability implementation — <c>(acceptor, cancellationToken) =&gt; ValueTask.CompletedTask</c>
-/// — reproduces today's in-memory behavior, which is suitable for tests and ephemeral clusters that need not
-/// survive a restart.
+/// A host runs without durability by passing <see cref="EphemeralPersistence.Acceptor{TValue}"/>. Nothing
+/// survives a restart then, which suits tests and clusters that need not survive one.
 /// </para>
 /// </remarks>
 public delegate ValueTask PersistAcceptorDelegate<TValue>(FastAcceptor<TValue> acceptor, CancellationToken cancellationToken);

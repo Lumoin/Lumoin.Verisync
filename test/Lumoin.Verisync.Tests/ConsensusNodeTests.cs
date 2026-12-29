@@ -245,10 +245,10 @@ internal sealed class ConsensusNodeTests
 
 
     [TestMethod]
-    public async Task NullPersistDelegateSendsRepliesImmediately()
+    public async Task EphemeralPersistenceSendsRepliesImmediately()
     {
-        //Omitting the persist delegate reproduces the in-memory behavior: every reply is sent, nothing is
-        //persisted, and the node's state still advances exactly as Handle dictates.
+        //Under the delegate that keeps nothing every reply is sent, nothing is persisted, and the node's state
+        //still advances exactly as Handle dictates.
         ConsensusNode<string> node = new();
         Channel<ConsensusRequest<string>> requests = Channel.CreateUnbounded<ConsensusRequest<string>>();
         List<ConsensusReply<string>> replies = [];
@@ -264,7 +264,7 @@ internal sealed class ConsensusNodeTests
         await requests.Writer.WriteAsync(new AcceptRequest<string>(FastBallot.Classic(2, R1), "v"), TestContext.CancellationToken).ConfigureAwait(false);
         requests.Writer.Complete();
 
-        await node.RunAsync(requests.Reader.ReadAllAsync(TestContext.CancellationToken), SendReply, cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
+        await node.RunAsync(requests.Reader.ReadAllAsync(TestContext.CancellationToken), SendReply, EphemeralPersistence.Acceptor<string>(), TestContext.CancellationToken).ConfigureAwait(false);
 
         Assert.HasCount(2, replies);
         Assert.IsTrue(((PrepareReply<string>)replies[0]).Promised);
@@ -402,7 +402,7 @@ internal sealed class ConsensusNodeTests
         requests.Writer.Complete();
 
         ArgumentNullException refusal = await Assert.ThrowsExactlyAsync<ArgumentNullException>(
-            async () => await node.RunAsync(requests.Reader.ReadAllAsync(TestContext.CancellationToken), null!, cancellationToken: TestContext.CancellationToken).ConfigureAwait(false)).ConfigureAwait(false);
+            async () => await node.RunAsync(requests.Reader.ReadAllAsync(TestContext.CancellationToken), null!, EphemeralPersistence.Acceptor<string>(), TestContext.CancellationToken).ConfigureAwait(false)).ConfigureAwait(false);
 
         Assert.AreEqual("sendReply", refusal.ParamName);
     }
@@ -433,7 +433,7 @@ internal sealed class ConsensusNodeTests
         ValueTask SendReply(ConsensusReply<string> reply, CancellationToken token) => ValueTask.CompletedTask;
 
         ArgumentNullException refusal = await Assert.ThrowsExactlyAsync<ArgumentNullException>(
-            async () => await node.RunAsync(null!, SendReply, cancellationToken: TestContext.CancellationToken).ConfigureAwait(false)).ConfigureAwait(false);
+            async () => await node.RunAsync(null!, SendReply, EphemeralPersistence.Acceptor<string>(), TestContext.CancellationToken).ConfigureAwait(false)).ConfigureAwait(false);
 
         Assert.AreEqual("requests", refusal.ParamName);
     }
@@ -475,7 +475,7 @@ internal sealed class ConsensusNodeTests
     /// <remarks>
     /// Each half parks the loop at exactly one await while the counting context is current. The first half parks
     /// it on the persist, with a reply sink that completes at once; the second parks it on the reply, with no
-    /// durability hook. Both request streams are filled and completed before the loop starts, so reading them
+    /// durable write at all. Both request streams are filled and completed before the loop starts, so reading them
     /// never parks it.
     /// </remarks>
     [TestMethod]
@@ -534,7 +534,7 @@ internal sealed class ConsensusNodeTests
         await replyingRequests.Writer.WriteAsync(new PrepareRequest<string>(FastBallot.Classic(2, R1)), TestContext.CancellationToken).ConfigureAwait(false);
         replyingRequests.Writer.Complete();
 
-        Task replyingRun = replyContext.Start(() => replying.RunAsync(replyingRequests.Reader.ReadAllAsync(TestContext.CancellationToken), SendWhenReleased, cancellationToken: TestContext.CancellationToken));
+        Task replyingRun = replyContext.Start(() => replying.RunAsync(replyingRequests.Reader.ReadAllAsync(TestContext.CancellationToken), SendWhenReleased, EphemeralPersistence.Acceptor<string>(), TestContext.CancellationToken));
 
         //The loop is parked on the reply: the sink holds it and has not released it.
         Assert.HasCount(1, replyingReplies);
@@ -553,7 +553,7 @@ internal sealed class ConsensusNodeTests
     /// first request read is what parks it, and the loop must resume off the context rather than posting back.
     /// </summary>
     /// <remarks>
-    /// The persist hook is omitted and the reply sink completes at once, so the request read is the only await
+    /// The persist hook keeps nothing and the reply sink completes at once, so the request read is the only await
     /// in the loop that can park it here, and only a continuation captured there can post back to the context.
     /// </remarks>
     [TestMethod]
@@ -572,7 +572,7 @@ internal sealed class ConsensusNodeTests
         }
 
         //Nothing has been written yet, so the loop parks on the request read itself.
-        Task run = context.Start(() => node.RunAsync(requests.Reader.ReadAllAsync(TestContext.CancellationToken), SendReply, cancellationToken: TestContext.CancellationToken));
+        Task run = context.Start(() => node.RunAsync(requests.Reader.ReadAllAsync(TestContext.CancellationToken), SendReply, EphemeralPersistence.Acceptor<string>(), TestContext.CancellationToken));
 
         Assert.IsFalse(run.IsCompleted);
         Assert.IsEmpty(replies);

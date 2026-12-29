@@ -1,5 +1,6 @@
 using Lumoin.Verisync.Core;
 using System;
+using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Text.Json;
 
@@ -17,9 +18,12 @@ namespace Lumoin.Verisync.Json;
 /// element value, since the element is application-defined. The decoder validates fail-closed
 /// (<see cref="JsonException"/>) on anything no honest sender produces — an unknown type, malformed or
 /// wrong-length hex, a negative start index, a non-positive absorbed count, an empty or duplicate-bearing
-/// array. The deserializer is verifying: it pins the LOCAL contract and rejects an offer that does not match
-/// it and any hex field whose decoded width is wrong, so a contract mismatch throws before any symbol is
-/// absorbed.
+/// array. The deserializer pins the local contract's widths and rejects any item or symbol field whose decoded
+/// width is wrong. A well-formed offer is delivered even when it does not match the local contract: the
+/// <see cref="AntiEntropySession{TElement}"/> compares the two and answers the peer with a refusal, over this
+/// codec as over any other. A context entry's <c>count</c> and a dropped dot's <c>counter</c> are bare numbers
+/// over the whole range of <see cref="long"/>, so a consumer that parses numbers as IEEE doubles rounds one
+/// above 2^53.
 /// </remarks>
 public static class ReconciliationJson
 {
@@ -31,6 +35,8 @@ public static class ReconciliationJson
     private const string ContextType = "context";
     private const string DropType = "drop";
     private const string CompletionType = "completion";
+    private const string CompletionAnswerType = "completionAnswer";
+    private const string ContinueType = "continue";
 
     private const string ContentHashDomain = "contentHash";
     private const string StructuralDomain = "structural";
@@ -58,7 +64,9 @@ public static class ReconciliationJson
                 + (envelope.Elements is null ? 0 : 1)
                 + (envelope.Context is null ? 0 : 1)
                 + (envelope.Drop is null ? 0 : 1)
-                + (envelope.Completion is null ? 0 : 1);
+                + (envelope.Completion is null ? 0 : 1)
+                + (envelope.CompletionAnswer is null ? 0 : 1)
+                + (envelope.Continue is null ? 0 : 1);
             if(payloadCount != 1)
             {
                 throw new ArgumentException($"A reconciliation envelope must carry exactly one payload, but it carries {payloadCount}.", nameof(envelope));
@@ -109,6 +117,18 @@ public static class ReconciliationJson
                 writer.WritePropertyName("payload");
                 WriteCompletion(writer, completion);
             }
+            else if(envelope.CompletionAnswer is { } completionAnswer)
+            {
+                writer.WriteString("type", CompletionAnswerType);
+                writer.WritePropertyName("payload");
+                WriteCompletionAnswer(writer, completionAnswer);
+            }
+            else if(envelope.Continue is not null)
+            {
+                writer.WriteString("type", ContinueType);
+                writer.WritePropertyName("payload");
+                WriteContinue(writer);
+            }
             else
             {
                 writer.WriteString("type", DropType);
@@ -123,7 +143,7 @@ public static class ReconciliationJson
 
     /// <summary>Creates a verifying deserializer for <see cref="ReconciliationEnvelope{TElement}"/>.</summary>
     /// <typeparam name="TElement">The application element type.</typeparam>
-    /// <param name="contract">The local contract the deserializer pins; a non-matching offer is rejected.</param>
+    /// <param name="contract">The local contract whose item and checksum widths every item and symbol must have. An offer is not compared with it.</param>
     /// <param name="readElement">
     /// Reads an element value from a JSON element. The codec hands this the raw <see cref="JsonElement"/> of
     /// the element value without asserting its kind, so a hostile peer can present any kind there; an
@@ -139,14 +159,14 @@ public static class ReconciliationJson
 
         return JsonMessageGuard.FailClosed<ReconciliationEnvelope<TElement>>(payload =>
         {
-            using JsonDocument document = JsonDocument.Parse(payload);
+            using JsonDocument document = JsonDocument.Parse(payload, JsonMessageGuard.DocumentOptions);
             JsonElement root = RequireObject(document.RootElement, "A reconciliation envelope");
             string type = ReadString(RequireProperty(root, "type", "A reconciliation envelope"), "The envelope type");
             JsonElement payloadElement = RequireObject(RequireProperty(root, "payload", "A reconciliation envelope"), "The envelope payload");
 
             return type switch
             {
-                OfferType => ReconciliationEnvelope<TElement>.ForOffer(ReadOffer(payloadElement, contract)),
+                OfferType => ReconciliationEnvelope<TElement>.ForOffer(ReadOffer(payloadElement)),
                 SymbolsType => ReconciliationEnvelope<TElement>.ForSymbols(ReadSymbols(payloadElement, contract)),
                 DoneType => ReconciliationEnvelope<TElement>.ForDone(ReadDone(payloadElement)),
                 FetchType => ReconciliationEnvelope<TElement>.ForFetch(ReadFetch(payloadElement, contract)),
@@ -154,6 +174,8 @@ public static class ReconciliationJson
                 ContextType => ReconciliationEnvelope<TElement>.ForContext(ReadContext(payloadElement)),
                 DropType => ReconciliationEnvelope<TElement>.ForDrop(ReadDrop(payloadElement)),
                 CompletionType => ReconciliationEnvelope<TElement>.ForCompletion(ReadCompletion(payloadElement)),
+                CompletionAnswerType => ReconciliationEnvelope<TElement>.ForCompletionAnswer(ReadCompletionAnswer(payloadElement)),
+                ContinueType => ReconciliationEnvelope<TElement>.ForContinue(new ReconciliationContinue()),
                 _ => throw new JsonException($"Unknown reconciliation envelope type '{type}'.")
             };
         });
@@ -171,7 +193,8 @@ public static class ReconciliationJson
     }
 
 
-    private static ReconciliationOffer ReadOffer(JsonElement element, ReconciliationContract contract)
+    /// <summary>Reads a well-formed offer whether or not it matches the local contract, which is the session's to judge.</summary>
+    private static ReconciliationOffer ReadOffer(JsonElement element)
     {
         ReconciliationItemDomain itemDomain = ReadDomain(ReadString(RequireProperty(element, "itemDomain", "An offer"), "An item domain"));
         int itemWidth = ReadInt32(RequireProperty(element, "itemWidth", "An offer"), "An item width");
@@ -182,13 +205,7 @@ public static class ReconciliationJson
             throw new JsonException($"A key check must decode to eight bytes, got {keyCheck.Length}.");
         }
 
-        ReconciliationOffer offer = Construct(() => new ReconciliationOffer(itemDomain, itemWidth, checksumWidth, keyCheck));
-        if(!offer.Matches(contract))
-        {
-            throw new JsonException("The offer does not match the local reconciliation contract; the session must abort before any symbol flows.");
-        }
-
-        return offer;
+        return Construct(() => new ReconciliationOffer(itemDomain, itemWidth, checksumWidth, keyCheck));
     }
 
 
@@ -275,6 +292,7 @@ public static class ReconciliationJson
         }
 
         writer.WriteEndArray();
+        writer.WriteBoolean("last", fetch.IsLast);
         writer.WriteEndObject();
     }
 
@@ -300,8 +318,9 @@ public static class ReconciliationJson
         }
 
         ImmutableArray<ReadOnlyMemory<byte>> built = items.MoveToImmutable();
+        bool isLast = ReadBoolean(RequireProperty(element, "last", "A fetch"), "A last field");
 
-        return Construct(() => new ReconciliationFetch(built));
+        return Construct(() => new ReconciliationFetch(built, isLast));
     }
 
 
@@ -319,6 +338,7 @@ public static class ReconciliationJson
         }
 
         writer.WriteEndArray();
+        writer.WriteBoolean("last", elements.IsLast);
         writer.WriteEndObject();
     }
 
@@ -346,8 +366,9 @@ public static class ReconciliationJson
         }
 
         ImmutableArray<ReconciliationElementEntry<TElement>> built = entries.MoveToImmutable();
+        bool isLast = ReadBoolean(RequireProperty(element, "last", "An elements message"), "A last field");
 
-        return Construct(() => new ReconciliationElements<TElement>(built));
+        return Construct(() => new ReconciliationElements<TElement>(built, isLast));
     }
 
 
@@ -374,14 +395,20 @@ public static class ReconciliationJson
     {
         JsonElement entriesElement = RequireArray(RequireProperty(element, "entries", "A context"), "A context entries field");
         ImmutableArray<ReplicaCounterEntry>.Builder entries = ImmutableArray.CreateBuilder<ReplicaCounterEntry>(entriesElement.GetArrayLength());
+        HashSet<ReplicaId> named = new(entriesElement.GetArrayLength());
         foreach(JsonElement rawEntry in entriesElement.EnumerateArray())
         {
             JsonElement entryElement = RequireObject(rawEntry, "A context entry");
             ImmutableArray<byte> replica = ReadReplica(RequireProperty(entryElement, "replica", "A context entry"), "A context entry replica");
-            int count = ReadInt32(RequireProperty(entryElement, "count", "A context entry"), "A context entry count");
+            long count = ReadInt64(RequireProperty(entryElement, "count", "A context entry"), "A context entry count");
             if(count < 0)
             {
                 throw new JsonException($"A context entry count cannot be negative, got {count}.");
+            }
+
+            if(!named.Add(ReplicaId.FromSpan(replica.AsSpan())))
+            {
+                throw new JsonException("A context names a replica more than once.");
             }
 
             entries.Add(new ReplicaCounterEntry(replica, count));
@@ -422,7 +449,7 @@ public static class ReconciliationJson
         {
             JsonElement dotElement = RequireObject(rawDot, "A drop dot");
             ImmutableArray<byte> replica = ReadReplica(RequireProperty(dotElement, "replica", "A drop dot"), "A drop dot replica");
-            int counter = ReadInt32(RequireProperty(dotElement, "counter", "A drop dot"), "A drop dot counter");
+            long counter = ReadInt64(RequireProperty(dotElement, "counter", "A drop dot"), "A drop dot counter");
             dots.Add(new DotState(replica, counter));
         }
 
@@ -445,6 +472,47 @@ public static class ReconciliationJson
         int transferCount = ReadNonNegativeInt(RequireProperty(element, "transferCount", "A completion"), "A transfer count");
 
         return Construct(() => new ReconciliationCompletion(transferCount));
+    }
+
+
+    private static void WriteCompletionAnswer(Utf8JsonWriter writer, ReconciliationCompletionAnswer answer)
+    {
+        writer.WriteStartObject();
+        writer.WriteBoolean("landed", answer.IsLanded);
+        if(answer.Refusal is { } refusal)
+        {
+            writer.WriteString("refusal", refusal);
+        }
+
+        writer.WriteEndObject();
+    }
+
+
+    /// <summary>Reads a completion answer, accepting a refusal exactly when the exchange did not land.</summary>
+    private static ReconciliationCompletionAnswer ReadCompletionAnswer(JsonElement element)
+    {
+        bool landed = ReadBoolean(RequireProperty(element, "landed", "A completion answer"), "A landed field");
+        if(landed)
+        {
+            if(element.TryGetProperty("refusal", out _))
+            {
+                throw new JsonException("A landed completion answer must not carry a 'refusal' field.");
+            }
+
+            return ReconciliationCompletionAnswer.Landed;
+        }
+
+        string refusal = ReadString(RequireProperty(element, "refusal", "A refused completion answer"), "A refusal");
+
+        return Construct(() => ReconciliationCompletionAnswer.Refused(refusal));
+    }
+
+
+    /// <summary>Writes the empty payload object of a continue frame.</summary>
+    private static void WriteContinue(Utf8JsonWriter writer)
+    {
+        writer.WriteStartObject();
+        writer.WriteEndObject();
     }
 
 
@@ -524,6 +592,17 @@ public static class ReconciliationJson
     }
 
 
+    private static bool ReadBoolean(JsonElement element, string label)
+    {
+        return element.ValueKind switch
+        {
+            JsonValueKind.True => true,
+            JsonValueKind.False => false,
+            _ => throw new JsonException($"{label} must be a JSON boolean.")
+        };
+    }
+
+
     private static int ReadInt32(JsonElement element, string label)
     {
         //A non-number kind, a fractional value, or a value outside the Int32 range all fail closed here
@@ -531,6 +610,18 @@ public static class ReconciliationJson
         if(element.ValueKind != JsonValueKind.Number || !element.TryGetInt32(out int value))
         {
             throw new JsonException($"{label} must be a 32-bit integer.");
+        }
+
+        return value;
+    }
+
+
+    /// <summary>Reads a logical counter, refusing a non-number, a fraction, and a value outside the 64-bit range.</summary>
+    private static long ReadInt64(JsonElement element, string label)
+    {
+        if(element.ValueKind != JsonValueKind.Number || !element.TryGetInt64(out long value))
+        {
+            throw new JsonException($"{label} must be a 64-bit integer.");
         }
 
         return value;

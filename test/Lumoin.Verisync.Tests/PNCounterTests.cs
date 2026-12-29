@@ -170,11 +170,12 @@ internal sealed class PNCounterTests
     public void IncrementInheritsGCounterOverflowGuard()
     {
         //PNCounter wraps two GCounters, so the checked-arithmetic guard carries over to its increment half.
-        PNCounter atMax = PNCounter.Empty.Increment(R1, int.MaxValue);
+        PNCounter atMax = PNCounter.Empty.Increment(R1, long.MaxValue);
 
         Assert.ThrowsExactly<OverflowException>(() => atMax.Increment(R1, 1));
 
-        Assert.AreEqual(int.MaxValue, atMax.Value);
+        Assert.AreEqual(long.MaxValue, atMax.Value);
+        Assert.AreEqual(-long.MaxValue, PNCounter.Empty.Decrement(R1, long.MaxValue).Value);
     }
 
 

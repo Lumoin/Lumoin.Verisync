@@ -266,16 +266,17 @@ internal sealed class QuePaxaVersionedNodeStateTests
         QuePaxaLeaderSchedule schedule = Schedule();
         VersionedValue<string> committed = Record(4UL, Second);
 
-        Assert.AreEqual(ProposerLane.For(Second), schedule.LeaderFor(Second));
+        Assert.AreEqual(ProposerLane.For(Second), schedule.LeaderFor(Second, ProposerEpoch.First));
 
         //Every shape of wrong leader there is: the configured order's head, which is what a restore falling
         //back on configuration rather than derivation would supply; another member; a second lane of the right
-        //replica, which the binding declines because it binds a lane rather than a replica; and none at all.
-        ProposerLane?[] wrong = [ProposerLane.For(First), ProposerLane.For(Third), new ProposerLane(Second, 1), null];
+        //replica, which the binding declines because it binds a lane rather than a replica; the right replica's
+        //lane zero under an epoch the record does not name; and none at all.
+        ProposerLane?[] wrong = [ProposerLane.For(First), ProposerLane.For(Third), new ProposerLane(Second, ProposerEpoch.First, 1), ProposerLane.For(Second, new ProposerEpoch(1UL)), null];
 
         foreach(ProposerLane? leader in wrong)
         {
-            TestContext.WriteLine(string.Create(CultureInfo.InvariantCulture, $"stored leader {Describe(leader)} against derived {Describe(schedule.LeaderFor(Second))}"));
+            TestContext.WriteLine(string.Create(CultureInfo.InvariantCulture, $"stored leader {Describe(leader)} against derived {Describe(schedule.LeaderFor(Second, ProposerEpoch.First))}"));
 
             QuePaxaVersionedNodeState<string> state = new(FirstHost, committed, new RegisterVersion(5UL), leader, Configuration, RestorableRecorder());
 
@@ -289,7 +290,7 @@ internal sealed class QuePaxaVersionedNodeStateTests
         //so the derivation is leaderless and a stored leader is the disagreement.
         QuePaxaVersionedNodeState<string> leaderlessInstance = new(FirstHost, Record(4UL, Stranger), new RegisterVersion(5UL), ProposerLane.For(First), Configuration, RestorableRecorder());
 
-        Assert.IsNull(schedule.LeaderFor(Stranger));
+        Assert.IsNull(schedule.LeaderFor(Stranger, ProposerEpoch.First));
 
         StateRestoreException refusedLeaderless = Assert.ThrowsExactly<StateRestoreException>(() => QuePaxaVersionedNode<string>.FromState(Configuration, FirstHost, leaderlessInstance));
 
@@ -419,6 +420,34 @@ internal sealed class QuePaxaVersionedNodeStateTests
 
 
     /// <summary>
+    /// A host holding a record written under a later epoch restores the leader that epoch names, on the unwritten
+    /// register and on a written one, and refuses a reserved claim that differs from that leader in the epoch
+    /// alone.
+    /// </summary>
+    [TestMethod]
+    public void ARestoreDerivesTheLeadersEpochAndRefusesAnotherEpochsReservedClaim()
+    {
+        ProposerLane leader = ProposerLane.For(Second, new ProposerEpoch(5UL));
+        VersionedValue<string> committed = Record(4UL, Second) with { WriterEpoch = leader.Epoch };
+        QuePaxaVersionedNode<string> host = new(Configuration, FirstHost, committed);
+
+        Assert.AreEqual(leader, QuePaxaVersionedNode<string>.FromState(Configuration, FirstHost, host.ToState()).Recorder.ConfiguredLeader);
+
+        PrioritizedProposal<VersionedValue<string>> own = Reserved(leader, 5UL, Second, "a");
+        QuePaxaVersionedNodeState<string> led = new(FirstHost, committed, new RegisterVersion(5UL), leader, Configuration, new QuePaxaRecorderState<VersionedValue<string>>(Four, own, own, null));
+
+        Assert.AreEqual(leader, QuePaxaVersionedNode<string>.FromState(Configuration, FirstHost, led).Recorder.ConfiguredLeader);
+
+        //The first slot alone holds the foreign claim, so one rule and no other can refuse the state.
+        PrioritizedProposal<VersionedValue<string>> foreign = Reserved(ProposerLane.For(Second), 5UL, Second, "a");
+        QuePaxaVersionedNodeState<string> claimed = led with { Recorder = new QuePaxaRecorderState<VersionedValue<string>>(Four, foreign, own, null) };
+        StateRestoreException refused = Assert.ThrowsExactly<StateRestoreException>(() => QuePaxaVersionedNode<string>.FromState(Configuration, FirstHost, claimed));
+
+        Assert.AreEqual(StateRestoreRefusal.RecorderForeignClaimInFirstProposal, refused.Refusal);
+    }
+
+
+    /// <summary>
     /// A stale record that is internally consistent restores, and that is correct rather than a gap. The leader
     /// is a deterministic function of the record, so an old record yields exactly the leader its own instance
     /// ran under, and the version gate keeps the restored host from touching the live instance at all.
@@ -485,7 +514,7 @@ internal sealed class QuePaxaVersionedNodeStateTests
         QuePaxaRound<VersionedValue<string>> round = QuePaxaRound<VersionedValue<string>>.Begin(
             ProposerLane.For(Second),
             ProposerLane.For(Second),
-            new VersionedValue<string>(new RegisterVersion(5UL), Second, Configuration, "fast"));
+            new VersionedValue<string>(new RegisterVersion(5UL), Second, ProposerEpoch.First, 0, Configuration, "fast"));
 
         ImmutableArray<RecorderAnswer<VersionedValue<string>>> quorum =
         [
@@ -500,7 +529,7 @@ internal sealed class QuePaxaVersionedNodeStateTests
             $"decided at step {outcome.DecidedAt.Value} on {outcome.SummaryCount} answers of 3 hosts, one of them restored"));
 
         Assert.AreEqual(QuePaxaStepKind.Decided, outcome.Kind);
-        Assert.AreEqual(new VersionedValue<string>(new RegisterVersion(5UL), Second, Configuration, "fast"), outcome.DecidedValue);
+        Assert.AreEqual(new VersionedValue<string>(new RegisterVersion(5UL), Second, ProposerEpoch.First, 0, Configuration, "fast"), outcome.DecidedValue);
         Assert.AreEqual(round.Step, outcome.DecidedAt, "A decision above the step the round began at is more than one round trip.");
         Assert.AreEqual(Four, outcome.DecidedAt);
     }
@@ -553,7 +582,7 @@ internal sealed class QuePaxaVersionedNodeStateTests
     [TestMethod]
     public void TheSpentVersionSurfacesAsExhaustionOnBothHalvesOfTheSeam()
     {
-        VersionedValue<string> spent = new(RegisterVersion.MaxValue, Second, Configuration, "last");
+        VersionedValue<string> spent = new(RegisterVersion.MaxValue, Second, ProposerEpoch.First, 0, Configuration, "last");
         QuePaxaVersionedNode<string> host = new(Configuration, FirstHost, spent);
 
         ConsensusRefusedException snapshotting = Assert.ThrowsExactly<ConsensusRefusedException>(() => _ = host.ToState());
@@ -588,7 +617,7 @@ internal sealed class QuePaxaVersionedNodeStateTests
 
         //Second wrote the record and Second stays a member in every stored configuration below, so the leader
         //the restore derives is the same one the snapshot stores whichever of these it carries.
-        Assert.AreEqual(ProposerLane.For(Second), Schedule().LeaderFor(Second));
+        Assert.AreEqual(ProposerLane.For(Second), Schedule().LeaderFor(Second, ProposerEpoch.First));
 
         //A non-writer added, a non-writer removed, and the same members in another order, which is a different
         //configuration because the order is the hedging order and the first member is the bootstrap leader.
@@ -660,9 +689,11 @@ internal sealed class QuePaxaVersionedNodeStateTests
         Assert.AreNotEqual(Configuration.Cluster, ForeignChain.Cluster);
 
         //The record installs the foreign chain's configuration and the snapshot stores exactly that, so the
-        //snapshot is internally consistent and disagrees only with the genesis this host was handed.
-        VersionedValue<string> committed = new(new RegisterVersion(4UL), Second, ForeignChain, "committed");
-        QuePaxaVersionedNodeState<string> state = new(FirstHost, committed, new RegisterVersion(5UL), ProposerLane.For(Second), ForeignChain, RestorableRecorder());
+        //snapshot is internally consistent and disagrees only with the genesis this host was handed. The
+        //register is empty, because a proposal in it would name a chain of its own and bring a second rule in.
+        VersionedValue<string> committed = new(new RegisterVersion(4UL), Second, ProposerEpoch.First, 0, ForeignChain, "committed");
+        QuePaxaRecorderState<VersionedValue<string>> unwritten = new(RecorderStep.Zero, null, null, null);
+        QuePaxaVersionedNodeState<string> state = new(FirstHost, committed, new RegisterVersion(5UL), ProposerLane.For(Second), ForeignChain, unwritten);
 
         StateRestoreException refused = Assert.ThrowsExactly<StateRestoreException>(() => QuePaxaVersionedNode<string>.FromState(Configuration, FirstHost, state));
 
@@ -672,6 +703,127 @@ internal sealed class QuePaxaVersionedNodeStateTests
         //The same host restores under the genesis the store was written against, so it is the pairing that is
         //refused rather than the snapshot on its own.
         Assert.AreEqual(ForeignChain, QuePaxaVersionedNode<string>.FromState(ForeignChain, FirstHost, state).ActiveConfiguration);
+    }
+
+
+    /// <summary>
+    /// A register carrying, in any slot, a proposal whose record is not written at the version the host serves
+    /// is a register of another instance, and the restore refuses it. The register that differs by that one
+    /// record alone restores.
+    /// </summary>
+    [TestMethod]
+    public void FromStateRejectsAProposalWrittenAtAnotherVersionInAnySlot()
+    {
+        PrioritizedProposal<VersionedValue<string>> own = Ordinary(10, ProposerLane.For(Second), 5UL, Second, "a");
+        QuePaxaVersionedNodeState<string> honest = HoldingInEverySlot(own);
+
+        Assert.AreEqual(honest, QuePaxaVersionedNode<string>.FromState(Configuration, FirstHost, honest).ToState());
+
+        //The version below is what a tear leaves, the one above is the opposite tear, and a proposal with no
+        //record has no version at all. The key is unchanged, so no ordering or reserved-claim rule can fire.
+        PrioritizedProposal<VersionedValue<string>>[] foreign =
+        [
+            own with { Value = own.Value with { Version = new RegisterVersion(4UL) } },
+            own with { Value = own.Value with { Version = new RegisterVersion(6UL) } },
+            own with { Value = null! }
+        ];
+
+        foreach(PrioritizedProposal<VersionedValue<string>> proposal in foreign)
+        {
+            AssertRefusedInEverySlot(honest, proposal, StateRestoreRefusal.HostProposalVersionMismatch);
+        }
+    }
+
+
+    /// <summary>
+    /// A register carrying, in any slot, a proposal whose record names another chain is refused, and the
+    /// register that differs by that one field restores.
+    /// </summary>
+    [TestMethod]
+    public void FromStateRejectsAProposalOfAnotherChainInAnySlot()
+    {
+        PrioritizedProposal<VersionedValue<string>> own = Ordinary(10, ProposerLane.For(Second), 5UL, Second, "a");
+        QuePaxaVersionedNodeState<string> honest = HoldingInEverySlot(own);
+
+        Assert.AreEqual(honest, QuePaxaVersionedNode<string>.FromState(Configuration, FirstHost, honest).ToState());
+
+        AssertRefusedInEverySlot(honest, own with { Value = own.Value with { NextConfiguration = ForeignChain } }, StateRestoreRefusal.HostProposalForeignChain);
+
+        //The rule reads the chain and not the membership: a proposal to change the members of this chain is an
+        //ordinary reconfiguration standing in the register, and it restores.
+        QuePaxaVersionedNodeState<string> reconfiguring = HoldingInEverySlot(own with { Value = own.Value with { NextConfiguration = Configuration.With(Membership.Member(Fourth)) } });
+
+        Assert.AreEqual(reconfiguring, QuePaxaVersionedNode<string>.FromState(Configuration, FirstHost, reconfiguring).ToState());
+    }
+
+
+    /// <summary>
+    /// A register carrying, in any slot, a proposal whose record names another proposer than its key's owner is
+    /// refused, whichever of the replica, the epoch and the lane differs. The register that differs by that one
+    /// field restores, and so does one holding another proposer's proposal whole.
+    /// </summary>
+    [TestMethod]
+    public void FromStateRejectsAProposalWhoseRecordNamesAnotherProposerThanItsKeyInAnySlot()
+    {
+        PrioritizedProposal<VersionedValue<string>> own = Ordinary(10, ProposerLane.For(Second), 5UL, Second, "a");
+        QuePaxaVersionedNodeState<string> honest = HoldingInEverySlot(own);
+
+        Assert.AreEqual(honest, QuePaxaVersionedNode<string>.FromState(Configuration, FirstHost, honest).ToState());
+
+        PrioritizedProposal<VersionedValue<string>>[] mismatched =
+        [
+            own with { Value = own.Value with { Writer = Third } },
+            own with { Value = own.Value with { WriterEpoch = new ProposerEpoch(5UL) } },
+            own with { Value = own.Value with { WriterLane = 1 } }
+        ];
+
+        foreach(PrioritizedProposal<VersionedValue<string>> proposal in mismatched)
+        {
+            AssertRefusedInEverySlot(honest, proposal, StateRestoreRefusal.HostProposalProposerMismatch);
+        }
+
+        //The rule compares the two with each other and with nothing about this host, so a proposal of any other
+        //lane restores as long as its record names that lane.
+        QuePaxaVersionedNodeState<string> carried = HoldingInEverySlot(Ordinary(10, new ProposerLane(Third, new ProposerEpoch(5UL), 1), 5UL, Third, "b"));
+
+        Assert.AreEqual(carried, QuePaxaVersionedNode<string>.FromState(Configuration, FirstHost, carried).ToState());
+    }
+
+
+    /// <summary>
+    /// The two tears between a snapshot and the one a learn replaces it with, under one writer and one
+    /// membership so that every stored copy agrees with either record. The new record beside the old register
+    /// is refused, and the old record beside the new empty register is not, because it is field for field the
+    /// state of a host that has answered nothing.
+    /// </summary>
+    [TestMethod]
+    public void ATearAcrossALearnIsRefusedWhenItKeepsTheOldRegisterAndNotWhenItKeepsTheEmptyOne()
+    {
+        QuePaxaVersionedNode<string> host = new(Configuration, FirstHost, Record(4UL, Second));
+        QuePaxaVersionedNodeState<string> untouched = host.ToState();
+
+        _ = host.Handle(Request(5UL, new ProposalPriority(10), Second, "a"));
+
+        QuePaxaVersionedNodeState<string> before = host.ToState();
+
+        Assert.IsTrue(host.Learn(Record(5UL, Second)));
+
+        QuePaxaVersionedNodeState<string> after = host.ToState();
+
+        Assert.AreEqual(before.ConfiguredLeader, after.ConfiguredLeader);
+        Assert.AreEqual(before.ActiveConfiguration, after.ActiveConfiguration);
+
+        QuePaxaVersionedNodeState<string> oldRegister = after with { Recorder = before.Recorder };
+        StateRestoreException refused = Assert.ThrowsExactly<StateRestoreException>(() => QuePaxaVersionedNode<string>.FromState(Configuration, FirstHost, oldRegister));
+
+        Assert.AreEqual(StateRestoreRefusal.HostProposalVersionMismatch, refused.Refusal);
+        Assert.AreEqual("state", refused.ParamName);
+
+        //This equality is why the store and not the restore owes the whole write.
+        QuePaxaVersionedNodeState<string> emptyRegister = before with { Recorder = after.Recorder };
+
+        Assert.AreEqual(untouched, emptyRegister);
+        Assert.AreEqual(untouched, QuePaxaVersionedNode<string>.FromState(Configuration, FirstHost, emptyRegister).ToState());
     }
 
 
@@ -723,6 +875,53 @@ internal sealed class QuePaxaVersionedNodeStateTests
 
 
     /// <summary>
+    /// A host state serving version five whose register stands one step above the round's first and holds
+    /// <paramref name="proposal"/> in all three slots, which is the lowest step a prior aggregate exists at.
+    /// </summary>
+    /// <param name="proposal">The proposal every slot holds.</param>
+    /// <returns>The state.</returns>
+    private static QuePaxaVersionedNodeState<string> HoldingInEverySlot(PrioritizedProposal<VersionedValue<string>> proposal)
+    {
+        return new QuePaxaVersionedNodeState<string>(
+            FirstHost,
+            Record(4UL, Second),
+            new RegisterVersion(5UL),
+            ProposerLane.For(Second),
+            Configuration,
+            new QuePaxaRecorderState<VersionedValue<string>>(Four.Next(), proposal, proposal, proposal));
+    }
+
+
+    /// <summary>
+    /// Asserts that <paramref name="honest"/> is refused on <paramref name="expected"/> once
+    /// <paramref name="proposal"/> replaces the proposal in any single slot of its register.
+    /// </summary>
+    /// <param name="honest">A state that restores.</param>
+    /// <param name="proposal">The proposal placed in one slot at a time.</param>
+    /// <param name="expected">The rule that must refuse every placement.</param>
+    private void AssertRefusedInEverySlot(QuePaxaVersionedNodeState<string> honest, PrioritizedProposal<VersionedValue<string>> proposal, StateRestoreRefusal expected)
+    {
+        QuePaxaRecorderState<VersionedValue<string>>[] registers =
+        [
+            honest.Recorder with { First = proposal },
+            honest.Recorder with { CurrentAggregate = proposal },
+            honest.Recorder with { PriorAggregate = proposal }
+        ];
+
+        for(int slot = 0; slot < registers.Length; slot++)
+        {
+            TestContext.WriteLine(string.Create(CultureInfo.InvariantCulture, $"slot {slot} against {expected}"));
+
+            QuePaxaVersionedNodeState<string> state = honest with { Recorder = registers[slot] };
+            StateRestoreException refused = Assert.ThrowsExactly<StateRestoreException>(() => QuePaxaVersionedNode<string>.FromState(Configuration, FirstHost, state));
+
+            Assert.AreEqual(expected, refused.Refusal);
+            Assert.AreEqual("state", refused.ParamName);
+        }
+    }
+
+
+    /// <summary>
     /// A recorder state the recorder's own restore accepts under every configured leader, so that a rejection
     /// test using it can only be refused by the versioned cross-check it was written for.
     /// </summary>
@@ -754,7 +953,7 @@ internal sealed class QuePaxaVersionedNodeStateTests
     private static VersionedRecordRequest<VersionedValue<string>> Request(ulong version, ProposalPriority priority, ReplicaId owner, string value, RecorderStep? step = null)
     {
         RegisterVersion at = new(version);
-        VersionedValue<string> record = new(at, owner, Configuration, value);
+        VersionedValue<string> record = new(at, owner, ProposerEpoch.First, 0, Configuration, value);
         PrioritizedProposal<VersionedValue<string>> proposal = new(new ProposalKey(priority, ProposerLane.For(owner)), record);
 
         return new VersionedRecordRequest<VersionedValue<string>>(at, new RecordRequest<VersionedValue<string>>(step ?? Four, proposal));
@@ -772,7 +971,7 @@ internal sealed class QuePaxaVersionedNodeStateTests
     {
         return new PrioritizedProposal<VersionedValue<string>>(
             new ProposalKey(new ProposalPriority(priority), owner),
-            new VersionedValue<string>(new RegisterVersion(version), writer, Configuration, value));
+            new VersionedValue<string>(new RegisterVersion(version), writer, owner.Epoch, owner.Lane, Configuration, value));
     }
 
 
@@ -786,7 +985,7 @@ internal sealed class QuePaxaVersionedNodeStateTests
     {
         return new PrioritizedProposal<VersionedValue<string>>(
             new ProposalKey(ProposalPriority.Reserved, owner),
-            new VersionedValue<string>(new RegisterVersion(version), writer, Configuration, value));
+            new VersionedValue<string>(new RegisterVersion(version), writer, owner.Epoch, owner.Lane, Configuration, value));
     }
 
 
@@ -796,7 +995,7 @@ internal sealed class QuePaxaVersionedNodeStateTests
     /// <returns>The record.</returns>
     private static VersionedValue<string> Record(ulong version, ReplicaId writer)
     {
-        return new VersionedValue<string>(new RegisterVersion(version), writer, Configuration, "committed");
+        return new VersionedValue<string>(new RegisterVersion(version), writer, ProposerEpoch.First, 0, Configuration, "committed");
     }
 
 
@@ -809,7 +1008,7 @@ internal sealed class QuePaxaVersionedNodeStateTests
     /// <returns>The record.</returns>
     private static VersionedValue<string> RemovingItsWriter(ulong version, ReplicaId writer)
     {
-        return new VersionedValue<string>(new RegisterVersion(version), writer, Configuration.Without(writer), "committed");
+        return new VersionedValue<string>(new RegisterVersion(version), writer, ProposerEpoch.First, 0, Configuration.Without(writer), "committed");
     }
 
 

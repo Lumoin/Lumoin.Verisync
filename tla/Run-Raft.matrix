@@ -11,16 +11,49 @@
 # its positive runs prove nothing. A red run must also break the invariant named here, because a negative
 # that goes red on something else has stopped testing what it was written for.
 #
-# Each log pair is a negative and the positive it licenses, at identical constants. The bound a pair runs at
-# is the one its own negative goes red at, so it cannot be shortened without making the pair meaningless. All
-# four quotient the state space by ServerSymmetry, which is what keeps MCRaftLogFigure8 tractable at that
-# bound; the brute-force run over the same bound costs many times more, on whatever machine runs it.
+# Each positive follows the negatives it is paired with and differs from each of them in one constant, except
+# that MCRaftElectionFilterFirst also lets the outsider inject replies and its negative does not. The bound
+# a pair runs at is one its own negative goes red at, so a shorter bound has to show the same red before the
+# pair may use it. A witness follows its positive at the same constants and is an expected red as well: the
+# invariant it names says that what the positive is about never happens. Every log configuration quotients the
+# state space by ServerSymmetry, and MCRaftLogFigure8 leaves what each server knows committed out of its view as
+# well, which its negative does not, because the view is sound only where LeaderCompleteness holds. The two keep
+# that configuration tractable at its bound; a run without them costs many times more, on whatever machine runs it.
+# The rows of RunnerLoopEnd stand here because its loop is the Raft runner's as well as the versioned runner's.
 MCRaftElectionClosed.cfg	RaftElection.tla	green
 MCRaftElectionOutsiderUnguarded.cfg	RaftElection.tla	red	ElectionSafety
 MCRaftElectionOutsiderGuarded.cfg	RaftElection.tla	green
 MCRaftElectionTermInflation.cfg	RaftElection.tla	red	NoTermInflation
 MCRaftElectionFilterFirst.cfg	RaftElection.tla	green
-MCRaftLogVolatileReplicas.cfg	RaftLog.tla	red	CommittedIsDurableAtAQuorum
+MCRaftElectionImpersonated.cfg	RaftElection.tla	red	NoTermInflation
+MCRaftElectionSenderBound.cfg	RaftElection.tla	green
+MCRaftElectionSenderWitness.cfg	RaftElection.tla	red	NobodyElected
+MCRaftElectionStaleVote.cfg	RaftElection.tla	red	ElectionSafety
+MCRaftElectionKeptVotes.cfg	RaftElection.tla	red	ElectionSafety
+MCRaftElectionTwoTerms.cfg	RaftElection.tla	green
+MCRaftElectionTwoTermsWitness.cfg	RaftElection.tla	red	NoLeaderBesideAStaleGrant
+MCRaftElectionVolatileVote.cfg	RaftElection.tla	red	ElectionSafety
+MCRaftElectionDurableVote.cfg	RaftElection.tla	green
+MCRaftElectionRestartWitness.cfg	RaftElection.tla	red	NoElectionBesideARestartedCandidate
+MCRaftElectionForgottenDebt.cfg	RaftElection.tla	red	ElectionSafety
+MCRaftElectionKeptDebt.cfg	RaftElection.tla	green
+MCRaftElectionFailedWriteWitness.cfg	RaftElection.tla	red	NoElectionBesideAFailedWrite
+MCRaftLogVolatileCommit.cfg	RaftLog.tla	red	CommittedIsDurableAtAQuorum
+MCRaftLogVolatileReplicas.cfg	RaftLog.tla	red	LeaderCompleteness
 MCRaftLogDurable.cfg	RaftLog.tla	green
+MCRaftLogFollowerOverwrites.cfg	RaftLog.tla	red	CommittedEntriesStay
+MCRaftLogFollowerKeeps.cfg	RaftLog.tla	green
+MCRaftLogFollowerRefusesWitness.cfg	RaftLog.tla	red	NoFollowerRefuses
 MCRaftLogFigure8Withdrawn.cfg	RaftLog.tla	red	LeaderCompleteness
 MCRaftLogFigure8.cfg	RaftLog.tla	green
+MCRunnerLoopEndReleasesLast.cfg	RunnerLoopEnd.tla	red	EndedRunnerHoldsNoClaim
+MCRunnerLoopEndTellsBeforeRelease.cfg	RunnerLoopEnd.tla	red	ToldHostSeesTheEnd
+MCRunnerLoopEndFreshRefused.cfg	RunnerLoopEnd.tla	red	FreshRunnerIsNotRefused
+MCRunnerLoopEndTellsBeforeStatus.cfg	RunnerLoopEnd.tla	red	ToldHostSeesTheEnd
+MCRunnerLoopEndCompletesFirst.cfg	RunnerLoopEnd.tla	red	CallsEndAfterTheHost
+MCRunnerLoopEndReleasesTwice.cfg	RunnerLoopEnd.tla	red	OneLoopRuns
+MCRunnerLoopEndRefusedReleases.cfg	RunnerLoopEnd.tla	red	OneLoopRuns
+MCRunnerLoopEndRefusedUntold.cfg	RunnerLoopEnd.tla	red	HostIsToldOnce
+MCRunnerLoopEndHostFailureStops.cfg	RunnerLoopEnd.tla	red	NoCallIsLeftOpen
+MCRunnerLoopEndShipped.cfg	RunnerLoopEnd.tla	green
+MCRunnerLoopEndWitness.cfg	RunnerLoopEnd.tla	red	NoFreshRunnerRunsBesideAnEnd

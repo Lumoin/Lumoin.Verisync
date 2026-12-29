@@ -306,10 +306,10 @@ internal sealed class WanFastRoundContentionProbe
         //by firing it once: a writer whose messages are withheld is reported parked when the queue drains,
         //and a run that cannot drain within its event budget stops rather than spins.
         Assert.ThrowsExactly<InvalidOperationException>(() => _ = RunWanTrial(
-            SpreadDelays, writerCount: 1, WanLeadership.WriterZeroLeads, [0L], trialSeed: 1, eventBudget: WanEventBudget, withholdDelivery: true));
+            SpreadDelays, writerCount: 1, WanLeadership.WriterZeroLeads, [0L], trialSeed: 1, eventBudget: WanEventBudget, withholdDelivery: true, TestContext.CancellationToken));
 
         Assert.ThrowsExactly<InvalidOperationException>(() => _ = RunWanTrial(
-            SpreadDelays, writerCount: 1, WanLeadership.WriterZeroLeads, [0L], trialSeed: 1, eventBudget: 2, withholdDelivery: false));
+            SpreadDelays, writerCount: 1, WanLeadership.WriterZeroLeads, [0L], trialSeed: 1, eventBudget: 2, withholdDelivery: false, TestContext.CancellationToken));
 
         int ladderUnit = QuePaxaLeaderRoundTrip(SpreadDelays, 0);
         TestContext.WriteLine($"recorders={SiteCount}, quorum={QuePaxaQuorum} of {SiteCount}, writers at their site indices, trials={TrialsPerConfiguration}, jitter=0..{DefaultJitter - 1}ms per leg");
@@ -322,7 +322,7 @@ internal sealed class WanFastRoundContentionProbe
         //reserved template is the claim, so a wiring that stopped believing costs a draw this loop sees.
         for(int trial = 0; trial < TrialsPerConfiguration; trial++)
         {
-            WanWriterResult leader = RunWanTrial(SpreadDelays, 1, WanLeadership.WriterZeroLeads, [0L], WanTrialSeed(1, trial), WanEventBudget, withholdDelivery: false)[0];
+            WanWriterResult leader = RunWanTrial(SpreadDelays, 1, WanLeadership.WriterZeroLeads, [0L], WanTrialSeed(1, trial), WanEventBudget, withholdDelivery: false, TestContext.CancellationToken)[0];
             Assert.AreEqual(RecorderStep.RoundOnePhaseZero, leader.Outcome.DecidedAt, $"The uncontended believed leader must decide at the first step; trial {trial}.");
             Assert.AreEqual(1, leader.Outcome.Steps, $"The uncontended believed leader must decide in one step; trial {trial}.");
             Assert.AreEqual(Value(0), leader.Outcome.Value, $"The uncontended leader must decide its own value; trial {trial}.");
@@ -335,7 +335,7 @@ internal sealed class WanFastRoundContentionProbe
         //pattern, while a pump that silently fell back to the spread matrix cannot answer before 120ms.
         for(int trial = 0; trial < TrialsPerConfiguration; trial++)
         {
-            WanWriterResult leader = RunWanTrial(ClusteredDelays, 1, WanLeadership.WriterZeroLeads, [0L], WanTrialSeed(2, trial), WanEventBudget, withholdDelivery: false)[0];
+            WanWriterResult leader = RunWanTrial(ClusteredDelays, 1, WanLeadership.WriterZeroLeads, [0L], WanTrialSeed(2, trial), WanEventBudget, withholdDelivery: false, TestContext.CancellationToken)[0];
             Assert.AreEqual(1, leader.Outcome.Steps, $"The clustered uncontended leader must decide in one step; trial {trial}.");
             Assert.IsLessThan(90L, leader.DecisionTime, $"The clustered leader's decision must stay inside its region; trial {trial} took {leader.DecisionTime}ms.");
         }
@@ -345,7 +345,7 @@ internal sealed class WanFastRoundContentionProbe
         //none afterwards.
         for(int trial = 0; trial < TrialsPerConfiguration; trial++)
         {
-            WanWriterResult writer = RunWanTrial(SpreadDelays, 1, WanLeadership.AbsentLeader, [0L], WanTrialSeed(3, trial), WanEventBudget, withholdDelivery: false)[0];
+            WanWriterResult writer = RunWanTrial(SpreadDelays, 1, WanLeadership.AbsentLeader, [0L], WanTrialSeed(3, trial), WanEventBudget, withholdDelivery: false, TestContext.CancellationToken)[0];
             Assert.AreEqual(RoundOnePhaseTwo, writer.Outcome.DecidedAt, $"An uncontended non-leader must decide at round one phase two; trial {trial}.");
             Assert.AreEqual(3, writer.Outcome.Steps, $"An uncontended non-leader must decide in three steps; trial {trial}.");
             Assert.AreEqual(Value(0), writer.Outcome.Value, $"An uncontended non-leader must decide its own value; trial {trial}.");
@@ -375,7 +375,7 @@ internal sealed class WanFastRoundContentionProbe
             long decisionTotal = 0;
             for(int trial = 0; trial < TrialsPerConfiguration; trial++)
             {
-                WanWriterResult[] writers = RunWanTrial(SpreadDelays, WriterCount, WanLeadership.WriterZeroLeads, [0L, stagger, 2L * stagger], WanTrialSeed(10, trial), WanEventBudget, withholdDelivery: false);
+                WanWriterResult[] writers = RunWanTrial(SpreadDelays, WriterCount, WanLeadership.WriterZeroLeads, [0L, stagger, 2L * stagger], WanTrialSeed(10, trial), WanEventBudget, withholdDelivery: false, TestContext.CancellationToken);
                 for(int w = 0; w < writers.Length; w++)
                 {
                     WanWriterResult writer = writers[w];
@@ -444,7 +444,7 @@ internal sealed class WanFastRoundContentionProbe
         long fiveWriterStepTotal = 0;
         for(int trial = 0; trial < TrialsPerConfiguration; trial++)
         {
-            WanWriterResult[] writers = RunWanTrial(SpreadDelays, 5, WanLeadership.WriterZeroLeads, [0L, 0L, 0L, 0L, 0L], WanTrialSeed(20, trial), WanEventBudget, withholdDelivery: false);
+            WanWriterResult[] writers = RunWanTrial(SpreadDelays, 5, WanLeadership.WriterZeroLeads, [0L, 0L, 0L, 0L, 0L], WanTrialSeed(20, trial), WanEventBudget, withholdDelivery: false, TestContext.CancellationToken);
             bool beyondThree = false;
             for(int w = 0; w < writers.Length; w++)
             {
@@ -474,7 +474,7 @@ internal sealed class WanFastRoundContentionProbe
         long leaderlessStepTotal = 0;
         for(int trial = 0; trial < TrialsPerConfiguration; trial++)
         {
-            WanWriterResult[] writers = RunWanTrial(SpreadDelays, WriterCount, WanLeadership.Leaderless, [0L, 0L, 0L], WanTrialSeed(21, trial), WanEventBudget, withholdDelivery: false);
+            WanWriterResult[] writers = RunWanTrial(SpreadDelays, WriterCount, WanLeadership.Leaderless, [0L, 0L, 0L], WanTrialSeed(21, trial), WanEventBudget, withholdDelivery: false, TestContext.CancellationToken);
             for(int w = 0; w < writers.Length; w++)
             {
                 Assert.IsTrue(writers[w].Outcome.IsDecided, $"Every leaderless attempt must decide; writer {w}, trial {trial}.");
@@ -705,9 +705,10 @@ internal sealed class WanFastRoundContentionProbe
         long[] activations,
         ulong trialSeed,
         long eventBudget,
-        bool withholdDelivery)
+        bool withholdDelivery,
+        CancellationToken cancellationToken)
     {
-        var pump = new WanQuePaxaPump(delays, writerCount, leadership, activations, trialSeed, eventBudget, withholdDelivery);
+        var pump = new WanQuePaxaPump(delays, writerCount, leadership, activations, trialSeed, eventBudget, withholdDelivery, cancellationToken);
 
         return pump.Run();
     }
@@ -788,12 +789,14 @@ internal sealed class WanFastRoundContentionProbe
             long[] activations,
             ulong trialSeed,
             long eventBudget,
-            bool withholdDelivery)
+            bool withholdDelivery,
+            CancellationToken cancellationToken)
         {
             Delays = delays;
             TrialSeed = trialSeed;
             EventBudget = eventBudget;
             WithholdDelivery = withholdDelivery;
+            CancellationToken = cancellationToken;
             OwnerThread = Environment.CurrentManagedThreadId;
             Activations = activations;
             ProposerLane? leader = leadership switch
@@ -840,6 +843,9 @@ internal sealed class WanFastRoundContentionProbe
         private long EventBudget { get; }
 
         private bool WithholdDelivery { get; }
+
+        /// <summary>The token every proposal of the trial observes.</summary>
+        private CancellationToken CancellationToken { get; }
 
         private int OwnerThread { get; }
 
@@ -924,7 +930,7 @@ internal sealed class WanFastRoundContentionProbe
             switch(item.Kind)
             {
                 case WanEventKind.WriterStart:
-                    Tasks[item.Writer] = Proposers[item.Writer].ProposeAsync(BelievedLeader, Value(item.Writer), CancellationToken.None);
+                    Tasks[item.Writer] = Proposers[item.Writer].ProposeAsync(BelievedLeader, Value(item.Writer), CancellationToken);
                     break;
                 case WanEventKind.RequestArrival:
                     RecordReply<string> reply = Nodes[item.Recorder].Handle(item.Request!);

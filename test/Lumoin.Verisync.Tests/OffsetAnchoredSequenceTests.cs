@@ -7,7 +7,7 @@ using System.Linq;
 namespace Lumoin.Verisync.Tests;
 
 /// <summary>
-/// Focused coverage of <see cref="OffsetAnchoredSequence{TValue}"/> under offset.v2: both removal
+/// Focused coverage of <see cref="OffsetAnchoredSequence{TValue}"/> under the offset strategy: both removal
 /// kinds are dotted events that tick the context, compaction acts on the four-way retention taxonomy
 /// (unstable, stable-visible, stable-tombstoned-uncertified, stable-tombstoned-certified), the
 /// checkpoint is the dotted certified projection, and stale operands fail closed on the generation
@@ -161,7 +161,7 @@ internal sealed class OffsetAnchoredSequenceTests
         Assert.ThrowsExactly<ArgumentException>(() => sequence.InsertAfter(new OffsetAddress(OffsetAnchor.AtLive(foreign), 0), "x", R1));
         Assert.ThrowsExactly<ArgumentException>(() => sequence.Remove(new OffsetAddress(OffsetAnchor.Head, 0), R1));
         Assert.ThrowsExactly<ArgumentException>(() => sequence.Remove(new OffsetAddress(OffsetAnchor.AtBase(3), 0), R1));
-        Assert.ThrowsExactly<ArgumentNullException>(() => sequence.Remove(null!, R1));
+        Assert.ThrowsExactly<ArgumentNullException>(() => sequence.Remove((OffsetAddress)null!, R1));
         Assert.ThrowsExactly<ArgumentNullException>(() => sequence.Merge(null!));
         Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => OffsetAnchor.AtBase(-1));
         Assert.ThrowsExactly<ArgumentNullException>(() => OffsetAnchor.AtLive(null!));
@@ -420,10 +420,10 @@ internal sealed class OffsetAnchoredSequenceTests
         ImmutableArray<SequenceCheckpointEntry<string>> checkpoint = sequence.CertifiedProjection(frontier);
         OffsetAnchoredSequence<string> compacted = sequence.Compact(frontier, checkpoint);
 
-        OffsetAddress? translated = compacted.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtBase(1), 0));
-        Assert.AreEqual(new OffsetAddress(OffsetAnchor.AtBase(2), 1), translated);
+        AnchorTranslation<OffsetAddress>? translated = compacted.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtBase(1), 0));
+        Assert.AreEqual(Translated.Exact(new OffsetAddress(OffsetAnchor.AtBase(2), 1)), translated);
 
-        (OffsetAnchoredSequence<string> inserted, _) = compacted.InsertAfter(translated!, "after-b1", R2);
+        (OffsetAnchoredSequence<string> inserted, _) = compacted.InsertAfter(translated!.Anchor, "after-b1", R2);
         string[] expected = ["b0", "x", "b1", "after-b1", "b2"];
         Assert.AreSequenceEqual(expected, inserted.Values.ToArray());
     }
@@ -494,12 +494,11 @@ internal sealed class OffsetAnchoredSequenceTests
 
 
     /// <summary>
-    /// The map's §5a trace, green-but-unsound before offset.v2: a laggard that never saw the remove slips the
-    /// base gate (a tombstone-only drop leaves the base unchanged) and the union used to resurrect the element
-    /// cluster-wide.
+    /// The map's §5a trace: a laggard that never saw the remove slips the base gate, because a tombstone-only drop
+    /// leaves the base unchanged, and a plain union would resurrect the element cluster-wide.
     /// </summary>
     /// <remarks>
-    /// The stale-replay detector now fails it closed in both merge orders.
+    /// The stale-replay detector fails it closed in both merge orders.
     /// </remarks>
     [TestMethod]
     public void AStalePreRemoveLaggardFailsClosedAgainstACompactedRemove()
@@ -525,9 +524,9 @@ internal sealed class OffsetAnchoredSequenceTests
         (sequence, OffsetAddress x) = sequence.InsertAfter(new OffsetAddress(OffsetAnchor.AtBase(0), 0), "x", R1);
         Dot unknown = new(R2, 99);
 
-        Assert.AreEqual(new OffsetAddress(OffsetAnchor.Head, 0), sequence.TranslateAnchor(new OffsetAddress(OffsetAnchor.Head, 0)));
-        Assert.AreEqual(new OffsetAddress(OffsetAnchor.AtBase(0), 0), sequence.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtBase(0), 0)));
-        Assert.AreEqual(x, sequence.TranslateAnchor(x));
+        Assert.AreEqual(Translated.Exact(new OffsetAddress(OffsetAnchor.Head, 0)), sequence.TranslateAnchor(new OffsetAddress(OffsetAnchor.Head, 0)));
+        Assert.AreEqual(Translated.Exact(new OffsetAddress(OffsetAnchor.AtBase(0), 0)), sequence.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtBase(0), 0)));
+        Assert.AreEqual(Translated.Exact(x), sequence.TranslateAnchor(x));
         Assert.IsNull(sequence.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtLive(unknown), 0)));
         Assert.IsNull(sequence.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtBase(99), 0)));
     }
@@ -539,9 +538,46 @@ internal sealed class OffsetAnchoredSequenceTests
         OffsetAnchoredSequence<string> sequence = OffsetAnchoredSequence<string>.WithBase(Base);
         ImmutableArray<SequenceCheckpointEntry<string>> emptyCheckpoint = [];
 
-        Assert.ThrowsExactly<ArgumentNullException>(() => sequence.Compact(null!, emptyCheckpoint));
+        Assert.AreEqual("stabilityFrontier", Assert.ThrowsExactly<ArgumentNullException>(() => sequence.Compact(null!, emptyCheckpoint)).ParamName);
         Assert.ThrowsExactly<ArgumentException>(() => sequence.Compact(VectorClock.Empty, default));
         Assert.ThrowsExactly<ArgumentNullException>(() => sequence.TranslateAnchor(null!));
+    }
+
+
+    /// <summary>
+    /// Compact refuses an uninitialised checkpoint, a null entry, and an entry with a null dot, at either end, also
+    /// when the compaction would change nothing. The checkpoint each of them is made from compacts.
+    /// </summary>
+    [TestMethod]
+    public void CompactRefusesAMalformedCheckpoint()
+    {
+        OffsetAnchoredSequence<string> unchanged = OffsetAnchoredSequence<string>.WithBase(Base);
+        (OffsetAnchoredSequence<string> sequence, OffsetAddress x) = unchanged.InsertAfter(new OffsetAddress(OffsetAnchor.AtBase(0), 0), "x", R1);
+        VectorClock frontier = FrontierCovering(x.Anchor.LiveId!);
+        ImmutableArray<SequenceCheckpointEntry<string>> valid = sequence.CertifiedProjection(frontier);
+        int last = valid.Length - 1;
+
+        (string Name, ImmutableArray<SequenceCheckpointEntry<string>> Checkpoint, string Message)[] refused =
+        [
+            ("default array", default, "The checkpoint content is required."),
+            ("null first entry", valid.SetItem(0, null!), "A checkpoint cannot carry a null entry."),
+            ("null last entry", valid.SetItem(last, null!), "A checkpoint cannot carry a null entry."),
+            ("null first dot", valid.SetItem(0, valid[0] with { Dot = null! }), "A checkpoint entry cannot carry a null dot."),
+            ("null last dot", valid.SetItem(last, valid[last] with { Dot = null! }), "A checkpoint entry cannot carry a null dot.")
+        ];
+
+        Assert.HasCount(4, sequence.Compact(frontier, valid).Base);
+        Assert.AreSame(unchanged, unchanged.Compact(VectorClock.Empty, valid));
+
+        foreach((string name, ImmutableArray<SequenceCheckpointEntry<string>> checkpoint, string message) in refused)
+        {
+            ArgumentException thrown = Assert.ThrowsExactly<ArgumentException>(() => sequence.Compact(frontier, checkpoint), name);
+            ArgumentException thrownUnchanged = Assert.ThrowsExactly<ArgumentException>(() => unchanged.Compact(VectorClock.Empty, checkpoint), name);
+
+            Assert.AreEqual("checkpoint", thrown.ParamName, name);
+            Assert.Contains(message, thrown.Message, name);
+            Assert.AreEqual(thrown.Message, thrownUnchanged.Message, name);
+        }
     }
 
 
@@ -830,11 +866,11 @@ internal sealed class OffsetAnchoredSequenceTests
             Vertices: [],
             Tombstones: [],
             CompactedDotAnchors: [],
-            CompactedBaseOffsets: [new OffsetBaseAnchorEntry(0, headState), new OffsetBaseAnchorEntry(1, headState)]);
+            CompactedBaseOffsets: [new OffsetBaseAnchorEntry(0, headState, AnchorTranslationKind.Nearest), new OffsetBaseAnchorEntry(1, headState, AnchorTranslationKind.Nearest)]);
 
         OffsetAnchoredSequence<string> sequence = OffsetAnchoredSequence<string>.FromState(state);
 
-        int expectedBaseOffsetsHash = HashCode.Combine(0, OffsetAnchor.Head) ^ HashCode.Combine(1, OffsetAnchor.Head);
+        int expectedBaseOffsetsHash = HashCode.Combine(0, Translated.Nearest(OffsetAnchor.Head)) ^ HashCode.Combine(1, Translated.Nearest(OffsetAnchor.Head));
         int expected = HashCode.Combine(HashCode.Combine(0, VectorClock.Empty, 0), VectorClock.Empty, 0, 0, 0, 0, expectedBaseOffsetsHash);
         Assert.AreEqual(expected, sequence.GetHashCode());
     }
@@ -863,8 +899,8 @@ internal sealed class OffsetAnchoredSequenceTests
     {
         VectorClockState frontierState = VectorClock.Empty.Increment(R1).ToState();
         OffsetAnchorState head = new(-1, null);
-        OffsetAnchoredSequenceState<string> smaller = new(["v"], frontierState, 1, [], frontierState, [], [], [], [new OffsetBaseAnchorEntry(5, head)]);
-        OffsetAnchoredSequenceState<string> larger = new(["v"], frontierState, 1, [], frontierState, [], [], [], [new OffsetBaseAnchorEntry(9, head), new OffsetBaseAnchorEntry(10, head), new OffsetBaseAnchorEntry(11, head)]);
+        OffsetAnchoredSequenceState<string> smaller = new(["v"], frontierState, 1, [], frontierState, [], [], [], [new OffsetBaseAnchorEntry(5, head, AnchorTranslationKind.Nearest)]);
+        OffsetAnchoredSequenceState<string> larger = new(["v"], frontierState, 1, [], frontierState, [], [], [], [new OffsetBaseAnchorEntry(9, head, AnchorTranslationKind.Nearest), new OffsetBaseAnchorEntry(10, head, AnchorTranslationKind.Nearest), new OffsetBaseAnchorEntry(11, head, AnchorTranslationKind.Nearest)]);
         OffsetAnchoredSequence<string> a = OffsetAnchoredSequence<string>.FromState(smaller);
         OffsetAnchoredSequence<string> b = OffsetAnchoredSequence<string>.FromState(larger);
 
@@ -915,8 +951,8 @@ internal sealed class OffsetAnchoredSequenceTests
 
         (OffsetAnchoredSequence<string> withY, OffsetAddress y) = compacted.InsertAfter(new OffsetAddress(OffsetAnchor.AtBase(0), 1), "y", R2);
 
-        Assert.AreEqual(new OffsetAddress(OffsetAnchor.Head, 0), withY.TranslateAnchor(new OffsetAddress(OffsetAnchor.Head, 0)));
-        Assert.AreEqual(y, withY.TranslateAnchor(y));
+        Assert.AreEqual(Translated.Exact(new OffsetAddress(OffsetAnchor.Head, 0)), withY.TranslateAnchor(new OffsetAddress(OffsetAnchor.Head, 0)));
+        Assert.AreEqual(Translated.Exact(y), withY.TranslateAnchor(y));
     }
 
 
@@ -983,7 +1019,7 @@ internal sealed class OffsetAnchoredSequenceTests
         ImmutableArray<OffsetBaseAnchorEntry>.Builder baseOffsetsBuilder = ImmutableArray.CreateBuilder<OffsetBaseAnchorEntry>(scrambledOffsets.Length);
         foreach(int offset in scrambledOffsets)
         {
-            baseOffsetsBuilder.Add(new OffsetBaseAnchorEntry(offset, headState));
+            baseOffsetsBuilder.Add(new OffsetBaseAnchorEntry(offset, headState, AnchorTranslationKind.Nearest));
         }
 
         var state = new OffsetAnchoredSequenceState<string>(
@@ -1042,7 +1078,7 @@ internal sealed class OffsetAnchoredSequenceTests
         OffsetAnchoredSequence<string> sequence = OffsetAnchoredSequence<string>.WithBase(Base);
         (sequence, OffsetAddress x) = sequence.InsertAfter(new OffsetAddress(OffsetAnchor.AtBase(0), 0), "x", R1);
         Dot orphanTarget = new(R2, 99);
-        sequence = sequence.Remove(new OffsetAddress(OffsetAnchor.AtLive(orphanTarget), 0), R2);
+        sequence = sequence.Remove(new OffsetAddress(OffsetAnchor.AtLive(orphanTarget), 0), R1);
 
         VectorClock frontier = FrontierCovering(x.Anchor.LiveId!);
         OffsetAnchoredSequence<string> compacted = sequence.Compact(frontier, sequence.CertifiedProjection(frontier));
@@ -1127,9 +1163,9 @@ internal sealed class OffsetAnchoredSequenceTests
         OffsetAnchoredSequenceState<string> state = new(ImmutableArray<string>.Empty, frontierState, 3, [], frontierState, [], [], [], []);
         OffsetAnchoredSequence<string> sequence = OffsetAnchoredSequence<string>.FromState(state);
 
-        OffsetAddress? translated = sequence.TranslateAnchor(new OffsetAddress(OffsetAnchor.Head, 0));
+        AnchorTranslation<OffsetAddress>? translated = sequence.TranslateAnchor(new OffsetAddress(OffsetAnchor.Head, 0));
 
-        Assert.AreEqual(new OffsetAddress(OffsetAnchor.Head, 0), translated);
+        Assert.AreEqual(Translated.Exact(new OffsetAddress(OffsetAnchor.Head, 0)), translated);
     }
 
 
@@ -1153,7 +1189,7 @@ internal sealed class OffsetAnchoredSequenceTests
 
         //x's certified drop composed to the head sentinel in the first compaction (it was the only, and
         //therefore first, processed vertex over an empty base) must still compose to Head after the second.
-        Assert.AreEqual(new OffsetAddress(OffsetAnchor.Head, 0), compacted2.TranslateAnchor(x));
+        Assert.AreEqual(Translated.Nearest(new OffsetAddress(OffsetAnchor.Head, 0)), compacted2.TranslateAnchor(x));
     }
 
 
@@ -1167,6 +1203,7 @@ internal sealed class OffsetAnchoredSequenceTests
         Dot dropped1 = new(R1, 1);
         Dot dropped2 = new(R2, 1);
         VectorClockState emptyClock = new([]);
+        VectorClock context = FrontierCovering(dropped1, dropped2);
         OffsetAnchorState headState = new(-1, null);
 
         var state = new OffsetAnchoredSequenceState<string>(
@@ -1174,20 +1211,20 @@ internal sealed class OffsetAnchoredSequenceTests
             BaseFrontier: emptyClock,
             BaseGeneration: 0,
             RemovedBaseOffsets: [],
-            Context: emptyClock,
+            Context: context.ToState(),
             Vertices: [],
             Tombstones: [],
             CompactedDotAnchors:
             [
-                new OffsetTranslationEntry(new DotState(ImmutableArray.Create(R1.AsSpan()), 1), headState),
-                new OffsetTranslationEntry(new DotState(ImmutableArray.Create(R2.AsSpan()), 1), headState)
+                new OffsetTranslationEntry(new DotState(ImmutableArray.Create(R1.AsSpan()), 1), headState, AnchorTranslationKind.Nearest),
+                new OffsetTranslationEntry(new DotState(ImmutableArray.Create(R2.AsSpan()), 1), headState, AnchorTranslationKind.Nearest)
             ],
             CompactedBaseOffsets: []);
 
         OffsetAnchoredSequence<string> sequence = OffsetAnchoredSequence<string>.FromState(state);
 
-        int expectedDotAnchorsHash = HashCode.Combine(dropped1, OffsetAnchor.Head) ^ HashCode.Combine(dropped2, OffsetAnchor.Head);
-        int expected = HashCode.Combine(HashCode.Combine(0, VectorClock.Empty, 0), VectorClock.Empty, 0, 0, 0, expectedDotAnchorsHash, 0);
+        int expectedDotAnchorsHash = HashCode.Combine(dropped1, Translated.Nearest(OffsetAnchor.Head)) ^ HashCode.Combine(dropped2, Translated.Nearest(OffsetAnchor.Head));
+        int expected = HashCode.Combine(HashCode.Combine(0, VectorClock.Empty, 0), context, 0, 0, 0, expectedDotAnchorsHash, 0);
         Assert.AreEqual(expected, sequence.GetHashCode());
     }
 
@@ -1247,7 +1284,7 @@ internal sealed class OffsetAnchoredSequenceTests
 
         //x1 converted to base offset 1 in the first compaction; that positive offset must compose through
         //the second compaction's offset map, landing at base offset 2 of the new generation.
-        Assert.AreEqual(new OffsetAddress(OffsetAnchor.AtBase(2), 2), compacted2.TranslateAnchor(x1));
+        Assert.AreEqual(Translated.Exact(new OffsetAddress(OffsetAnchor.AtBase(2), 2)), compacted2.TranslateAnchor(x1));
     }
 
 
@@ -1274,7 +1311,7 @@ internal sealed class OffsetAnchoredSequenceTests
         int firstR2Index = int.MaxValue;
         for (int i = 0; i < dotAnchors.Length; i++)
         {
-            byte replicaByte = dotAnchors[i].Dropped.Replica[0];
+            byte replicaByte = dotAnchors[i].Consumed.Replica[0];
             if (replicaByte == 1)
             {
                 lastR1Index = i;
@@ -1312,7 +1349,8 @@ internal sealed class OffsetAnchoredSequenceTests
         Dot droppedD = new(R2, 1);
         OffsetAnchoredSequenceState<string> forged = seed.ToState() with
         {
-            CompactedDotAnchors = [new OffsetTranslationEntry(DotStateOf(droppedD), new OffsetAnchorState(-1, DotStateOf(v.Anchor.LiveId!)))]
+            Context = seed.CausalContext.Increment(R2).ToState(),
+            CompactedDotAnchors = [new OffsetTranslationEntry(DotStateOf(droppedD), new OffsetAnchorState(-1, DotStateOf(v.Anchor.LiveId!)), AnchorTranslationKind.Nearest)]
         };
         OffsetAnchoredSequence<string> loaded = OffsetAnchoredSequence<string>.FromState(forged);
 
@@ -1321,8 +1359,8 @@ internal sealed class OffsetAnchoredSequenceTests
         OffsetAnchoredSequence<string> compacted = loaded.Compact(frontier, loaded.CertifiedProjection(frontier));
 
         //D must translate to V's collapsed base anchor, never to the stale live anchor.
-        OffsetAddress? translated = compacted.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtLive(droppedD), 0));
-        Assert.AreEqual(new OffsetAddress(OffsetAnchor.AtBase(0), 0), translated);
+        AnchorTranslation<OffsetAddress>? translated = compacted.TranslateAnchor(new OffsetAddress(OffsetAnchor.AtLive(droppedD), 0));
+        Assert.AreEqual(Translated.Nearest(new OffsetAddress(OffsetAnchor.AtBase(0), 0)), translated);
     }
 
 
@@ -1432,13 +1470,36 @@ internal sealed class OffsetAnchoredSequenceTests
     [TestMethod]
     public void GetHashCodeDistinguishesDifferingVertexContent()
     {
-        (OffsetAnchoredSequence<string> a, _) = OffsetAnchoredSequence<string>.WithBase(Base).InsertAtHead("p", R1);
-        (a, _) = a.InsertAtHead("q", R2);
+        (OffsetAnchoredSequence<int> a, _) = OffsetAnchoredSequence<int>.WithBase([10, 11, 12]).InsertAtHead(0, R1);
+        (a, _) = a.InsertAtHead(1, R2);
 
-        (OffsetAnchoredSequence<string> b, _) = OffsetAnchoredSequence<string>.WithBase(Base).InsertAtHead("p", R1);
-        (b, _) = b.InsertAtHead("r", R2);
+        (OffsetAnchoredSequence<int> b, _) = OffsetAnchoredSequence<int>.WithBase([10, 11, 12]).InsertAtHead(0, R1);
+        (b, _) = b.InsertAtHead(2, R2);
 
         Assert.AreNotEqual(a.GetHashCode(), b.GetHashCode());
+    }
+
+
+    /// <summary>
+    /// The hash code reflects a change to one vertex's value among enough vertices that a fold which saturates
+    /// would hide it.
+    /// </summary>
+    /// <remarks>
+    /// The elements are integers because an integer is its own hash code, so the two values never share one.
+    /// </remarks>
+    [TestMethod]
+    public void GetHashCodeReflectsAChangedValueAmongManyVertices()
+    {
+        OffsetAnchoredSequence<int> baseline = OffsetAnchoredSequence<int>.WithBase([10, 11, 12]);
+        OffsetAnchoredSequence<int> altered = OffsetAnchoredSequence<int>.WithBase([10, 11, 12]);
+        for(int i = 0; i < 64; i++)
+        {
+            (baseline, _) = baseline.InsertAtHead(1, R1);
+            (altered, _) = altered.InsertAtHead(i == 0 ? 2 : 1, R1);
+        }
+
+        Assert.AreNotEqual(baseline, altered);
+        Assert.AreNotEqual(baseline.GetHashCode(), altered.GetHashCode());
     }
 
 

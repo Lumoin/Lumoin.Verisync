@@ -31,6 +31,15 @@ namespace Lumoin.Verisync.Core;
 /// returns the new array together with the identity assigned to the inserted element, which the caller
 /// uses as the predecessor of a following insert or as the target of a <see cref="Remove(Dot, ReplicaId)"/>.
 /// </para>
+/// <para>
+/// An identity outlives the vertex it was read from, so every member that takes one tells apart what the
+/// element has become. Compaction only ever drops an element, with its certified remove, and records the
+/// dropped dot in the translation map: a remove of it changes nothing, and an insert after it must go through
+/// <see cref="TranslateAnchor"/>. A dot the map does not hold is told apart by the causal context, which
+/// covers every dropped dot: a dot above the context is an insert this array has not observed, so a remove
+/// of it is recorded and binds when the insert arrives, while a dot the context covers that is neither a
+/// vertex nor a dropped dot is no element at all and is refused.
+/// </para>
 /// </remarks>
 [DebuggerDisplay("{DebuggerDisplay,nq}")]
 public sealed class Rga<TValue>: IEquatable<Rga<TValue>>
@@ -39,13 +48,13 @@ public sealed class Rga<TValue>: IEquatable<Rga<TValue>>
     private FrozenDictionary<Dot, Vertex> Vertices { get; }
 
     //A tombstone maps a removed element's insert-dot to the dotted remove events that hide it. A non-empty
-    //set carries genuine remove-dots the frontier can certify; an empty set is a legacy (v1-loaded)
-    //tombstone whose remove predates dotting, so it can never be certified and is retained forever.
+    //set carries genuine remove-dots the frontier can certify; an empty set is a legacy tombstone that
+    //names no remove event, so it can never be certified and is retained forever.
     private FrozenDictionary<Dot, FrozenSet<Dot>> Tombstones { get; }
 
     //Dropped dots map to their nearest retained ancestor at drop time, so anchors expressed against a dot
-    //that compaction removed can still be served. The rga.v2 strategy never populates this — only the
-    //compactable rga-rle.v2 strategy does — so nothing changes for the flat strategy.
+    //that compaction removed can still be served. Only the compactable strategy populates this; it is empty
+    //under the flat one.
     private FrozenDictionary<Dot, Dot> CompactedPredecessors { get; }
 
 
@@ -121,6 +130,7 @@ public sealed class Rga<TValue>: IEquatable<Rga<TValue>>
     /// <param name="value">The value to insert.</param>
     /// <param name="replica">The replica performing the insert.</param>
     /// <returns>The new array and the identity assigned to the inserted element.</returns>
+    /// <exception cref="OverflowException">Thrown when the new identity's counter would overflow, propagated from <see cref="VectorClock.IncrementPastAll(ReplicaId)"/>; this array is not modified when the throw occurs.</exception>
     public (Rga<TValue> Result, Dot InsertedId) InsertAtHead(TValue value, ReplicaId replica)
     {
         return Insert(null, value, replica);
@@ -136,16 +146,28 @@ public sealed class Rga<TValue>: IEquatable<Rga<TValue>>
     /// <param name="replica">The replica performing the insert.</param>
     /// <returns>The new array and the identity assigned to the inserted element.</returns>
     /// <exception cref="ArgumentNullException">Thrown if <paramref name="after"/> is <see langword="null"/>.</exception>
-    /// <exception cref="ArgumentException">Thrown if <paramref name="after"/> is not an element of this array.</exception>
+    /// <exception cref="ArgumentException">
+    /// Thrown if <paramref name="after"/> names an element compaction dropped, which is a stale identity that
+    /// must be translated through <see cref="TranslateAnchor"/> first; an insert this array has not observed;
+    /// or a dot the causal context covers that is no element.
+    /// </exception>
+    /// <exception cref="OverflowException">Thrown when the new identity's counter would overflow, propagated from <see cref="VectorClock.IncrementPastAll(ReplicaId)"/>; this array is not modified when the throw occurs.</exception>
     public (Rga<TValue> Result, Dot InsertedId) InsertAfter(Dot after, TValue value, ReplicaId replica)
     {
         ArgumentNullException.ThrowIfNull(after);
-        if(!Vertices.ContainsKey(after))
+        if(Vertices.ContainsKey(after))
         {
-            throw new ArgumentException("The predecessor is not an element of this array.", nameof(after));
+            return Insert(after, value, replica);
         }
 
-        return Insert(after, value, replica);
+        if(CompactedPredecessors.ContainsKey(after))
+        {
+            throw new ArgumentException("Compaction dropped the element the identity names, so the identity is stale; translate it through TranslateAnchor to insert at the nearest retained position.", nameof(after));
+        }
+
+        throw new ArgumentException(IsStable(after, Context)
+            ? "The predecessor is not an element of this array, although the causal context covers it."
+            : "The predecessor names an insert this array has not observed; merge the state that carries it first.", nameof(after));
     }
 
 
@@ -157,8 +179,13 @@ public sealed class Rga<TValue>: IEquatable<Rga<TValue>>
     /// </summary>
     /// <param name="id">The identity of the element to remove.</param>
     /// <param name="replica">The replica performing the removal.</param>
-    /// <returns>A new <see cref="Rga{TValue}"/>, or this array if the element was already tombstoned.</returns>
+    /// <returns>A new <see cref="Rga{TValue}"/>, or this array, causal context included, if the element was already removed.</returns>
     /// <exception cref="ArgumentNullException">Thrown if <paramref name="id"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException">
+    /// Thrown if <paramref name="id"/> is a dot the causal context covers that is no element, because a remove of
+    /// it could never bind; or if it is a dot of <paramref name="replica"/> itself above the causal context, which
+    /// <paramref name="replica"/> has not minted, so the remove would hide a later event of its own.
+    /// </exception>
     /// <exception cref="OverflowException">Thrown when advancing <paramref name="replica"/>'s counter would overflow, propagated from <see cref="VectorClock.Increment(ReplicaId)"/>; this array is not modified when the throw occurs.</exception>
     /// <remarks>
     /// <para>
@@ -167,8 +194,10 @@ public sealed class Rga<TValue>: IEquatable<Rga<TValue>>
     /// and stability-trackability, but not Lamport dominance, so the gentler tick is used. Removal is
     /// idempotent by target — re-removing an already-tombstoned element (dotted or legacy) mints no new dot
     /// and returns this array; two remove-dots for one target arise only through <see cref="Merge(Rga{TValue})"/>
-    /// of genuinely concurrent removes. The target need not be a vertex here: a remove can be serialized and
-    /// merged separately from the insert it hides, so an orphan remove is legal.
+    /// of genuinely concurrent removes. An element compaction dropped is already removed, so a remove of it
+    /// returns this array too. A dot of another replica above the causal context names an insert that has not
+    /// arrived: a remove can be serialized and merged separately from the insert it hides, so the remove is
+    /// recorded as an orphan and binds when the insert arrives.
     /// </para>
     /// <para>
     /// The remove and inserts share one counter plane. A remove tick raises the replica's own axis, so its
@@ -186,6 +215,26 @@ public sealed class Rga<TValue>: IEquatable<Rga<TValue>>
             return this;
         }
 
+        if(!Vertices.ContainsKey(id))
+        {
+            if(CompactedPredecessors.ContainsKey(id))
+            {
+                return this;
+            }
+
+            if(IsStable(id, Context))
+            {
+                throw new ArgumentException("The causal context covers the identity, but it names no element of this array, so a remove of it could never bind.", nameof(id));
+            }
+
+            //A replica has seen every dot it minted, so nobody handed it this one, and its own next events would
+            //take the dot and be hidden from birth.
+            if(id.Replica == replica)
+            {
+                throw new ArgumentException("The identity is on the removing replica's own axis above everything it has minted, so it names no element that exists. Either the identity is wrong, or this replica was restored from older state and must adopt a current one.", nameof(id));
+            }
+        }
+
         VectorClock advanced = Context.Increment(replica);
         var removeDot = new Dot(replica, advanced[replica]);
 
@@ -198,6 +247,28 @@ public sealed class Rga<TValue>: IEquatable<Rga<TValue>>
         updated[id] = FrozenSet.ToFrozenSet([removeDot]);
 
         return new Rga<TValue>(advanced, Vertices, updated.ToFrozenDictionary(), CompactedPredecessors);
+    }
+
+
+    /// <summary>
+    /// Removes the element <paramref name="translation"/> names, which is an element only when the translation
+    /// is exact.
+    /// </summary>
+    /// <param name="translation">The answer of <see cref="TranslateAnchor"/> on this array.</param>
+    /// <param name="replica">The replica performing the removal.</param>
+    /// <returns>A new <see cref="Rga{TValue}"/>, or this array, causal context included, if the translation is nearest or the element was already removed.</returns>
+    /// <exception cref="ArgumentNullException">Thrown if <paramref name="translation"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException">Thrown for an exact translation whose identity <see cref="Remove(Dot, ReplicaId)"/> refuses.</exception>
+    /// <exception cref="OverflowException">Thrown when advancing <paramref name="replica"/>'s counter would overflow, propagated from <see cref="VectorClock.Increment(ReplicaId)"/>; this array is not modified when the throw occurs.</exception>
+    /// <remarks>
+    /// A nearest translation says the element is gone, so there is nothing to remove, and its identity names a
+    /// neighbour that stays.
+    /// </remarks>
+    public Rga<TValue> Remove(AnchorTranslation<Dot> translation, ReplicaId replica)
+    {
+        ArgumentNullException.ThrowIfNull(translation);
+
+        return translation.IsExact ? Remove(translation.Anchor, replica) : this;
     }
 
 
@@ -221,11 +292,13 @@ public sealed class Rga<TValue>: IEquatable<Rga<TValue>>
     /// CONFLICTING vertices for one insert identity — a dot mints exactly one immutable vertex, so the
     /// conflict is equivocation or an adoption recovery that ran more than once and re-minted the identity
     /// divergently (run the recovery at most once per lost context and persist it before gossiping);
-    /// overwriting would let merge order pick a winner silently.
+    /// overwriting would let merge order pick a winner silently. Also thrown when a remove-dot hides two targets
+    /// between the operands, or is an insert of one of them, because a dot names one event. A merge that returns
+    /// therefore satisfies every rule <see cref="FromState"/> and <see cref="FromRunState"/> enforce.
     /// </exception>
     /// <remarks>
     /// Tombstones union their remove-dots per target: a legacy empty set unioned with a dotted set yields
-    /// the dotted set, so a v1-loaded tombstone is upgraded by any peer that holds the dotted remove. The
+    /// the dotted set, so a legacy tombstone is upgraded by any peer that holds the dotted remove. The
     /// translation map merges by the max-counter resolution over the edge union of both maps — every
     /// dropped dot resolves to the maximum-counter merged vertex reachable through the union, the nearest
     /// retained ancestor and identical on every member — so the merge is commutative, associative, and
@@ -234,7 +307,10 @@ public sealed class Rga<TValue>: IEquatable<Rga<TValue>>
     /// conflicting-vertex check compares values with
     /// <see cref="System.Collections.Generic.EqualityComparer{T}.Default"/>, so <typeparamref name="TValue"/>
     /// must carry VALUE equality: a reference-equality element type would compare honest copies of one
-    /// vertex unequal after any serialization boundary and fail honest merges closed.
+    /// vertex unequal after any serialization boundary and fail honest merges closed. The merge accepts every
+    /// counter in <paramref name="other"/>, and an insert mints past the largest, so a host that takes the array
+    /// from a peer first holds its <see cref="CausalContext"/> to a limit with
+    /// <see cref="VectorClock.EnsureAdvanceWithin(VectorClock, long)"/>.
     /// </remarks>
     public Rga<TValue> Merge(Rga<TValue> other)
     {
@@ -287,9 +363,34 @@ public sealed class Rga<TValue>: IEquatable<Rga<TValue>>
             }
         }
 
+        EnsureRemoveDotsDistinct(mergedTombstones, mergedVertices);
         Dictionary<Dot, Dot> mergedPredecessors = ResolveTranslations(mergedVertices, other);
 
         return new Rga<TValue>(Context.Merge(other.Context), mergedVertices.ToFrozenDictionary(), mergedTombstones.ToFrozenDictionary(), mergedPredecessors.ToFrozenDictionary());
+    }
+
+
+    /// <summary>
+    /// Refuses merged tombstones whose remove-dots name a second event: a dot that hides two targets, or one that
+    /// is also a vertex. The remaining restore rules hold of a union by construction, because each operand
+    /// satisfies them and shared vertices agree.
+    /// </summary>
+    /// <param name="tombstones">The merged tombstones.</param>
+    /// <param name="vertices">The merged vertices.</param>
+    /// <exception cref="InvalidOperationException">Thrown when a remove-dot names a second event.</exception>
+    private static void EnsureRemoveDotsDistinct(Dictionary<Dot, FrozenSet<Dot>> tombstones, Dictionary<Dot, Vertex> vertices)
+    {
+        var seen = new HashSet<Dot>(tombstones.Count);
+        foreach(FrozenSet<Dot> removeDots in tombstones.Values)
+        {
+            foreach(Dot removeDot in removeDots)
+            {
+                if(vertices.ContainsKey(removeDot) || !seen.Add(removeDot))
+                {
+                    throw new InvalidOperationException("The operands carry one dot as two events: a remove of one element, and a remove of another or an insert. A dot names exactly one event, so this state is forged, or one replica identity minted from two diverged states.");
+                }
+            }
+        }
     }
 
 
@@ -396,7 +497,7 @@ public sealed class Rga<TValue>: IEquatable<Rga<TValue>>
     /// </summary>
     /// <returns>The array's state.</returns>
     /// <exception cref="InvalidOperationException">
-    /// Thrown when this array carries compaction translations. The flat v1 state shape has no slot for the
+    /// Thrown when this array carries compaction translations. The flat state shape has no slot for the
     /// translation map, and silently dropping it would leave anchors expressed against compacted-away dots
     /// unservable after a round-trip — fail closed. Use <see cref="ToRunState"/> for the compactable strategy.
     /// </exception>
@@ -404,7 +505,7 @@ public sealed class Rga<TValue>: IEquatable<Rga<TValue>>
     {
         if(CompactedPredecessors.Count > 0)
         {
-            throw new InvalidOperationException("This array carries compaction translations that the v1 state shape cannot represent; use ToRunState for the compactable strategy.");
+            throw new InvalidOperationException("This array carries compaction translations that the flat state shape cannot represent; use ToRunState for the compactable strategy.");
         }
 
         ImmutableArray<RgaVertexEntry<TValue>>.Builder vertexBuilder = ImmutableArray.CreateBuilder<RgaVertexEntry<TValue>>(Vertices.Count);
@@ -460,13 +561,14 @@ public sealed class Rga<TValue>: IEquatable<Rga<TValue>>
     /// <exception cref="ArgumentException">
     /// Thrown, failing closed, if any of the following holds: the vertex, tombstone, or per-tombstone
     /// remove-dot array is default — an absent field on a deserialization path that leaves unset members
-    /// default, which is not the same statement as an explicitly empty array — or a vertex id, a tombstone
-    /// target, or a
-    /// remove-dot has a non-positive counter; a vertex id appears more than once; a vertex's predecessor is
-    /// not itself a vertex, or the predecessor graph contains a cycle; a tombstone target appears in more
-    /// than one entry; a remove-dot appears more than once within an entry, or in more than one entry; a
-    /// vertex dot or a remove-dot is not covered by the context (invariant context-covers-dots); or a
-    /// remove-dot equals a vertex id (insert- and remove-dots are provably disjoint on an honest history).
+    /// default, which is not the same statement as an explicitly empty array — or one of them carries a
+    /// <see langword="null"/>; a vertex's id or a tombstone's target is <see langword="null"/>; a vertex id, a
+    /// tombstone target, or a remove-dot has a non-positive counter; a vertex id appears more than once; a
+    /// vertex's predecessor is not itself a vertex, or the predecessor graph contains a cycle; a
+    /// tombstone target appears in more than one entry; a remove-dot appears more than once within an entry,
+    /// or in more than one entry; a vertex dot or a remove-dot is not covered by the context (invariant
+    /// context-covers-dots); or a remove-dot equals a vertex id (insert- and remove-dots are
+    /// provably disjoint on an honest history).
     /// No honest history produces any of these, and admitting one would silently desynchronize
     /// <see cref="Values"/> from <see cref="Count"/> or forge a certifiable remove, so each fails closed.
     /// </exception>
@@ -490,9 +592,21 @@ public sealed class Rga<TValue>: IEquatable<Rga<TValue>>
         }
 
         VectorClock context = VectorClock.FromState(state.Context);
+        //The dictionary answers lookups, and the list keeps the order the state gives the vertices in.
         var vertices = new Dictionary<Dot, Vertex>(state.Vertices.Length);
+        var listed = new List<Dot>(state.Vertices.Length);
         foreach(RgaVertexEntry<TValue> entry in state.Vertices)
         {
+            if(entry is null)
+            {
+                throw new ArgumentException("A sequence state cannot carry a null vertex entry.", nameof(state));
+            }
+
+            if(entry.Id is null)
+            {
+                throw new ArgumentException("A vertex cannot carry a null id.", nameof(state));
+            }
+
             var id = new Dot(ReplicaId.FromSpan(entry.Id.Replica.AsSpan()), entry.Id.Counter);
             if(id.Counter < 1)
             {
@@ -506,9 +620,11 @@ public sealed class Rga<TValue>: IEquatable<Rga<TValue>>
             {
                 throw new ArgumentException("A vertex id appears more than once.", nameof(state));
             }
+
+            listed.Add(id);
         }
 
-        ValidatePredecessors(vertices);
+        ValidatePredecessors(listed, vertices);
 
         //Invariant context-covers-dots for the vertices; orphan tombstone targets are exempt (their insert
         //may not have arrived) but their remove-dots are not, and are covered in the tombstone loop below.
@@ -524,6 +640,16 @@ public sealed class Rga<TValue>: IEquatable<Rga<TValue>>
         var allRemoveDots = new HashSet<Dot>();
         foreach(RgaTombstoneEntry entry in state.Tombstones)
         {
+            if(entry is null)
+            {
+                throw new ArgumentException("A sequence state cannot carry a null tombstone entry.", nameof(state));
+            }
+
+            if(entry.Target is null)
+            {
+                throw new ArgumentException("A tombstone cannot carry a null target.", nameof(state));
+            }
+
             Dot target = FromDotState(entry.Target);
             if(target.Counter < 1)
             {
@@ -538,6 +664,11 @@ public sealed class Rga<TValue>: IEquatable<Rga<TValue>>
             var removeDots = new HashSet<Dot>(entry.RemoveDots.Length);
             foreach(DotState removeDotState in entry.RemoveDots)
             {
+                if(removeDotState is null)
+                {
+                    throw new ArgumentException("A tombstone cannot carry a null remove dot.", nameof(state));
+                }
+
                 Dot removeDot = FromDotState(removeDotState);
                 if(removeDot.Counter < 1)
                 {
@@ -647,12 +778,17 @@ public sealed class Rga<TValue>: IEquatable<Rga<TValue>>
     /// </param>
     /// <returns>The compacted array; this array is never modified, and is returned unchanged when nothing drops.</returns>
     /// <exception cref="ArgumentNullException">Thrown if <paramref name="stabilityFrontier"/> is <see langword="null"/>.</exception>
-    /// <exception cref="ArgumentException">Thrown if <paramref name="checkpoint"/> is default.</exception>
+    /// <exception cref="ArgumentException">
+    /// Thrown if <paramref name="checkpoint"/> is default, or carries a <see langword="null"/> entry or an entry
+    /// with a <see langword="null"/> dot. The arguments are checked first, also when the compaction would change
+    /// nothing.
+    /// </exception>
     /// <exception cref="InvalidOperationException">
     /// Thrown when the certified projection does not equal <paramref name="checkpoint"/> element-wise on both dot
     /// and value. The agreed checkpoint is the content line; a mismatch means the (frontier, checkpoint) pair is
     /// misaligned. The check runs before any result is constructed — this fails closed rather than guessing,
-    /// because a wrong checkpoint would silently fork the group's generations.
+    /// because a wrong checkpoint would silently fork the group's generations. Also thrown when this array's
+    /// causal context does not dominate the frontier, because elements the frontier names may be missing here.
     /// </exception>
     /// <remarks>
     /// <para>
@@ -678,6 +814,24 @@ public sealed class Rga<TValue>: IEquatable<Rga<TValue>>
         if(checkpoint.IsDefault)
         {
             throw new ArgumentException("The checkpoint content is required.", nameof(checkpoint));
+        }
+
+        foreach(SequenceCheckpointEntry<TValue> entry in checkpoint)
+        {
+            if(entry is null)
+            {
+                throw new ArgumentException("A checkpoint cannot carry a null entry.", nameof(checkpoint));
+            }
+
+            if(entry.Dot is null)
+            {
+                throw new ArgumentException("A checkpoint entry cannot carry a null dot.", nameof(checkpoint));
+            }
+        }
+
+        if(Context.Compare(stabilityFrontier) is Causality.Before or Causality.Concurrent)
+        {
+            throw new InvalidOperationException("Compaction requires a frontier this array has observed: its causal context does not dominate the frontier, so elements the frontier names may be missing here. Catch up before compacting.");
         }
 
         //Retention over the drop gate, computed by an iterative post-order walk (no recursion): a vertex is
@@ -776,24 +930,29 @@ public sealed class Rga<TValue>: IEquatable<Rga<TValue>>
     /// <see langword="null"/> when the anchor is unservable here.
     /// </summary>
     /// <param name="anchor">The possibly dropped anchor.</param>
-    /// <returns>The anchor itself when it is still a vertex, the serving vertex when the dot was dropped, or <see langword="null"/> when unservable.</returns>
+    /// <returns>
+    /// Exactly the anchor itself when it is still a vertex, the nearest retained vertex when the dot was
+    /// dropped, or <see langword="null"/> when unservable.
+    /// </returns>
     /// <exception cref="ArgumentNullException">Thrown if <paramref name="anchor"/> is <see langword="null"/>.</exception>
     /// <remarks>
-    /// The translated target may itself be a tombstoned vertex — that is a legal RGA predecessor. An insert
+    /// Compaction drops an element only with its certified remove, so every translation away from the anchor
+    /// itself is nearest: it serves an insert and never a remove. The translated target may itself be a
+    /// tombstoned vertex — that is a legal RGA predecessor. An insert
     /// translated onto a dropped tombstone's nearest retained ancestor can land ahead of sibling subtrees the
     /// tombstone's position would have followed; convergence is unaffected — the map is identical on every
     /// member — and intention degrades only for anchors at elements that were already removed.
     /// </remarks>
-    public Dot? TranslateAnchor(Dot anchor)
+    public AnchorTranslation<Dot>? TranslateAnchor(Dot anchor)
     {
         ArgumentNullException.ThrowIfNull(anchor);
 
         if(Vertices.ContainsKey(anchor))
         {
-            return anchor;
+            return new AnchorTranslation<Dot>(anchor, AnchorTranslationKind.Exact);
         }
 
-        return CompactedPredecessors.TryGetValue(anchor, out Dot? target) ? target : null;
+        return CompactedPredecessors.TryGetValue(anchor, out Dot? target) ? new AnchorTranslation<Dot>(target, AnchorTranslationKind.Nearest) : null;
     }
 
 
@@ -829,20 +988,25 @@ public sealed class Rga<TValue>: IEquatable<Rga<TValue>>
     /// Reconstructs an array from previously serialized run-length <paramref name="state"/>.
     /// </summary>
     /// <param name="state">The run-length state to reconstruct from.</param>
+    /// <param name="maxSpanDots">The most dots the state's tombstone and translation spans may cover together; not negative.</param>
     /// <returns>The reconstructed array.</returns>
     /// <exception cref="ArgumentNullException">Thrown if <paramref name="state"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">Thrown if <paramref name="maxSpanDots"/> is negative.</exception>
     /// <exception cref="ArgumentException">
-    /// Thrown, failing closed, if any serialized array is default (an absent field), a run's values are empty, a
-    /// counter is not positive, a run's expanded vertex counters overflow, a tombstone or translation span has an
-    /// out-of-range bound, a two-range span's
-    /// remove-dot counters overflow, an irregular tombstone's remove-dot array is default, a dot appears in more
-    /// than one run, a tombstone target appears in more than one span or irregular entry, a remove-dot repeats
-    /// within an entry or across entries, a remove-dot equals a vertex id or is not covered by the context, an
-    /// expanded vertex's predecessor is not itself a vertex (or the predecessor graph contains a cycle), a vertex
-    /// dot is not covered by the context, a translation target is not a vertex of the state, a translation span's
-    /// dropped dot is not covered by the context or lands on a live vertex, a dropped dot appears in more than one
-    /// translation, or a singleton translation's dropped dot is a live untombstoned vertex (the stale-replay
-    /// W-shape).
+    /// Thrown, failing closed, if any serialized array is default (an absent field), an array of entries or of
+    /// remove-dots carries a <see langword="null"/>, a run's first dot, an irregular tombstone's target, a
+    /// translation's dropped dot or target, or a translation span's target is <see langword="null"/>, a run's
+    /// values are empty, a counter is not positive, a run's expanded vertex counters overflow, a
+    /// tombstone or translation span has an out-of-range bound, the spans together cover more than
+    /// <paramref name="maxSpanDots"/> dots, a two-range span's remove-dot counters overflow, an irregular
+    /// tombstone's remove-dot array is default, a dot appears in more than one run, a tombstone target
+    /// appears in more than one span or irregular entry, a remove-dot repeats within an entry or across
+    /// entries, a remove-dot equals a vertex id or is not covered by the context, an expanded
+    /// vertex's predecessor is not itself a vertex (or the predecessor graph contains a cycle), a vertex
+    /// dot is not covered by the context, a translation target is not a vertex of the state, a translation's
+    /// dropped dot is not covered by the context, a translation span lands on a live vertex, a dropped dot
+    /// appears in more than one translation, singleton or span, or a singleton translation's dropped dot is a
+    /// live untombstoned vertex (the stale-replay W-shape).
     /// </exception>
     /// <remarks>
     /// <para>
@@ -857,16 +1021,17 @@ public sealed class Rga<TValue>: IEquatable<Rga<TValue>>
     /// as a singleton.
     /// </para>
     /// <para>
-    /// EXPANSION SIZE: every expanded dot — a span target through its remove-dot coverage, a translation-span
-    /// dropped dot through its context coverage — is bounded by the context the payload itself declares, which
-    /// bounds honest input. A source that forges both an inflated context and matching giant spans can still
-    /// demand a large expansion; run-state deserialization trusts its persistence source, and hostile-wire
-    /// resource-bounding is a transport or host concern, not this method's.
+    /// EXPANSION SIZE: a span of a few bytes stands for as many dots as its bounds declare, and the array holds an
+    /// entry for each, so the payload's own size does not limit the memory it asks for. The spans' lengths are
+    /// summed before any span is expanded, and a sum above <paramref name="maxSpanDots"/> is refused. Choose
+    /// the value from the number of removed elements the host is willing to hold for one document. A run
+    /// carries a value for every vertex it expands to, so the payload's size does bound the runs.
     /// </para>
     /// </remarks>
-    public static Rga<TValue> FromRunState(RgaRunState<TValue> state)
+    public static Rga<TValue> FromRunState(RgaRunState<TValue> state, int maxSpanDots)
     {
         ArgumentNullException.ThrowIfNull(state);
+        ArgumentOutOfRangeException.ThrowIfNegative(maxSpanDots);
 
         //A default array marks an absent field on a deserialization path that leaves unset members default; it is
         //not the same statement as an explicitly empty array, so it fails closed rather than crashing on a read.
@@ -875,45 +1040,63 @@ public sealed class Rga<TValue>: IEquatable<Rga<TValue>>
             throw new ArgumentException("The run, tombstone, irregular-tombstone, translation, and translation-span arrays are required; a default array marks an absent field.", nameof(state));
         }
 
+        EnsureSpansWithin(state, maxSpanDots);
         VectorClock context = VectorClock.FromState(state.Context);
 
+        //The dictionary answers lookups, and the list keeps the order the runs give their elements in.
         var vertices = new Dictionary<Dot, Vertex>();
+        var listed = new List<Dot>(ListingCapacity(state.Runs));
         foreach(RgaRunEntry<TValue> run in state.Runs)
         {
+            if(run is null)
+            {
+                throw new ArgumentException("A sequence state cannot carry a null run.", nameof(state));
+            }
+
             if(run.Values.IsDefaultOrEmpty)
             {
                 throw new ArgumentException("A run must carry at least one value.", nameof(state));
             }
 
+            if(run.First is null)
+            {
+                throw new ArgumentException("A run cannot carry a null first dot.", nameof(state));
+            }
+
             ReplicaId replica = ReplicaId.FromSpan(run.First.Replica.AsSpan());
-            int firstCounter = run.First.Counter;
+            long firstCounter = run.First.Counter;
             if(firstCounter <= 0)
             {
                 throw new ArgumentException("A run counter must be positive.", nameof(state));
             }
 
-            //The expanded counters must stay positive: an unchecked wrap past int.MaxValue would slip a
+            //The expanded counters must stay positive: an unchecked wrap past long.MaxValue would slip a
             //negative-counter vertex past both this run's positivity check and the coverage loop below,
-            //mirroring the overflow guard the tombstone spans carry.
-            if((long)firstCounter + run.Values.Length - 1 > int.MaxValue)
+            //mirroring the overflow guard the tombstone spans carry. The room above the first counter is
+            //compared rather than the sum, because the sum itself could wrap.
+            if(run.Values.Length - 1 > long.MaxValue - firstCounter)
             {
                 throw new ArgumentException("A run's vertex counters overflow.", nameof(state));
             }
 
+            //Each element follows the one before it in the run, and the two vertices share that element's dot.
             Dot? predecessor = run.Predecessor is null ? null : FromDotState(run.Predecessor);
             for(int i = 0; i < run.Values.Length; i++)
             {
                 var dot = new Dot(replica, firstCounter + i);
-                if(!vertices.TryAdd(dot, new Vertex(i == 0 ? predecessor : new Dot(replica, firstCounter + i - 1), run.Values[i])))
+                if(!vertices.TryAdd(dot, new Vertex(predecessor, run.Values[i])))
                 {
                     throw new ArgumentException("A dot appears in more than one run.", nameof(state));
                 }
+
+                listed.Add(dot);
+                predecessor = dot;
             }
         }
 
-        ValidatePredecessors(vertices);
+        ValidatePredecessors(listed, vertices);
 
-        //Invariant context-covers-dots for every vertex; the v1 run path carries no remove-dots to cover.
+        //Invariant context-covers-dots for every vertex; the remove-dots are covered in the tombstone loops below.
         foreach(Dot id in vertices.Keys)
         {
             if(context[id.Replica] < id.Counter)
@@ -929,20 +1112,21 @@ public sealed class Rga<TValue>: IEquatable<Rga<TValue>>
         var allRemoveDots = new HashSet<Dot>();
         foreach(RgaTombstoneSpan span in state.TombstoneSpans)
         {
-            if(span.TargetFrom < 1 || span.TargetTo < span.TargetFrom || span.RemoveFrom < 1)
+            if(span.RemoveFrom < 1)
             {
                 throw new ArgumentException("A tombstone span must satisfy 1 <= TargetFrom <= TargetTo and RemoveFrom >= 1.", nameof(state));
             }
 
-            if((long)span.RemoveFrom + (span.TargetTo - span.TargetFrom) > int.MaxValue)
+            if(span.TargetTo - span.TargetFrom > long.MaxValue - span.RemoveFrom)
             {
                 throw new ArgumentException("A tombstone span's remove-dot counters overflow.", nameof(state));
             }
 
             ReplicaId targetReplica = ReplicaId.FromSpan(span.TargetReplica.AsSpan());
             ReplicaId removeReplica = ReplicaId.FromSpan(span.RemoveReplica.AsSpan());
-            int length = span.TargetTo - span.TargetFrom + 1;
-            for(int i = 0; i < length; i++)
+            //The walk is by offset, so a span ending at long.MaxValue stops instead of wrapping.
+            long lastOffset = span.TargetTo - span.TargetFrom;
+            for(long i = 0; i <= lastOffset; i++)
             {
                 var target = new Dot(targetReplica, span.TargetFrom + i);
                 var removeDot = new Dot(removeReplica, span.RemoveFrom + i);
@@ -970,9 +1154,19 @@ public sealed class Rga<TValue>: IEquatable<Rga<TValue>>
 
         foreach(RgaConcurrentTombstone irregular in state.IrregularTombstones)
         {
+            if(irregular is null)
+            {
+                throw new ArgumentException("A sequence state cannot carry a null irregular tombstone.", nameof(state));
+            }
+
             if(irregular.RemoveDots.IsDefault)
             {
                 throw new ArgumentException("An irregular tombstone's remove-dot array is required; a default array marks an absent field.", nameof(state));
+            }
+
+            if(irregular.Target is null)
+            {
+                throw new ArgumentException("An irregular tombstone cannot carry a null target.", nameof(state));
             }
 
             Dot target = FromDotState(irregular.Target);
@@ -984,6 +1178,11 @@ public sealed class Rga<TValue>: IEquatable<Rga<TValue>>
             var removeDots = new HashSet<Dot>(irregular.RemoveDots.Length);
             foreach(DotState removeDotState in irregular.RemoveDots)
             {
+                if(removeDotState is null)
+                {
+                    throw new ArgumentException("A tombstone cannot carry a null remove dot.", nameof(state));
+                }
+
                 Dot removeDot = FromDotState(removeDotState);
                 if(removeDot.Counter < 1)
                 {
@@ -1017,11 +1216,26 @@ public sealed class Rga<TValue>: IEquatable<Rga<TValue>>
             }
         }
 
-        //Singleton translations keep the slice-1 posture (last-wins among themselves, ghost-plus-witness legal),
-        //processed before the spans so a span colliding with a singleton throws.
+        //Singletons and spans build one map, so a dropped dot named twice throws whichever shapes name it. Only
+        //a singleton may name a tombstoned vertex, the ghost-plus-witness shape.
         var compactedPredecessors = new Dictionary<Dot, Dot>(state.Translations.Length + state.TranslationSpans.Length);
         foreach(RgaTranslationEntry translation in state.Translations)
         {
+            if(translation is null)
+            {
+                throw new ArgumentException("A sequence state cannot carry a null translation entry.", nameof(state));
+            }
+
+            if(translation.Target is null)
+            {
+                throw new ArgumentException("A translation cannot carry a null target.", nameof(state));
+            }
+
+            if(translation.Dropped is null)
+            {
+                throw new ArgumentException("A translation cannot carry a null dropped dot.", nameof(state));
+            }
+
             Dot target = FromDotState(translation.Target);
             if(!vertices.ContainsKey(target))
             {
@@ -1031,19 +1245,32 @@ public sealed class Rga<TValue>: IEquatable<Rga<TValue>>
             //A dropped dot that is a live vertex with no tombstone is the permanent witness of a stale pre-remove
             //state; the tombstoned ghost-plus-witness shape stays legal.
             Dot dropped = FromDotState(translation.Dropped);
+            if(dropped.Counter < 1)
+            {
+                throw new ArgumentException("A translation's dropped dot counter must be positive.", nameof(state));
+            }
+
+            if(context[dropped.Replica] < dropped.Counter)
+            {
+                throw new ArgumentException("A translation's dropped dot is not covered by the context.", nameof(state));
+            }
+
             if(vertices.ContainsKey(dropped) && !tombstones.ContainsKey(dropped))
             {
                 throw new ArgumentException("A translation's dropped dot is a live vertex of the state.", nameof(state));
             }
 
-            compactedPredecessors[dropped] = target;
+            if(!compactedPredecessors.TryAdd(dropped, target))
+            {
+                throw new ArgumentException("A dropped dot appears in more than one translation.", nameof(state));
+            }
         }
 
         foreach(RgaTranslationSpan span in state.TranslationSpans)
         {
-            if(span.FromCounter < 1 || span.ToCounter < span.FromCounter)
+            if(span.Target is null)
             {
-                throw new ArgumentException("A translation span must satisfy 1 <= FromCounter <= ToCounter.", nameof(state));
+                throw new ArgumentException("A translation span cannot carry a null target.", nameof(state));
             }
 
             Dot target = FromDotState(span.Target);
@@ -1053,8 +1280,11 @@ public sealed class Rga<TValue>: IEquatable<Rga<TValue>>
             }
 
             ReplicaId replica = ReplicaId.FromSpan(span.DroppedReplica.AsSpan());
-            for(int counter = span.FromCounter; counter <= span.ToCounter; counter++)
+            //The walk is by offset, so a span ending at long.MaxValue stops instead of wrapping.
+            long lastOffset = span.ToCounter - span.FromCounter;
+            for(long i = 0; i <= lastOffset; i++)
             {
+                long counter = span.FromCounter + i;
                 var dropped = new Dot(replica, counter);
                 if(context[replica] < counter)
                 {
@@ -1076,6 +1306,86 @@ public sealed class Rga<TValue>: IEquatable<Rga<TValue>>
         }
 
         return new Rga<TValue>(context, vertices.ToFrozenDictionary(), tombstones.ToFrozenDictionary(), compactedPredecessors.ToFrozenDictionary());
+    }
+
+
+    /// <summary>
+    /// The capacity a list of every element of <paramref name="runs"/> starts at: the number of their values.
+    /// </summary>
+    /// <param name="runs">The runs to count, not yet validated.</param>
+    /// <returns>The number of values, or zero when it is more than an array can hold.</returns>
+    /// <remarks>
+    /// A null run and a run without values count as nothing here, because the restore refuses them in its own order.
+    /// </remarks>
+    private static int ListingCapacity(ImmutableArray<RgaRunEntry<TValue>> runs)
+    {
+        //Neither the number of runs nor the length of one is above an int, so a long holds their sum.
+        long total = 0;
+        foreach(RgaRunEntry<TValue> run in runs)
+        {
+            if(run is not null && !run.Values.IsDefault)
+            {
+                total += run.Values.Length;
+            }
+        }
+
+        return total <= Array.MaxLength ? (int)total : 0;
+    }
+
+
+    /// <summary>
+    /// Refuses null spans, spans whose bounds are out of order, and spans that together cover more than
+    /// <paramref name="maxSpanDots"/> dots, before any of them is expanded.
+    /// </summary>
+    /// <param name="state">The run-length state whose spans to measure.</param>
+    /// <param name="maxSpanDots">The most dots the spans may cover together.</param>
+    /// <exception cref="ArgumentException">
+    /// Thrown when a span is <see langword="null"/>, its bounds are out of order, or the spans cover too many dots.
+    /// </exception>
+    private static void EnsureSpansWithin(RgaRunState<TValue> state, int maxSpanDots)
+    {
+        //What is left to cover is counted down instead of a total up, so no sum of declared lengths can wrap.
+        long remaining = maxSpanDots;
+        foreach(RgaTombstoneSpan span in state.TombstoneSpans)
+        {
+            if(span is null)
+            {
+                throw new ArgumentException("A sequence state cannot carry a null tombstone span.", nameof(state));
+            }
+
+            if(span.TargetFrom < 1 || span.TargetTo < span.TargetFrom)
+            {
+                throw new ArgumentException("A tombstone span must satisfy 1 <= TargetFrom <= TargetTo and RemoveFrom >= 1.", nameof(state));
+            }
+
+            remaining = Cover(span.TargetFrom, span.TargetTo, remaining);
+        }
+
+        foreach(RgaTranslationSpan span in state.TranslationSpans)
+        {
+            if(span is null)
+            {
+                throw new ArgumentException("A sequence state cannot carry a null translation span.", nameof(state));
+            }
+
+            if(span.FromCounter < 1 || span.ToCounter < span.FromCounter)
+            {
+                throw new ArgumentException("A translation span must satisfy 1 <= FromCounter <= ToCounter.", nameof(state));
+            }
+
+            remaining = Cover(span.FromCounter, span.ToCounter, remaining);
+        }
+
+        long Cover(long from, long to, long left)
+        {
+            //The bounds are positive and in order, so the difference is in range; the count itself is one more.
+            if(to - from >= left)
+            {
+                throw new ArgumentException($"The state's spans cover more than the maximum of {maxSpanDots} dots.", nameof(state));
+            }
+
+            return left - (to - from) - 1;
+        }
     }
 
 
@@ -1230,6 +1540,8 @@ public sealed class Rga<TValue>: IEquatable<Rga<TValue>>
             while(true)
             {
                 values.Add(Vertices[current].Value);
+
+                //A dot at long.MaxValue has no successor, and its wrapped counter names no vertex, so the run ends.
                 var next = new Dot(current.Replica, current.Counter + 1);
                 if(Vertices.TryGetValue(next, out Vertex? nextVertex) && nextVertex.Predecessor is { } nextPredecessor && nextPredecessor.Equals(current))
                 {
@@ -1279,9 +1591,9 @@ public sealed class Rga<TValue>: IEquatable<Rga<TValue>>
 
             Dot removeDot = SingleDot(removeSet);
             ReplicaId targetReplica = target.Replica;
-            int targetFrom = target.Counter;
+            long targetFrom = target.Counter;
             ReplicaId removeReplica = removeDot.Replica;
-            int removeFrom = removeDot.Counter;
+            long removeFrom = removeDot.Counter;
 
             //Extend the run while consecutive targets are same-replica counter+1, each carries exactly one
             //remove-dot on the same remove-replica, and those remove counters advance by exactly one from the
@@ -1376,7 +1688,7 @@ public sealed class Rga<TValue>: IEquatable<Rga<TValue>>
             //Extend a coalescing run while dropped counters stay contiguous on one replica, share the identical
             //retained target, and cover no live vertex.
             ReplicaId replica = dropped.Replica;
-            int fromCounter = dropped.Counter;
+            long fromCounter = dropped.Counter;
             int length = 1;
             int j = i + 1;
             while(j < sorted.Count)
@@ -1420,14 +1732,24 @@ public sealed class Rga<TValue>: IEquatable<Rga<TValue>>
     }
 
 
-    private static void ValidatePredecessors(Dictionary<Dot, Vertex> vertices)
+    /// <summary>
+    /// Refuses a predecessor that is not a vertex and a predecessor graph that contains a cycle, walking from
+    /// the vertices in the order the state lists them.
+    /// </summary>
+    /// <param name="listed">The id of every vertex, once each, in the order the state lists them.</param>
+    /// <param name="vertices">The vertices by id. The order it enumerates them in is not defined, so it serves lookups only.</param>
+    /// <remarks>
+    /// The path a walk holds ends at the first vertex already checked, so a vertex listed after its predecessor
+    /// holds a path of one.
+    /// </remarks>
+    private static void ValidatePredecessors(List<Dot> listed, Dictionary<Dot, Vertex> vertices)
     {
         //Every non-head predecessor must resolve to a vertex, and following predecessors from any vertex
         //must terminate at a head (null predecessor) rather than loop. A global done-set records vertices
         //already proven to reach a head, so each chain is walked at most once across all starting vertices.
         var done = new HashSet<Dot>(vertices.Count);
         var onPath = new HashSet<Dot>();
-        foreach(Dot start in vertices.Keys)
+        foreach(Dot start in listed)
         {
             if(done.Contains(start))
             {
@@ -1645,7 +1967,7 @@ public sealed class Rga<TValue>: IEquatable<Rga<TValue>>
 
 
     //A remove is certified at the frontier when at least one of its dots has been observed group-wide.
-    //The empty set (a v1-legacy tombstone) is never certified: those tombstones are retained forever.
+    //The empty set of a legacy tombstone is never certified: those tombstones are retained forever.
     private static bool HasCertifiedRemove(FrozenSet<Dot> removeDots, VectorClock frontier)
     {
         foreach(Dot removeDot in removeDots)

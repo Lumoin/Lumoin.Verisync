@@ -17,8 +17,10 @@ public enum LearnDurability
     /// </summary>
     /// <remarks>
     /// This names how far the caller requires the learn to get and not a promise that nothing is written. A
-    /// learn that installs a membership is made durable whichever value is named, because the record
-    /// carrying that membership may be the only copy of it inside the membership it installs.
+    /// learn that moves the host's membership or skips a version is made durable whichever value is named, because
+    /// the record may be the only copy, inside the membership it installs, of what installed that membership, and a
+    /// host that skipped a version cannot tell that it did not. The write stays
+    /// owed until one completes, so after a failed write every later learn makes it before completing.
     /// </remarks>
     InMemory = 0,
 

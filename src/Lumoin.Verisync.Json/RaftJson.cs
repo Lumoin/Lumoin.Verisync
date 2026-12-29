@@ -16,8 +16,9 @@ namespace Lumoin.Verisync.Json;
 /// The encoding mirrors <see cref="ConsensusMessageJson"/>: hand-written and explicit — no reflection, AOT-
 /// and trim-safe — with a <c>type</c> discriminator on the envelope and hex-encoded replica ids. The caller
 /// supplies how to read and write <c>TCommand</c>, since the command is application-defined. The decoders
-/// validate fail-closed (<see cref="JsonException"/>) on the two things only the encoding can be wrong
-/// about, an unknown envelope type and a malformed or wrong-length replica id, and add no rule of their own.
+/// validate fail-closed (<see cref="JsonException"/>) on the three things only the encoding can be wrong
+/// about, an unknown envelope type, an unknown <see cref="AppendEntriesRefusal"/> name and a malformed or
+/// wrong-length replica id, and add no rule of their own.
 /// Every other value is handed to its domain constructor here, so an out-of-range term or index is refused by
 /// <see cref="Term"/> and <see cref="LogIndex"/> and a log entry tagged below <see cref="Term.First"/> by
 /// <see cref="RaftLogEntry{TCommand}"/>, each surfacing with the validator's own message as the inner
@@ -97,7 +98,7 @@ public static class RaftJson
 
         return JsonMessageGuard.FailClosed<RaftEnvelope<TCommand>>(payload =>
         {
-            using JsonDocument document = JsonDocument.Parse(payload);
+            using JsonDocument document = JsonDocument.Parse(payload, JsonMessageGuard.DocumentOptions);
             JsonElement root = document.RootElement;
             ReplicaId from = ReadReplica(RequireProperty(root, "from", "A Raft envelope"));
             string type = RequireProperty(root, "type", "A Raft envelope").GetString()!;
@@ -156,7 +157,7 @@ public static class RaftJson
 
         return JsonMessageGuard.FailClosed<RaftNodeState<TCommand>>(payload =>
         {
-            using JsonDocument document = JsonDocument.Parse(payload);
+            using JsonDocument document = JsonDocument.Parse(payload, JsonMessageGuard.DocumentOptions);
             JsonElement root = document.RootElement;
             Term currentTerm = ReadTerm(RequireProperty(root, "currentTerm", "A Raft node state"));
 
@@ -245,7 +246,15 @@ public static class RaftJson
     {
         writer.WriteStartObject();
         writer.WriteNumber("term", reply.Term.Value);
-        writer.WriteBoolean("success", reply.Success);
+        writer.WriteString("refusal", reply.Refusal switch
+        {
+            AppendEntriesRefusal.None => "none",
+            AppendEntriesRefusal.LeaderNotRecognized => "leaderNotRecognized",
+            AppendEntriesRefusal.PrefixMismatch => "prefixMismatch",
+            AppendEntriesRefusal.CommittedEntryConflict => "committedEntryConflict",
+            AppendEntriesRefusal.InadmissibleEntryTerms => "inadmissibleEntryTerms",
+            _ => throw new JsonException($"The append refusal '{reply.Refusal}' has no wire name.")
+        });
         writer.WriteNumber("matchIndex", reply.MatchIndex.Value);
         writer.WriteEndObject();
     }
@@ -255,8 +264,24 @@ public static class RaftJson
     {
         return new AppendEntriesReply(
             ReadTerm(RequireProperty(element, "term", "An append reply")),
-            RequireProperty(element, "success", "An append reply").GetBoolean(),
+            ReadRefusal(RequireProperty(element, "refusal", "An append reply")),
             ReadLogIndex(RequireProperty(element, "matchIndex", "An append reply")));
+    }
+
+
+    private static AppendEntriesRefusal ReadRefusal(JsonElement element)
+    {
+        string name = element.GetString()!;
+
+        return name switch
+        {
+            "none" => AppendEntriesRefusal.None,
+            "leaderNotRecognized" => AppendEntriesRefusal.LeaderNotRecognized,
+            "prefixMismatch" => AppendEntriesRefusal.PrefixMismatch,
+            "committedEntryConflict" => AppendEntriesRefusal.CommittedEntryConflict,
+            "inadmissibleEntryTerms" => AppendEntriesRefusal.InadmissibleEntryTerms,
+            _ => throw new JsonException($"Unknown append refusal '{name}'.")
+        };
     }
 
 

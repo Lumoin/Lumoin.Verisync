@@ -1,3 +1,4 @@
+using Lumoin.Base;
 using Lumoin.Verisync.Cbor;
 using Lumoin.Verisync.Core;
 using Lumoin.Verisync.Json;
@@ -59,7 +60,7 @@ internal sealed class ChannelSerializationTests
         await client.ConnectAsync(IPAddress.Loopback, port, TestContext.CancellationToken).ConfigureAwait(false);
         using TcpClient server = await acceptTask.ConfigureAwait(false);
 
-        MessageChannelWriter<SampleMessage> writer = new(PipeWriter.Create(client.GetStream(), new StreamPipeWriterOptions(leaveOpen: true)), serialize);
+        MessageChannelWriter<SampleMessage> writer = new(PipeWriter.Create(client.GetStream(), new StreamPipeWriterOptions(leaveOpen: true)), serialize, BaseMemoryPool.Shared);
         MessageChannelReader<SampleMessage> reader = new(PipeReader.Create(server.GetStream()), deserialize);
 
         Task writeTask = Task.Run(async () =>
@@ -112,10 +113,10 @@ internal sealed class ChannelSerializationTests
         reader.CancelPendingRead();
 
         Assert.IsFalse(
-            await pending.WaitAsync(TimeSpan.FromSeconds(10), TestContext.CancellationToken).ConfigureAwait(false),
+            await pending.WaitAsync(TestContext.CancellationToken).ConfigureAwait(false),
             "A canceled read delivered a message instead of ending the enumeration.");
 
-        await messages.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10), TestContext.CancellationToken).ConfigureAwait(false);
+        await messages.DisposeAsync().AsTask().WaitAsync(TestContext.CancellationToken).ConfigureAwait(false);
     }
 
 
@@ -149,6 +150,50 @@ internal sealed class ChannelSerializationTests
     public void JsonDeserializerRejectsTrailingValueAfterWhitespace()
     {
         Assert.Throws<MessageDeserializationException>(() => DeserializeJson("""{"Sequence":1,"Payload":"one"}   {}"""));
+    }
+
+
+    /// <summary>A payload that repeats a property is refused whether the two values differ or agree.</summary>
+    [TestMethod]
+    public void JsonDeserializerRejectsARepeatedProperty()
+    {
+        Assert.AreEqual(new SampleMessage(1, "one"), DeserializeJson("""{"Sequence":1,"Payload":"one"}"""));
+        Assert.ThrowsExactly<MessageDeserializationException>(() => DeserializeJson("""{"Sequence":1,"Payload":"one","Sequence":2}"""));
+        Assert.ThrowsExactly<MessageDeserializationException>(() => DeserializeJson("""{"Sequence":1,"Payload":"one","Sequence":1}"""));
+    }
+
+
+    /// <summary>A repeated property inside a member the message does not bind is refused as well.</summary>
+    [TestMethod]
+    public void JsonDeserializerRejectsARepeatedPropertyAtDepth()
+    {
+        Assert.AreEqual(new SampleMessage(1, "one"), DeserializeJson("""{"Sequence":1,"Payload":"one","Extra":{"A":1,"B":2}}"""));
+        Assert.ThrowsExactly<MessageDeserializationException>(() => DeserializeJson("""{"Sequence":1,"Payload":"one","Extra":{"A":1,"A":2}}"""));
+    }
+
+
+    /// <summary>
+    /// Options that match names without regard to case would bind two spellings to one member, so the factory
+    /// takes them only when they refuse duplicates themselves.
+    /// </summary>
+    [TestMethod]
+    public void JsonDeserializerFactoryRejectsCaseInsensitiveOptionsThatAllowDuplicates()
+    {
+        SampleJsonContext lenient = new(new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+        SampleJsonContext strict = new(new JsonSerializerOptions { PropertyNameCaseInsensitive = true, AllowDuplicateProperties = false });
+
+        Assert.ThrowsExactly<ArgumentException>(() => JsonChannelSerialization.CreateDeserializer(lenient.SampleMessage));
+
+        DeserializeMessageDelegate<SampleMessage> deserialize = JsonChannelSerialization.CreateDeserializer(strict.SampleMessage);
+        Assert.AreEqual(new SampleMessage(1, "one"), deserialize(Utf8("""{"sequence":1,"payload":"one"}""")));
+        Assert.ThrowsExactly<MessageDeserializationException>(() => deserialize(Utf8("""{"sequence":1,"payload":"one","Sequence":2}""")));
+    }
+
+
+    /// <summary>Encodes <paramref name="json"/> as a payload.</summary>
+    private static ReadOnlySequence<byte> Utf8(string json)
+    {
+        return new ReadOnlySequence<byte>(Encoding.UTF8.GetBytes(json));
     }
 
 
@@ -201,6 +246,19 @@ internal sealed class ChannelSerializationTests
     }
 
 
+    /// <summary>
+    /// The source-generated codec factories and the fail-closed wrapper refuse a null argument when the codec
+    /// is built, naming the argument.
+    /// </summary>
+    [TestMethod]
+    public void JsonCodecFactoriesRejectNullArguments()
+    {
+        Assert.AreEqual("typeInfo", Assert.ThrowsExactly<ArgumentNullException>(() => JsonChannelSerialization.CreateSerializer<SampleMessage>(null!)).ParamName);
+        Assert.AreEqual("typeInfo", Assert.ThrowsExactly<ArgumentNullException>(() => JsonChannelSerialization.CreateDeserializer<SampleMessage>(null!)).ParamName);
+        Assert.AreEqual("deserialize", Assert.ThrowsExactly<ArgumentNullException>(() => JsonMessageGuard.FailClosed<int>(null!)).ParamName);
+    }
+
+
     private static SampleMessage DeserializeJson(string json)
     {
         DeserializeMessageDelegate<SampleMessage> deserialize = JsonChannelSerialization.CreateDeserializer(SampleJsonContext.Default.SampleMessage);
@@ -222,7 +280,7 @@ internal sealed class ChannelSerializationTests
         DeserializeMessageDelegate<SampleMessage> deserialize)
     {
         Pipe pipe = new();
-        MessageChannelWriter<SampleMessage> writer = new(pipe.Writer, serialize);
+        MessageChannelWriter<SampleMessage> writer = new(pipe.Writer, serialize, BaseMemoryPool.Shared);
         MessageChannelReader<SampleMessage> reader = new(pipe.Reader, deserialize);
 
         foreach(SampleMessage message in Messages)

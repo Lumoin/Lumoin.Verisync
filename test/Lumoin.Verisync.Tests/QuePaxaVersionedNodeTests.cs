@@ -68,31 +68,53 @@ internal sealed class QuePaxaVersionedNodeTests
         QuePaxaVersionedNode<string> host = new(Configuration, FirstHost, Record(4UL, Second));
 
         Assert.AreEqual(new RegisterVersion(5UL), host.LiveVersion);
-        Assert.AreEqual(host.LeaderSchedule.LeaderFor(Second), host.Recorder.ConfiguredLeader);
+        Assert.AreEqual(host.LeaderSchedule.LeaderFor(Second, ProposerEpoch.First), host.Recorder.ConfiguredLeader);
         Assert.AreEqual(ProposerLane.For(Second), host.Recorder.ConfiguredLeader);
     }
 
 
     /// <summary>
-    /// The instance triple derives from one capture of the committed record, so its fields agree with the
-    /// one-property reads and with each other.
+    /// A host leads its live instance by the exact register instance that wrote the record before it, whether the
+    /// record arrived at construction or by a later learn, and its instance read names that epoch.
+    /// </summary>
+    [TestMethod]
+    public void TheLiveInstanceIsLedByTheEpochTheCommittedRecordWasWrittenUnder()
+    {
+        ProposerEpoch epoch = new(5UL);
+        ProposerEpoch later = new(6UL);
+
+        QuePaxaVersionedNode<string> host = new(Configuration, FirstHost, Record(4UL, Second) with { WriterEpoch = epoch });
+
+        Assert.AreEqual(ProposerLane.For(Second, epoch), host.Recorder.ConfiguredLeader);
+        Assert.AreEqual(new RegisterInstance(new RegisterVersion(5UL), Configuration, Second, epoch), host.Instance);
+
+        Assert.IsTrue(host.Learn(Record(5UL, Second) with { WriterEpoch = later }));
+
+        Assert.AreEqual(ProposerLane.For(Second, later), host.Recorder.ConfiguredLeader);
+        Assert.AreEqual(new RegisterInstance(new RegisterVersion(6UL), Configuration, Second, later), host.Instance);
+    }
+
+
+    /// <summary>
+    /// The instance derives from one capture of the committed record, so its fields agree with the one-property
+    /// reads and with each other.
     /// </summary>
     /// <remarks>
-    /// The three facts are also readable one property at a time, and a reader beside a running loop must not
+    /// The same facts are also readable one property at a time, and a reader beside a running loop must not
     /// pair them that way: a learn replaces the record and then the derived memos, so separate reads can pair
-    /// a new record with an old membership. The triple is the pairing-safe read, which is the register's own
+    /// a new record with an old membership. The instance is the pairing-safe read, which is the register's own
     /// rule for the same tear.
     /// </remarks>
     [TestMethod]
-    public void TheInstanceTripleDerivesFromOneCaptureOfTheCommittedRecord()
+    public void TheInstanceDerivesFromOneCaptureOfTheCommittedRecord()
     {
         QuePaxaVersionedNode<string> fresh = new(Configuration, FirstHost);
 
-        Assert.AreEqual(new RegisterInstance(RegisterVersion.First, Configuration, null), fresh.Instance);
+        Assert.AreEqual(new RegisterInstance(RegisterVersion.First, Configuration, null, null), fresh.Instance);
 
         QuePaxaVersionedNode<string> caughtUp = new(Configuration, FirstHost, Record(4UL, Second));
 
-        Assert.AreEqual(new RegisterInstance(new RegisterVersion(5UL), Configuration, Second), caughtUp.Instance);
+        Assert.AreEqual(new RegisterInstance(new RegisterVersion(5UL), Configuration, Second, ProposerEpoch.First), caughtUp.Instance);
     }
 
 
@@ -267,7 +289,7 @@ internal sealed class QuePaxaVersionedNodeTests
     [TestMethod]
     public async Task ACheckpointOnAHostThatServesNoVersionIsANoOpRatherThanAThrow()
     {
-        QuePaxaVersionedNode<string> host = new(Configuration, FirstHost, new VersionedValue<string>(RegisterVersion.MaxValue, Second, Configuration, "spent"));
+        QuePaxaVersionedNode<string> host = new(Configuration, FirstHost, new VersionedValue<string>(RegisterVersion.MaxValue, Second, ProposerEpoch.First, 0, Configuration, "spent"));
 
         //The gate short-circuits before the snapshot, whose LiveVersion read throws on a spent host, so a
         //checkpoint hoisting the snapshot above the gate fails here.
@@ -394,7 +416,7 @@ internal sealed class QuePaxaVersionedNodeTests
 
         //A spent host serves nothing, and the classifier reports that without evaluating the live-version
         //throw, which is what lets a runner's decline filter read it inside an exception filter.
-        QuePaxaVersionedNode<string> spent = new(Configuration, FirstHost, new VersionedValue<string>(RegisterVersion.MaxValue, Second, Configuration, "spent"));
+        QuePaxaVersionedNode<string> spent = new(Configuration, FirstHost, new VersionedValue<string>(RegisterVersion.MaxValue, Second, ProposerEpoch.First, 0, Configuration, "spent"));
 
         Assert.IsFalse(spent.Serves(new RegisterVersion(1UL)));
         Assert.IsFalse(spent.Serves(RegisterVersion.MaxValue));
@@ -525,7 +547,7 @@ internal sealed class QuePaxaVersionedNodeTests
 
         //The schedule is the same memo and still derives the leader from the writer of the record held.
         Assert.AreSame(schedule, host.LeaderSchedule);
-        Assert.AreEqual(ProposerLane.For(Second), host.LeaderSchedule.LeaderFor(Second));
+        Assert.AreEqual(ProposerLane.For(Second), host.LeaderSchedule.LeaderFor(Second, ProposerEpoch.First));
         Assert.AreSame(before, host.Recorder);
         Assert.AreEqual(RecorderStep.Zero, host.Recorder.Step);
 
@@ -834,6 +856,46 @@ internal sealed class QuePaxaVersionedNodeTests
 
 
     /// <summary>
+    /// A request whose record names another proposer than its key's owner is declined, whichever of the replica,
+    /// the epoch and the lane differs, and leaves the host as it was. The request that differs by that one field
+    /// is served, and so is another proposer's proposal carried on whole.
+    /// </summary>
+    [TestMethod]
+    public void ARequestWhoseRecordNamesAnotherProposerThanItsKeyIsDeclined()
+    {
+        QuePaxaVersionedNode<string> host = new(Configuration, FirstHost, Record(4UL, Second));
+        QuePaxaRecorder<VersionedValue<string>> before = host.Recorder;
+        VersionedRecordRequest<VersionedValue<string>> served = Request(5UL, ProposalPriority.Lowest, Second, "a");
+        VersionedValue<string> record = served.Request.Proposal.Value;
+
+        foreach(VersionedValue<string> mismatched in (VersionedValue<string>[])[record with { Writer = Third }, record with { WriterEpoch = new ProposerEpoch(5UL) }, record with { WriterLane = 1 }])
+        {
+            TestContext.WriteLine($"key owned by {served.Request.Proposal.Key.Owner} over {mismatched}");
+
+            VersionedRecordRequest<VersionedValue<string>> request = served with { Request = served.Request with { Proposal = served.Request.Proposal with { Value = mismatched } } };
+
+            Assert.IsTrue(host.Declines(request));
+
+            ArgumentException refused = Assert.ThrowsExactly<ArgumentException>(() => _ = host.Handle(request));
+
+            Assert.AreEqual("request", refused.ParamName);
+            Assert.Contains("must be owned by the proposer its record names", refused.Message);
+        }
+
+        Assert.AreSame(before, host.Recorder);
+        Assert.IsFalse(host.Declines(served));
+        Assert.AreEqual(new RegisterVersion(5UL), host.Handle(served).Version);
+
+        //A proposer that carries on another's value sends that proposer's key beside it, so the host sees one
+        //lane in both whoever the sender is.
+        ProposerLane other = new(Third, new ProposerEpoch(5UL), 1);
+        PrioritizedProposal<VersionedValue<string>> carried = new(new ProposalKey(ProposalPriority.Lowest, other), record with { Writer = other.Replica, WriterEpoch = other.Epoch, WriterLane = other.Lane });
+
+        Assert.IsFalse(host.Declines(served with { Request = served.Request with { Proposal = carried } }));
+    }
+
+
+    /// <summary>
     /// The classifier and the act are one predicate consulted twice. A rule that held at one and not the other
     /// would be a request the runner's filter calls a defect while the host refused it, or one the host served
     /// while the filter stood ready to excuse it, so every shape is asserted from both sides at once.
@@ -843,7 +905,7 @@ internal sealed class QuePaxaVersionedNodeTests
     {
         QuePaxaVersionedNode<string> host = new(Configuration, FirstHost, Record(4UL, Second));
         QuePaxaVersionedNode<string> outsider = new(Configuration, StrangerHost, Record(4UL, Second));
-        QuePaxaVersionedNode<string> spent = new(Configuration, FirstHost, new VersionedValue<string>(RegisterVersion.MaxValue, Second, Configuration, "spent"));
+        QuePaxaVersionedNode<string> spent = new(Configuration, FirstHost, new VersionedValue<string>(RegisterVersion.MaxValue, Second, ProposerEpoch.First, 0, Configuration, "spent"));
         QuePaxaVersionedNode<string> replaced = new(Configuration, Membership.Restored(First), Record(4UL, Second));
 
         (QuePaxaVersionedNode<string> Host, VersionedRecordRequest<VersionedValue<string>> Request, string Rule)[] refused =
@@ -1049,7 +1111,7 @@ internal sealed class QuePaxaVersionedNodeTests
     /// <returns>The request.</returns>
     private static VersionedRecordRequest<VersionedValue<string>> Carrying(ulong addressed, ulong written, QuePaxaConfiguration under, ProposalPriority priority, ReplicaId owner, string value)
     {
-        VersionedValue<string> record = new(new RegisterVersion(written), owner, under, value);
+        VersionedValue<string> record = new(new RegisterVersion(written), owner, ProposerEpoch.First, 0, under, value);
         PrioritizedProposal<VersionedValue<string>> proposal = new(new ProposalKey(priority, ProposerLane.For(owner)), record);
 
         return new VersionedRecordRequest<VersionedValue<string>>(new RegisterVersion(addressed), new RecordRequest<VersionedValue<string>>(Four, proposal));
@@ -1058,7 +1120,7 @@ internal sealed class QuePaxaVersionedNodeTests
 
     private static VersionedValue<string> Record(ulong version, ReplicaId writer)
     {
-        return new VersionedValue<string>(new RegisterVersion(version), writer, Configuration, "committed");
+        return new VersionedValue<string>(new RegisterVersion(version), writer, ProposerEpoch.First, 0, Configuration, "committed");
     }
 
 
@@ -1069,7 +1131,7 @@ internal sealed class QuePaxaVersionedNodeTests
     /// <returns>The record.</returns>
     private static VersionedValue<string> Installing(ulong version, ReplicaId writer, QuePaxaConfiguration next)
     {
-        return new VersionedValue<string>(new RegisterVersion(version), writer, next, "committed");
+        return new VersionedValue<string>(new RegisterVersion(version), writer, ProposerEpoch.First, 0, next, "committed");
     }
 
 

@@ -62,13 +62,25 @@ namespace Lumoin.Verisync.Core;
 /// so no member can orphan a survivor another member keeps.
 /// </para>
 /// <para>
+/// A live address outlives the vertex it was read from, so every member that takes one tells apart what the
+/// element has become. While the element is a vertex the address names it. When compaction consumed its dot,
+/// the dot-translation record says which of two things happened: a dot converted into the base resolves
+/// exactly to its base element, and the operation acts on that element; a dot dropped with its certified
+/// remove has no element left, so a remove changes nothing and an insert must go through
+/// <see cref="TranslateAnchor"/>. A dot the record does not hold is told apart by the causal context: every
+/// dot compaction consumed was stable, so the context covers it, and a dot above the context is an insert
+/// this sequence has not observed. Such an insert may still arrive, so a remove of it is recorded and binds
+/// on arrival, while a dot the context covers without a vertex or a record is no element at all and is
+/// refused.
+/// </para>
+/// <para>
 /// It is an immutable value; every operation returns a new sequence.
 /// </para>
 /// </remarks>
 [DebuggerDisplay("{DebuggerDisplay,nq}")]
 public sealed class OffsetAnchoredSequence<TValue>: IEquatable<OffsetAnchoredSequence<TValue>>
 {
-    private OffsetAnchoredSequence(ImmutableArray<TValue> baseSnapshot, VectorClock baseFrontier, int baseGeneration, FrozenDictionary<int, FrozenSet<Dot>> removedBaseOffsets, VectorClock context, FrozenDictionary<Dot, Vertex> vertices, FrozenDictionary<Dot, FrozenSet<Dot>> tombstones, FrozenDictionary<Dot, OffsetAnchor> compactedDotAnchors, FrozenDictionary<int, OffsetAnchor> compactedBaseOffsets)
+    private OffsetAnchoredSequence(ImmutableArray<TValue> baseSnapshot, VectorClock baseFrontier, int baseGeneration, FrozenDictionary<int, FrozenSet<Dot>> removedBaseOffsets, VectorClock context, FrozenDictionary<Dot, Vertex> vertices, FrozenDictionary<Dot, FrozenSet<Dot>> tombstones, FrozenDictionary<Dot, AnchorTranslation<OffsetAnchor>> compactedDotAnchors, FrozenDictionary<int, AnchorTranslation<OffsetAnchor>> compactedBaseOffsets)
     {
         Base = baseSnapshot;
         BaseFrontier = baseFrontier;
@@ -83,7 +95,7 @@ public sealed class OffsetAnchoredSequence<TValue>: IEquatable<OffsetAnchoredSeq
 
 
     /// <summary>An empty sequence: an empty base and no live edits — the generation before any checkpoint.</summary>
-    public static OffsetAnchoredSequence<TValue> Empty { get; } = new(ImmutableArray<TValue>.Empty, VectorClock.Empty, 0, FrozenDictionary<int, FrozenSet<Dot>>.Empty, VectorClock.Empty, FrozenDictionary<Dot, Vertex>.Empty, FrozenDictionary<Dot, FrozenSet<Dot>>.Empty, FrozenDictionary<Dot, OffsetAnchor>.Empty, FrozenDictionary<int, OffsetAnchor>.Empty);
+    public static OffsetAnchoredSequence<TValue> Empty { get; } = WithBase(ImmutableArray<TValue>.Empty);
 
 
     /// <summary>The agreed base snapshot this generation edits over.</summary>
@@ -99,23 +111,28 @@ public sealed class OffsetAnchoredSequence<TValue>: IEquatable<OffsetAnchoredSeq
     //compaction advances it, and it addresses base anchors across the one-generation translation window.
     private int BaseGeneration { get; }
 
-    //Removed base offset → the dotted remove events that hide it. An empty set is a legacy (v1-loaded)
-    //removal: hidden but uncertifiable, so the entry is retained forever.
+    //Removed base offset → the dotted remove events that hide it. An empty set is a legacy
+    //removal that names no event: hidden but uncertifiable, so the entry is retained forever.
     private FrozenDictionary<int, FrozenSet<Dot>> RemovedBaseOffsets { get; }
 
     private VectorClock Context { get; }
     private FrozenDictionary<Dot, Vertex> Vertices { get; }
 
-    //Tombstoned live target → the dotted remove events that hide it. An empty set is a legacy (v1-loaded)
-    //tombstone: hidden but uncertifiable, so the vertex is retained forever.
+    //Tombstoned live target → the dotted remove events that hide it. An empty set is a legacy
+    //tombstone that names no event: hidden but uncertifiable, so the vertex is retained forever.
     private FrozenDictionary<Dot, FrozenSet<Dot>> Tombstones { get; }
 
-    //Dots compacted away → their current-generation anchor.
-    private FrozenDictionary<Dot, OffsetAnchor> CompactedDotAnchors { get; }
+    /// <summary>
+    /// The dots compaction consumed, each with its current-generation anchor: exact at the base element a
+    /// converted dot became, nearest at the gap anchor of a dropped one.
+    /// </summary>
+    private FrozenDictionary<Dot, AnchorTranslation<OffsetAnchor>> CompactedDotAnchors { get; }
 
-    //Previous-generation base offset → its current-generation anchor: the shifted base position when the
-    //entry survived, the gap anchor when reclamation dropped it.
-    private FrozenDictionary<int, OffsetAnchor> CompactedBaseOffsets { get; }
+    /// <summary>
+    /// The previous generation's base offsets, each with its current-generation anchor: exact at the shifted
+    /// base position of an entry that survived, nearest at the gap anchor of a reclaimed one.
+    /// </summary>
+    private FrozenDictionary<int, AnchorTranslation<OffsetAnchor>> CompactedBaseOffsets { get; }
 
 
     /// <summary>
@@ -136,13 +153,19 @@ public sealed class OffsetAnchoredSequence<TValue>: IEquatable<OffsetAnchoredSeq
     /// </summary>
     /// <param name="baseSnapshot">The agreed checkpoint snapshot.</param>
     /// <returns>A new sequence.</returns>
+    /// <exception cref="ArgumentException">Thrown if <paramref name="baseSnapshot"/> is a default array, which marks an absent snapshot rather than an empty one.</exception>
     /// <remarks>
     /// The generation identity is the empty frontier: a fresh generation has never base-changed, exactly
     /// as <see cref="Empty"/>.
     /// </remarks>
     public static OffsetAnchoredSequence<TValue> WithBase(ImmutableArray<TValue> baseSnapshot)
     {
-        return new OffsetAnchoredSequence<TValue>(baseSnapshot, VectorClock.Empty, 0, FrozenDictionary<int, FrozenSet<Dot>>.Empty, VectorClock.Empty, FrozenDictionary<Dot, Vertex>.Empty, FrozenDictionary<Dot, FrozenSet<Dot>>.Empty, FrozenDictionary<Dot, OffsetAnchor>.Empty, FrozenDictionary<int, OffsetAnchor>.Empty);
+        if(baseSnapshot.IsDefault)
+        {
+            throw new ArgumentException("The base snapshot is required; a default array marks an absent one.", nameof(baseSnapshot));
+        }
+
+        return new OffsetAnchoredSequence<TValue>(baseSnapshot, VectorClock.Empty, 0, FrozenDictionary<int, FrozenSet<Dot>>.Empty, VectorClock.Empty, FrozenDictionary<Dot, Vertex>.Empty, FrozenDictionary<Dot, FrozenSet<Dot>>.Empty, FrozenDictionary<Dot, AnchorTranslation<OffsetAnchor>>.Empty, FrozenDictionary<int, AnchorTranslation<OffsetAnchor>>.Empty);
     }
 
 
@@ -195,6 +218,7 @@ public sealed class OffsetAnchoredSequence<TValue>: IEquatable<OffsetAnchoredSeq
     /// <param name="value">The value to insert.</param>
     /// <param name="replica">The replica performing the edit.</param>
     /// <returns>The new sequence and the address of the inserted element, a live address of canonical generation zero.</returns>
+    /// <exception cref="OverflowException">Thrown when the new identity's counter would overflow, propagated from <see cref="VectorClock.IncrementPastAll(ReplicaId)"/>; this sequence is not modified when the throw occurs.</exception>
     public (OffsetAnchoredSequence<TValue> Result, OffsetAddress InsertedId) InsertAtHead(TValue value, ReplicaId replica)
     {
         return Insert(OffsetAnchor.Head, value, replica);
@@ -209,11 +233,27 @@ public sealed class OffsetAnchoredSequence<TValue>: IEquatable<OffsetAnchoredSeq
     /// <param name="replica">The replica performing the edit.</param>
     /// <returns>The new sequence and the address of the inserted element, a live address of canonical generation zero.</returns>
     /// <exception cref="ArgumentNullException">Thrown if <paramref name="after"/> is <see langword="null"/>.</exception>
-    /// <exception cref="ArgumentException">Thrown if <paramref name="after"/> names a base offset outside the base or a live element not in this sequence, or if it names a base generation other than this sequence's — a stale-generation address must be translated through <see cref="TranslateAnchor"/> first.</exception>
+    /// <exception cref="ArgumentException">
+    /// Thrown if <paramref name="after"/> names a base offset outside the base; if it names a base generation
+    /// other than this sequence's, or a live element compaction dropped, which are stale addresses that must
+    /// be translated through <see cref="TranslateAnchor"/> first; if it names an insert this sequence has not
+    /// observed; or if it names a dot the causal context covers that is no element.
+    /// </exception>
+    /// <exception cref="OverflowException">Thrown when the new identity's counter would overflow, propagated from <see cref="VectorClock.IncrementPastAll(ReplicaId)"/>; this sequence is not modified when the throw occurs.</exception>
+    /// <remarks>
+    /// A live address whose element compaction converted into the base inserts after that base element. An
+    /// address at a dropped element is refused rather than translated here, because the insert would land at
+    /// the nearest retained position, which is a choice the caller makes by translating.
+    /// </remarks>
     public (OffsetAnchoredSequence<TValue> Result, OffsetAddress InsertedId) InsertAfter(OffsetAddress after, TValue value, ReplicaId replica)
     {
         ArgumentNullException.ThrowIfNull(after);
-        ValidateAnchor(after);
+        if(after.Anchor.LiveId is { } liveId)
+        {
+            return Insert(ResolveLiveInsertAnchor(liveId, nameof(after)), value, replica);
+        }
+
+        ValidateBaseAddress(after, nameof(after));
 
         return Insert(after.Anchor, value, replica);
     }
@@ -227,9 +267,15 @@ public sealed class OffsetAnchoredSequence<TValue>: IEquatable<OffsetAnchoredSeq
     /// </summary>
     /// <param name="anchor">The address of the element to remove.</param>
     /// <param name="replica">The replica performing the removal.</param>
-    /// <returns>The new sequence; this sequence if the element was already removed.</returns>
+    /// <returns>The new sequence; this sequence, causal context included, if the element was already removed.</returns>
     /// <exception cref="ArgumentNullException">Thrown if <paramref name="anchor"/> is <see langword="null"/>.</exception>
-    /// <exception cref="ArgumentException">Thrown if <paramref name="anchor"/> is the head or a base offset outside the base, or if it names a base generation other than this sequence's — a stale-generation address must be translated through <see cref="TranslateAnchor"/> first.</exception>
+    /// <exception cref="ArgumentException">
+    /// Thrown if <paramref name="anchor"/> is the head or a base offset outside the base; if it names a base
+    /// generation other than this sequence's, which must be translated through <see cref="TranslateAnchor"/>
+    /// first; if it names a dot the causal context covers that is no element, because a remove of it could
+    /// never bind; or if it names a dot of <paramref name="replica"/> itself above the causal context, which
+    /// <paramref name="replica"/> has not minted, so the remove would hide a later event of its own.
+    /// </exception>
     /// <exception cref="OverflowException">Thrown when advancing <paramref name="replica"/>'s counter would overflow, propagated from <see cref="VectorClock.Increment(ReplicaId)"/>; this sequence is not modified when the throw occurs.</exception>
     /// <remarks>
     /// <para>
@@ -238,11 +284,17 @@ public sealed class OffsetAnchoredSequence<TValue>: IEquatable<OffsetAnchoredSeq
     /// and stability-trackability, but not Lamport dominance, so the gentler tick is used. Removal is
     /// idempotent by target — re-removing an already-removed element (dotted or legacy) mints no new dot
     /// and returns this sequence; two remove-dots for one target arise only through
-    /// <see cref="Merge(OffsetAnchoredSequence{TValue})"/> of genuinely concurrent removes. A live target
-    /// need not be a vertex: a remove can be serialized and merged separately from the insert it hides, so
-    /// an orphan live remove is legal. A base removal can never be orphaned — the offset must fall within
-    /// this generation's base, and a stale cross-generation base anchor must be translated through
-    /// <see cref="TranslateAnchor"/> first.
+    /// <see cref="Merge(OffsetAnchoredSequence{TValue})"/> of genuinely concurrent removes. A base removal can
+    /// never be orphaned — the offset must fall within this generation's base, and a stale cross-generation
+    /// base anchor must be translated through <see cref="TranslateAnchor"/> first.
+    /// </para>
+    /// <para>
+    /// A live address resolves by what its element has become. A vertex is tombstoned. An element compaction
+    /// converted into the base is removed there, exactly as by its base address. An element compaction dropped
+    /// is already removed, so this sequence is returned with its causal context unchanged. A dot of another
+    /// replica above the causal context names an insert that has not arrived: a remove can be serialized and
+    /// merged separately from the insert it hides, so the remove is recorded as an orphan and binds when the
+    /// insert arrives.
     /// </para>
     /// <para>
     /// The remove and inserts share one counter plane. A remove tick raises the replica's own axis, so its
@@ -262,34 +314,100 @@ public sealed class OffsetAnchoredSequence<TValue>: IEquatable<OffsetAnchoredSeq
 
         if(bare.LiveId is { } liveId)
         {
-            if(Tombstones.ContainsKey(liveId))
-            {
-                return this;
-            }
-
-            VectorClock advanced = Context.Increment(replica);
-            var removeDot = new Dot(replica, advanced[replica]);
-
-            var updated = new Dictionary<Dot, FrozenSet<Dot>>(Tombstones.Count + 1);
-            foreach(KeyValuePair<Dot, FrozenSet<Dot>> entry in Tombstones)
-            {
-                updated[entry.Key] = entry.Value;
-            }
-
-            updated[liveId] = FrozenSet.ToFrozenSet([removeDot]);
-
-            return new OffsetAnchoredSequence<TValue>(Base, BaseFrontier, BaseGeneration, RemovedBaseOffsets, advanced, Vertices, updated.ToFrozenDictionary(), CompactedDotAnchors, CompactedBaseOffsets);
+            return RemoveLive(liveId, replica, nameof(anchor));
         }
 
-        ValidateAnchor(anchor);
+        ValidateBaseAddress(anchor, nameof(anchor));
 
-        if(RemovedBaseOffsets.ContainsKey(bare.BaseOffset))
+        return RemoveAtBase(bare.BaseOffset, replica);
+    }
+
+
+    /// <summary>
+    /// Removes the element <paramref name="translation"/> names, which is an element only when the translation
+    /// is exact.
+    /// </summary>
+    /// <param name="translation">The answer of <see cref="TranslateAnchor"/> on this sequence.</param>
+    /// <param name="replica">The replica performing the removal.</param>
+    /// <returns>
+    /// The new sequence; this sequence, causal context included, if the translation is nearest or the element
+    /// was already removed.
+    /// </returns>
+    /// <exception cref="ArgumentNullException">Thrown if <paramref name="translation"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException">Thrown for an exact translation whose address <see cref="Remove(OffsetAddress, ReplicaId)"/> refuses.</exception>
+    /// <exception cref="OverflowException">Thrown when advancing <paramref name="replica"/>'s counter would overflow, propagated from <see cref="VectorClock.Increment(ReplicaId)"/>; this sequence is not modified when the throw occurs.</exception>
+    /// <remarks>
+    /// A nearest translation says the element is gone, so there is nothing to remove, and its address names a
+    /// neighbour that stays.
+    /// </remarks>
+    public OffsetAnchoredSequence<TValue> Remove(AnchorTranslation<OffsetAddress> translation, ReplicaId replica)
+    {
+        ArgumentNullException.ThrowIfNull(translation);
+
+        return translation.IsExact ? Remove(translation.Anchor, replica) : this;
+    }
+
+
+    /// <summary>Removes the element a live dot names, resolved by what the element has become.</summary>
+    /// <param name="liveId">The dot the removed address carries.</param>
+    /// <param name="replica">The replica performing the removal.</param>
+    /// <param name="parameterName">The public parameter a refusal names.</param>
+    /// <returns>The new sequence, or this sequence when the element is already removed.</returns>
+    private OffsetAnchoredSequence<TValue> RemoveLive(Dot liveId, ReplicaId replica, string parameterName)
+    {
+        if(Tombstones.ContainsKey(liveId))
         {
             return this;
         }
 
-        VectorClock advancedForBase = Context.Increment(replica);
-        var baseRemoveDot = new Dot(replica, advancedForBase[replica]);
+        if(!Vertices.ContainsKey(liveId))
+        {
+            if(CompactedDotAnchors.TryGetValue(liveId, out AnchorTranslation<OffsetAnchor>? consumed))
+            {
+                return consumed.IsExact ? RemoveAtBase(consumed.Anchor.BaseOffset, replica) : this;
+            }
+
+            if(IsStable(liveId, Context))
+            {
+                throw new ArgumentException("The causal context covers the live address, but it names no element of this sequence, so a remove of it could never bind.", parameterName);
+            }
+
+            //A replica has seen every dot it minted, so nobody handed it this one, and its own next events would
+            //take the dot and be hidden from birth.
+            if(liveId.Replica == replica)
+            {
+                throw new ArgumentException("The live address is on the removing replica's own axis above everything it has minted, so it names no element that exists. Either the address is wrong, or this replica was restored from older state and must adopt a current one.", parameterName);
+            }
+        }
+
+        VectorClock advanced = Context.Increment(replica);
+        var removeDot = new Dot(replica, advanced[replica]);
+
+        var updated = new Dictionary<Dot, FrozenSet<Dot>>(Tombstones.Count + 1);
+        foreach(KeyValuePair<Dot, FrozenSet<Dot>> entry in Tombstones)
+        {
+            updated[entry.Key] = entry.Value;
+        }
+
+        updated[liveId] = FrozenSet.ToFrozenSet([removeDot]);
+
+        return new OffsetAnchoredSequence<TValue>(Base, BaseFrontier, BaseGeneration, RemovedBaseOffsets, advanced, Vertices, updated.ToFrozenDictionary(), CompactedDotAnchors, CompactedBaseOffsets);
+    }
+
+
+    /// <summary>Removes the base element at an offset of this generation.</summary>
+    /// <param name="offset">The offset, already within the base.</param>
+    /// <param name="replica">The replica performing the removal.</param>
+    /// <returns>The new sequence, or this sequence when the offset is already removed.</returns>
+    private OffsetAnchoredSequence<TValue> RemoveAtBase(int offset, ReplicaId replica)
+    {
+        if(RemovedBaseOffsets.ContainsKey(offset))
+        {
+            return this;
+        }
+
+        VectorClock advanced = Context.Increment(replica);
+        var removeDot = new Dot(replica, advanced[replica]);
 
         var updatedRemoved = new Dictionary<int, FrozenSet<Dot>>(RemovedBaseOffsets.Count + 1);
         foreach(KeyValuePair<int, FrozenSet<Dot>> entry in RemovedBaseOffsets)
@@ -297,9 +415,9 @@ public sealed class OffsetAnchoredSequence<TValue>: IEquatable<OffsetAnchoredSeq
             updatedRemoved[entry.Key] = entry.Value;
         }
 
-        updatedRemoved[bare.BaseOffset] = FrozenSet.ToFrozenSet([baseRemoveDot]);
+        updatedRemoved[offset] = FrozenSet.ToFrozenSet([removeDot]);
 
-        return new OffsetAnchoredSequence<TValue>(Base, BaseFrontier, BaseGeneration, updatedRemoved.ToFrozenDictionary(), advancedForBase, Vertices, Tombstones, CompactedDotAnchors, CompactedBaseOffsets);
+        return new OffsetAnchoredSequence<TValue>(Base, BaseFrontier, BaseGeneration, updatedRemoved.ToFrozenDictionary(), advanced, Vertices, Tombstones, CompactedDotAnchors, CompactedBaseOffsets);
     }
 
 
@@ -325,17 +443,29 @@ public sealed class OffsetAnchoredSequence<TValue>: IEquatable<OffsetAnchoredSeq
     /// carry CONFLICTING vertices for one insert identity — a dot mints exactly one immutable vertex, so the
     /// conflict is equivocation or an adoption recovery that ran more than once and re-minted the identity
     /// divergently (run the recovery at most once per lost context and persist it before gossiping);
-    /// overwriting would let merge order pick a winner silently.
+    /// overwriting would let merge order pick a winner silently. Also thrown when the operands' compaction
+    /// records contradict each other: one operand carries, as a vertex or a tombstone target, a dot the other
+    /// records as converted into the base, or the two resolve one consumed dot or one previous offset exactly
+    /// to different base elements, or exactly on one side and to a nearest position on the other, or two
+    /// consumed dots or two previous offsets resolve exactly to one base element. Members
+    /// that materialized one base generation converted the same dots into the same slots, so a contradiction
+    /// is forged or corrupt state, and choosing a side could later remove an element nobody named. Also thrown
+    /// when a remove-dot hides two targets between the operands, or is an insert of one of them, because a dot
+    /// names one event. A merge that returns therefore satisfies every rule <see cref="FromState"/> enforces.
     /// </exception>
     /// <remarks>
     /// Tombstones union their remove-dots per target, and base removals per offset: a legacy empty set
-    /// unioned with a dotted set yields the dotted set, so a v1-loaded removal is upgraded by any peer that
-    /// holds the dotted remove. Both translation maps union with the other operand winning a key collision,
-    /// which within the fenced generation only arises for identically derived entries or a harmless
-    /// ghost-GC asymmetry, so the choice is immaterial. The conflicting-vertex check compares values with
+    /// unioned with a dotted set yields the dotted set, so a legacy removal is upgraded by any peer that
+    /// holds the dotted remove. Both translation maps union. Two members may hold different nearest anchors
+    /// for one dropped dot, because one of them dropped it in an earlier compaction than the other, before
+    /// the base entries between the two anchors existed; the later position is the nearer one and is kept
+    /// whichever operand carries it, so the merge stays commutative. The conflicting-vertex check compares values with
     /// <see cref="System.Collections.Generic.EqualityComparer{T}.Default"/>, so <typeparamref name="TValue"/>
     /// must carry VALUE equality: a reference-equality element type would compare honest copies of one
-    /// vertex unequal after any serialization boundary and fail honest merges closed.
+    /// vertex unequal after any serialization boundary and fail honest merges closed. The merge accepts every
+    /// counter in <paramref name="other"/>, and an insert mints past the largest, so a host that takes the
+    /// sequence from a peer first holds its <see cref="CausalContext"/> to a limit with
+    /// <see cref="VectorClock.EnsureAdvanceWithin(VectorClock, long)"/>.
     /// </remarks>
     public OffsetAnchoredSequence<TValue> Merge(OffsetAnchoredSequence<TValue> other)
     {
@@ -434,39 +564,115 @@ public sealed class OffsetAnchoredSequence<TValue>: IEquatable<OffsetAnchoredSeq
             }
         }
 
-        //Both translation maps union; the other operand wins a key collision, which within the fenced
-        //generation only arises for identically derived entries or a harmless ghost-GC asymmetry, so the
-        //choice is immaterial.
-        var mergedDotAnchors = new Dictionary<Dot, OffsetAnchor>(CompactedDotAnchors.Count + other.CompactedDotAnchors.Count);
-        foreach(KeyValuePair<Dot, OffsetAnchor> entry in CompactedDotAnchors)
+        //Both removal axes share one pool of remove-dots, as in the restore. The remaining restore rules hold of a
+        //union by construction, because each operand satisfies them over the same base and vertex records.
+        var removeDots = new HashSet<Dot>();
+        EnsureRemoveDotsDistinct(mergedTombstones.Values, mergedVertices, removeDots);
+        EnsureRemoveDotsDistinct(mergedRemoved.Values, mergedVertices, removeDots);
+
+        return new OffsetAnchoredSequence<TValue>(Base, BaseFrontier, BaseGeneration, mergedRemoved.ToFrozenDictionary(), Context.Merge(other.Context), mergedVertices.ToFrozenDictionary(), mergedTombstones.ToFrozenDictionary(), MergeTranslations(CompactedDotAnchors, other.CompactedDotAnchors), MergeTranslations(CompactedBaseOffsets, other.CompactedBaseOffsets));
+    }
+
+
+    /// <summary>
+    /// Refuses a merged removal axis whose remove-dots name a second event: a dot that hides two targets, on one
+    /// axis or across both, or one that is also a vertex.
+    /// </summary>
+    /// <param name="axis">The remove-dots of each target on one axis.</param>
+    /// <param name="vertices">The merged vertices.</param>
+    /// <param name="seen">The remove-dots seen so far, shared by the two axes.</param>
+    /// <exception cref="InvalidOperationException">Thrown when a remove-dot names a second event.</exception>
+    private static void EnsureRemoveDotsDistinct(IEnumerable<FrozenSet<Dot>> axis, Dictionary<Dot, Vertex> vertices, HashSet<Dot> seen)
+    {
+        foreach(FrozenSet<Dot> removeDots in axis)
         {
-            mergedDotAnchors[entry.Key] = entry.Value;
+            foreach(Dot removeDot in removeDots)
+            {
+                if(vertices.ContainsKey(removeDot) || !seen.Add(removeDot))
+                {
+                    throw new InvalidOperationException("The operands carry one dot as two events: a remove of one element, and a remove of another or an insert. A dot names exactly one event, so this state is forged, or one replica identity minted from two diverged states.");
+                }
+            }
+        }
+    }
+
+
+    /// <summary>
+    /// The union of two translation maps of one base generation: identical entries collapse, two nearest
+    /// anchors for one key keep the later position, and a contradiction about an exact entry fails closed, as
+    /// do two exact entries that name one base element.
+    /// </summary>
+    /// <typeparam name="TKey">The consumed dot, or the previous base offset.</typeparam>
+    /// <param name="left">One operand's map.</param>
+    /// <param name="right">The other operand's map.</param>
+    /// <returns>The merged map, identical in either operand order.</returns>
+    private static FrozenDictionary<TKey, AnchorTranslation<OffsetAnchor>> MergeTranslations<TKey>(FrozenDictionary<TKey, AnchorTranslation<OffsetAnchor>> left, FrozenDictionary<TKey, AnchorTranslation<OffsetAnchor>> right) where TKey: notnull
+    {
+        var merged = new Dictionary<TKey, AnchorTranslation<OffsetAnchor>>(left);
+        foreach(KeyValuePair<TKey, AnchorTranslation<OffsetAnchor>> entry in right)
+        {
+            if(!merged.TryGetValue(entry.Key, out AnchorTranslation<OffsetAnchor>? mine))
+            {
+                merged[entry.Key] = entry.Value;
+
+                continue;
+            }
+
+            if((mine.IsExact || entry.Value.IsExact) && !mine.Equals(entry.Value))
+            {
+                throw new InvalidOperationException("The operands' compaction records contradict each other about an element converted into the base; members that materialized one base generation converted the same elements into the same slots, so this state is forged or corrupt.");
+            }
+
+            if(CompareAnchors(entry.Value.Anchor, mine.Anchor) > 0)
+            {
+                merged[entry.Key] = entry.Value;
+            }
         }
 
-        foreach(KeyValuePair<Dot, OffsetAnchor> entry in other.CompactedDotAnchors)
+        //One base element was one element before, so no two keys resolve exactly to it.
+        var exactTargets = new HashSet<OffsetAnchor>();
+        foreach(AnchorTranslation<OffsetAnchor> translation in merged.Values)
         {
-            mergedDotAnchors[entry.Key] = entry.Value;
+            if(translation.IsExact && !exactTargets.Add(translation.Anchor))
+            {
+                throw new InvalidOperationException($"The operands' compaction records contradict each other: two elements resolve exactly to the base offset {translation.Anchor.BaseOffset}. Members that materialized one base generation converted the same elements into the same slots, so this state is forged or corrupt.");
+            }
         }
 
-        var mergedBaseOffsets = new Dictionary<int, OffsetAnchor>(CompactedBaseOffsets.Count + other.CompactedBaseOffsets.Count);
-        foreach(KeyValuePair<int, OffsetAnchor> entry in CompactedBaseOffsets)
-        {
-            mergedBaseOffsets[entry.Key] = entry.Value;
-        }
+        return merged.ToFrozenDictionary();
+    }
 
-        foreach(KeyValuePair<int, OffsetAnchor> entry in other.CompactedBaseOffsets)
-        {
-            mergedBaseOffsets[entry.Key] = entry.Value;
-        }
 
-        return new OffsetAnchoredSequence<TValue>(Base, BaseFrontier, BaseGeneration, mergedRemoved.ToFrozenDictionary(), Context.Merge(other.Context), mergedVertices.ToFrozenDictionary(), mergedTombstones.ToFrozenDictionary(), mergedDotAnchors.ToFrozenDictionary(), mergedBaseOffsets.ToFrozenDictionary());
+    /// <summary>
+    /// Orders two anchors of one generation: the head, then base offsets ascending, then live dots by
+    /// (replica, counter).
+    /// </summary>
+    /// <param name="left">The first anchor.</param>
+    /// <param name="right">The second anchor.</param>
+    /// <returns>A negative value, zero, or a positive value per the standard comparison contract.</returns>
+    private static int CompareAnchors(OffsetAnchor left, OffsetAnchor right)
+    {
+        return (left.LiveId, right.LiveId) switch
+        {
+            ({ } leftLive, { } rightLive) => CompareDotsByReplica(leftLive, rightLive),
+            (not null, null) => 1,
+            (null, not null) => -1,
+            _ => left.BaseOffset.CompareTo(right.BaseOffset)
+        };
     }
 
 
     private static void ThrowOnStaleReplay(OffsetAnchoredSequence<TValue> holder, OffsetAnchoredSequence<TValue> witnesser)
     {
-        foreach(Dot dropped in witnesser.CompactedDotAnchors.Keys)
+        foreach((Dot dropped, AnchorTranslation<OffsetAnchor> translation) in witnesser.CompactedDotAnchors)
         {
+            //A converted element lives in the base both operands share, so neither a vertex nor a tombstone
+            //for its dot can stand beside it.
+            if(translation.IsExact && (holder.Vertices.ContainsKey(dropped) || holder.Tombstones.ContainsKey(dropped)))
+            {
+                throw new InvalidOperationException("A merge operand carries a vertex or a tombstone for an element the other operand converted into the base both of them share; the operand's compaction record is forged or corrupt.");
+            }
+
             if(holder.Vertices.ContainsKey(dropped)
                 && !holder.Tombstones.ContainsKey(dropped)
                 && !witnesser.Vertices.ContainsKey(dropped)
@@ -594,17 +800,24 @@ public sealed class OffsetAnchoredSequence<TValue>: IEquatable<OffsetAnchoredSeq
     /// <param name="checkpoint">The agreed checkpoint: the certified projection at the frontier as dotted (identity, value) entries.</param>
     /// <returns>The compacted sequence; this sequence is never modified, and is returned unchanged when nothing converts, nothing drops, and nothing is reclaimed.</returns>
     /// <exception cref="ArgumentNullException">Thrown if <paramref name="stabilityFrontier"/> is <see langword="null"/>.</exception>
-    /// <exception cref="ArgumentException">Thrown if <paramref name="checkpoint"/> is default.</exception>
+    /// <exception cref="ArgumentException">
+    /// Thrown if <paramref name="checkpoint"/> is default, or carries a <see langword="null"/> entry or an entry
+    /// with a <see langword="null"/> dot. The arguments are checked first, also when the compaction would change
+    /// nothing.
+    /// </exception>
     /// <exception cref="InvalidOperationException">
-    /// Thrown, before anything else, when the frontier is not insert-quiescent — some vertex's insert-dot
+    /// Thrown, before any classification, when the frontier is not insert-quiescent — some vertex's insert-dot
     /// is above it. The base-materializing model materializes only a fully-stable line: an unstable vertex
     /// would let a base conversion cross a retained region and reorder the visible sequence, so compaction
     /// fails closed rather than fork the group. Also thrown when the certified projection does not equal
     /// <paramref name="checkpoint"/> element-wise on both dot and value. The agreed checkpoint is the
     /// content line; a mismatch means the (frontier, checkpoint) pair is misaligned. The check runs before
     /// any result is constructed — this fails closed rather than guessing, because a wrong base would
-    /// silently fork the group's generations.
+    /// silently fork the group's generations. Also thrown when this sequence's causal context does not
+    /// dominate the frontier: a base materialized at a frontier the sequence has not observed omits elements
+    /// the frontier names.
     /// </exception>
+    /// <exception cref="OverflowException">Thrown when a base-changing compaction would push the base generation past <see cref="int.MaxValue"/>; this sequence is not modified when the throw occurs.</exception>
     /// <remarks>
     /// <para>
     /// Compaction requires an INSERT-QUIESCENT frontier: it must cover every vertex's insert-dot, and
@@ -664,6 +877,19 @@ public sealed class OffsetAnchoredSequence<TValue>: IEquatable<OffsetAnchoredSeq
             throw new ArgumentException("The checkpoint content is required.", nameof(checkpoint));
         }
 
+        foreach(SequenceCheckpointEntry<TValue> entry in checkpoint)
+        {
+            if(entry is null)
+            {
+                throw new ArgumentException("A checkpoint cannot carry a null entry.", nameof(checkpoint));
+            }
+
+            if(entry.Dot is null)
+            {
+                throw new ArgumentException("A checkpoint entry cannot carry a null dot.", nameof(checkpoint));
+            }
+        }
+
         //Insert-quiescence guard, before any classification: the base-materializing model materializes
         //only a fully-stable line. Every vertex's insert-dot must be covered by the frontier, otherwise
         //this fails closed. An unstable vertex could stand as a retained element between a converting
@@ -687,6 +913,11 @@ public sealed class OffsetAnchoredSequence<TValue>: IEquatable<OffsetAnchoredSeq
             throw new InvalidOperationException($"Compaction requires an insert-quiescent frontier: {uncovered.Length} vertex insert-dot(s) across {replicaAxes.Count} replica {axisWord} are above it, so the base-materializing model cannot materialize a fully-stable line. An unstable vertex would let a base conversion reorder the visible sequence and fork honest members' bases at one generation identity. Advance the frontier past every uncovered insert — a host sealing a group drives it to insert-quiescence first — or read the state with CertifiedProjection, which is unrestricted.");
         }
 
+        if(Context.Compare(stabilityFrontier) is Causality.Before or Causality.Concurrent)
+        {
+            throw new InvalidOperationException("Compaction requires a frontier this sequence has observed: its causal context does not dominate the frontier, so elements the frontier names may be missing here. Catch up before compacting.");
+        }
+
         //Classify every vertex against the frontier with the four-way taxonomy.
         Dictionary<OffsetAnchor, List<Dot>> childrenByAnchor = BuildChildren();
         Dictionary<Dot, bool> retention = ComputeRetention(stabilityFrontier, childrenByAnchor);
@@ -698,8 +929,8 @@ public sealed class OffsetAnchoredSequence<TValue>: IEquatable<OffsetAnchoredSeq
         //or from value comparison, because a value-cycling generation must still stamp a new identity.
         var newBase = new List<TValue>(Base.Length + Vertices.Count);
         var newRemoved = new Dictionary<int, FrozenSet<Dot>>();
-        var oldToNew = new Dictionary<int, OffsetAnchor>(Base.Length);
-        var dotAnchor = new Dictionary<Dot, OffsetAnchor>();
+        var oldToNew = new Dictionary<int, AnchorTranslation<OffsetAnchor>>(Base.Length);
+        var dotAnchor = new Dictionary<Dot, AnchorTranslation<OffsetAnchor>>();
         var retainedAnchors = new Dictionary<Dot, OffsetAnchor>();
         bool baseChanged = false;
         for(int slot = -1; slot < Base.Length; slot++)
@@ -716,7 +947,7 @@ public sealed class OffsetAnchoredSequence<TValue>: IEquatable<OffsetAnchoredSeq
                 //can agree on a reclamation set through the seal.
                 int newOffset = newBase.Count;
                 newBase.Add(Base[slot]);
-                oldToNew[slot] = OffsetAnchor.AtBase(newOffset);
+                oldToNew[slot] = ExactAt(newOffset);
                 if(RemovedBaseOffsets.TryGetValue(slot, out FrozenSet<Dot>? slotRemoveDots))
                 {
                     newRemoved[newOffset] = slotRemoveDots;
@@ -802,13 +1033,13 @@ public sealed class OffsetAnchoredSequence<TValue>: IEquatable<OffsetAnchoredSeq
         //base slot is kept at its offset), so keeping the prior map IS the exact composition, whereas
         //installing the identity would silently retarget still-in-window previous-generation base anchors
         //to wrong elements mid-window.
-        var newDotAnchors = new Dictionary<Dot, OffsetAnchor>(CompactedDotAnchors.Count + dotAnchor.Count);
-        foreach(KeyValuePair<Dot, OffsetAnchor> entry in CompactedDotAnchors)
+        var newDotAnchors = new Dictionary<Dot, AnchorTranslation<OffsetAnchor>>(CompactedDotAnchors.Count + dotAnchor.Count);
+        foreach(KeyValuePair<Dot, AnchorTranslation<OffsetAnchor>> entry in CompactedDotAnchors)
         {
             newDotAnchors[entry.Key] = ComposeThroughCompaction(entry.Value, oldToNew, dotAnchor, retention);
         }
 
-        foreach(KeyValuePair<Dot, OffsetAnchor> entry in dotAnchor)
+        foreach(KeyValuePair<Dot, AnchorTranslation<OffsetAnchor>> entry in dotAnchor)
         {
             newDotAnchors[entry.Key] = entry.Value;
         }
@@ -817,7 +1048,7 @@ public sealed class OffsetAnchoredSequence<TValue>: IEquatable<OffsetAnchoredSeq
         //ordinal that counts base changes are stamped together, and a drop-only compaction leaves the base
         //and both identity fields untouched.
         VectorClock newBaseFrontier = baseChanged ? stabilityFrontier : BaseFrontier;
-        int newBaseGeneration = baseChanged ? BaseGeneration + 1 : BaseGeneration;
+        int newBaseGeneration = baseChanged ? checked(BaseGeneration + 1) : BaseGeneration;
 
         return new OffsetAnchoredSequence<TValue>(newBase.ToImmutableArray(), newBaseFrontier, newBaseGeneration, newRemoved.ToFrozenDictionary(), Context, newVertices.ToFrozenDictionary(), newTombstones.ToFrozenDictionary(), newDotAnchors.ToFrozenDictionary(), baseChanged ? oldToNew.ToFrozenDictionary() : CompactedBaseOffsets);
     }
@@ -828,18 +1059,24 @@ public sealed class OffsetAnchoredSequence<TValue>: IEquatable<OffsetAnchoredSeq
     /// generation's equivalent address, or <see langword="null"/> when it is unservable here.
     /// </summary>
     /// <param name="address">The possibly stale address.</param>
-    /// <returns>The current address — the input itself when no translation is needed — or <see langword="null"/> when unservable.</returns>
+    /// <returns>
+    /// The current address with whether it names the same element — exact with the input itself when no
+    /// translation is needed — or <see langword="null"/> when unservable.
+    /// </returns>
     /// <exception cref="ArgumentNullException">Thrown if <paramref name="address"/> is <see langword="null"/>.</exception>
     /// <remarks>
     /// <para>
-    /// A translated address at a dropped tombstone or a reclaimed base offset resolves to the gap anchor of
-    /// its old position — the nearest preceding checkpoint entry — which can place a later insert ahead of
+    /// A live address of an element that compaction converted, and a previous-generation base address whose
+    /// entry survived, translate exactly: the result names the same element, whether or not it has been
+    /// removed since. An address at a dropped tombstone or a reclaimed base offset translates to the nearest
+    /// position, the gap anchor of its old position — the nearest preceding checkpoint entry. It serves an
+    /// insertion and never a remove, because the element it named is gone. An insertion there can land ahead of
     /// surviving subtrees the removed element's position would have followed. Convergence is unaffected —
     /// every member translates through the same replica-independent map — and intention degrades only for
     /// addresses at elements that were already removed.
     /// </para>
     /// <para>
-    /// Head and live-dot addresses translate exactly across arbitrarily many generations: the head is the
+    /// Head and live-dot addresses stay servable across arbitrarily many generations: the head is the
     /// same virtual position in every generation, and dots are globally unique with a permanently composing
     /// map. Every returned address is canonical — a base result carries the current base generation, a head
     /// or live result carries zero, including a map lookup whose target is the head. A base address is a
@@ -850,81 +1087,81 @@ public sealed class OffsetAnchoredSequence<TValue>: IEquatable<OffsetAnchoredSeq
     /// so a generation it cannot serve is refused rather than guessed.
     /// </para>
     /// </remarks>
-    public OffsetAddress? TranslateAnchor(OffsetAddress address)
+    public AnchorTranslation<OffsetAddress>? TranslateAnchor(OffsetAddress address)
     {
         ArgumentNullException.ThrowIfNull(address);
         OffsetAnchor anchor = address.Anchor;
-
-        //Never compacted: the maps are empty, so a servable anchor is its own current address and anything
-        //else is null. The base arm is generation-checked the same way — a never-base-changed sequence is
-        //at generation zero, so the map arm is unreachable and only the identity and fail-closed arms run.
-        if(CompactedDotAnchors.Count == 0 && CompactedBaseOffsets.Count == 0)
-        {
-            if(!anchor.IsLive && anchor.BaseOffset < 0)
-            {
-                return CurrentAddress(OffsetAnchor.Head);
-            }
-
-            if(anchor.LiveId is { } liveDot)
-            {
-                return Vertices.ContainsKey(liveDot) ? CurrentAddress(anchor) : null;
-            }
-
-            return ResolveBaseAddress(address);
-        }
-
         if(!anchor.IsLive && anchor.BaseOffset < 0)
         {
-            return CurrentAddress(OffsetAnchor.Head);
+            return CurrentAddress(OffsetAnchor.Head, AnchorTranslationKind.Exact);
         }
 
         if(anchor.LiveId is { } dot)
         {
             if(Vertices.ContainsKey(dot))
             {
-                return CurrentAddress(anchor);
+                return CurrentAddress(anchor, AnchorTranslationKind.Exact);
             }
 
-            return CompactedDotAnchors.TryGetValue(dot, out OffsetAnchor? translated) ? CurrentAddress(translated) : null;
+            return CompactedDotAnchors.TryGetValue(dot, out AnchorTranslation<OffsetAnchor>? translated) ? CurrentAddress(translated.Anchor, translated.Kind) : null;
         }
 
         return ResolveBaseAddress(address);
     }
 
 
-    //The three-way base-address decision: a current-generation offset is its own address when in range, the
-    //one immediately preceding generation the base-offset map serves is translated through it, and any older
-    //or newer generation fails closed. The base map serves exactly one generation, so a generation it cannot
-    //serve is refused rather than guessed.
-    private OffsetAddress? ResolveBaseAddress(OffsetAddress address)
+    /// <summary>
+    /// Decides a base address on its generation: a current-generation offset is its own address when in range,
+    /// the one immediately preceding generation is translated through the base-offset map, and any older or
+    /// newer generation fails closed.
+    /// </summary>
+    /// <param name="address">The base address.</param>
+    /// <returns>The translation, or <see langword="null"/> when the address is unservable.</returns>
+    private AnchorTranslation<OffsetAddress>? ResolveBaseAddress(OffsetAddress address)
     {
         int offset = address.Anchor.BaseOffset;
         if(address.Generation == BaseGeneration)
         {
-            return offset < Base.Length ? CurrentAddress(address.Anchor) : null;
+            return offset < Base.Length ? CurrentAddress(address.Anchor, AnchorTranslationKind.Exact) : null;
         }
 
         if(address.Generation == BaseGeneration - 1)
         {
-            return CompactedBaseOffsets.TryGetValue(offset, out OffsetAnchor? target) ? CurrentAddress(target) : null;
+            return CompactedBaseOffsets.TryGetValue(offset, out AnchorTranslation<OffsetAnchor>? target) ? CurrentAddress(target.Anchor, target.Kind) : null;
         }
 
         return null;
     }
 
 
-    //Stamps a bare current-generation result anchor into its canonical address: a base anchor carries the
-    //current base generation, the head or a live anchor carries zero.
-    private OffsetAddress CurrentAddress(OffsetAnchor anchor)
+    /// <summary>
+    /// Stamps a bare current-generation anchor into its canonical address: a base anchor carries the current
+    /// base generation, the head or a live anchor carries zero.
+    /// </summary>
+    /// <param name="anchor">The current-generation anchor.</param>
+    /// <param name="kind">Whether the anchor names the translated element or its nearest position.</param>
+    /// <returns>The translation carrying the canonical address.</returns>
+    private AnchorTranslation<OffsetAddress> CurrentAddress(OffsetAnchor anchor, AnchorTranslationKind kind)
     {
-        return anchor.IsLive || anchor.BaseOffset < 0 ? new OffsetAddress(anchor, 0) : new OffsetAddress(anchor, BaseGeneration);
+        int generation = anchor.IsLive || anchor.BaseOffset < 0 ? 0 : BaseGeneration;
+
+        return new AnchorTranslation<OffsetAddress>(new OffsetAddress(anchor, generation), kind);
+    }
+
+
+    /// <summary>The exact translation to a base offset.</summary>
+    /// <param name="offset">The offset the element stands at.</param>
+    /// <returns>The translation.</returns>
+    private static AnchorTranslation<OffsetAnchor> ExactAt(int offset)
+    {
+        return new AnchorTranslation<OffsetAnchor>(OffsetAnchor.AtBase(offset), AnchorTranslationKind.Exact);
     }
 
 
     /// <summary>
     /// Returns the serializable state of this sequence, for persistence or transfer. The output is
     /// deterministic: vertices and tombstone targets in (replica, counter) order, remove-dots within an
-    /// entry the same way, removed offsets ascending, the dot-translation map in dropped-dot
+    /// entry the same way, removed offsets ascending, the dot-translation map in consumed-dot
     /// (replica, counter) order, and the base-offset-translation map in previous-offset order, so equal
     /// sequences serialize to equal records regardless of operation order.
     /// </summary>
@@ -957,17 +1194,17 @@ public sealed class OffsetAnchoredSequence<TValue>: IEquatable<OffsetAnchoredSeq
         }
 
         var dotAnchors = new List<OffsetTranslationEntry>(CompactedDotAnchors.Count);
-        foreach(KeyValuePair<Dot, OffsetAnchor> entry in CompactedDotAnchors)
+        foreach(KeyValuePair<Dot, AnchorTranslation<OffsetAnchor>> entry in CompactedDotAnchors)
         {
-            dotAnchors.Add(new OffsetTranslationEntry(ToDotState(entry.Key), ToAnchorState(entry.Value)));
+            dotAnchors.Add(new OffsetTranslationEntry(ToDotState(entry.Key), ToAnchorState(entry.Value.Anchor), entry.Value.Kind));
         }
 
-        dotAnchors.Sort(static (left, right) => CompareDotStatesByReplica(left.Dropped, right.Dropped));
+        dotAnchors.Sort(static (left, right) => CompareDotStatesByReplica(left.Consumed, right.Consumed));
 
         var baseOffsets = new List<OffsetBaseAnchorEntry>(CompactedBaseOffsets.Count);
-        foreach(KeyValuePair<int, OffsetAnchor> entry in CompactedBaseOffsets)
+        foreach(KeyValuePair<int, AnchorTranslation<OffsetAnchor>> entry in CompactedBaseOffsets)
         {
-            baseOffsets.Add(new OffsetBaseAnchorEntry(entry.Key, ToAnchorState(entry.Value)));
+            baseOffsets.Add(new OffsetBaseAnchorEntry(entry.Key, ToAnchorState(entry.Value.Anchor), entry.Value.Kind));
         }
 
         baseOffsets.Sort(static (left, right) => left.PreviousOffset.CompareTo(right.PreviousOffset));
@@ -985,27 +1222,32 @@ public sealed class OffsetAnchoredSequence<TValue>: IEquatable<OffsetAnchoredSeq
     /// <exception cref="ArgumentException">
     /// Thrown, failing closed, if any of the following holds: any array — the base, the removals, the
     /// vertices, the tombstones, the translation maps, or a per-entry remove-dot array — is default (an
-    /// absent field is not the same statement as an explicitly empty one); a vertex id, tombstone target,
-    /// or remove-dot has a non-positive counter; a vertex id or tombstone target is duplicated; a remove-dot
-    /// appears more than once within or across the two removal axes (one cross-axis pool — a forged aliased
-    /// dot would let an honest certification reclaim an unremoved entry); a remove-dot equals a vertex id;
-    /// a vertex dot or any remove-dot is not covered by the context (invariant context-covers-dots — orphan
-    /// tombstone targets are exempt, their remove-dots and all base remove-dots are not); the context does
-    /// not dominate the base frontier element-wise (the generation identity cannot arrive inconsistent with
-    /// the context that certifies it); the base generation is negative, or its genesis disagrees with the
-    /// base frontier — generation zero materializes exactly at the empty frontier; a removed base offset is outside <c>[0, Base.Length)</c> or
-    /// duplicated; an anchor (a vertex anchor or a translation target) violates the canonical shape, names
-    /// a base offset at or beyond the base, or names a live dot that is not a vertex; the live-anchor graph
-    /// contains a cycle; a dot-translation entry's dropped dot is duplicated or is simultaneously a live
-    /// untombstoned vertex (the W-shape); or a base-offset translation has a negative or duplicated
-    /// previous offset. No honest history produces any of these, and admitting one would silently
-    /// desynchronize the visible order from the vertex set or forge a certifiable remove, so each fails
-    /// closed.
+    /// absent field is not the same statement as an explicitly empty one); any of them except the base, whose
+    /// elements are values, carries a <see langword="null"/>; a vertex's id or anchor, a tombstone's target, a
+    /// dot-translation entry's consumed dot, or either translation's target is <see langword="null"/>; a vertex
+    /// id, tombstone target, or remove-dot has a non-positive counter; a vertex id or tombstone target is
+    /// duplicated; a remove-dot appears more than once within or across the two removal axes (one cross-axis
+    /// pool — a forged aliased dot would let an honest certification reclaim an unremoved entry); a remove-dot
+    /// equals a vertex id; a vertex dot or any remove-dot is not covered by the context (invariant
+    /// context-covers-dots — orphan tombstone targets are exempt, their remove-dots and all base remove-dots
+    /// are not); the context does not dominate the base frontier element-wise (the generation identity cannot
+    /// arrive inconsistent with the context that certifies it); the base generation is negative, or
+    /// its genesis disagrees with the base frontier — generation zero materializes exactly at the empty
+    /// frontier; a removed base offset is outside <c>[0, Base.Length)</c> or duplicated; an anchor (a vertex
+    /// anchor or a translation target) violates the canonical shape, names a base offset at or beyond the
+    /// base, or names a live dot that is not a vertex; the live-anchor graph contains a cycle; a dot-translation entry's consumed dot has a
+    /// non-positive counter, is not covered by the context, is duplicated, or is simultaneously a live
+    /// untombstoned vertex (the W-shape); a base-offset translation has a negative or duplicated
+    /// previous offset or a live target; a translation entry of either map names neither the exact nor the
+    /// nearest kind; or an exact entry targets anything but a base offset, shares its target
+    /// with another exact entry of its map, or names a dot that is also a vertex or a tombstone
+    /// target. No honest history produces any of these, and admitting one would silently desynchronize the
+    /// visible order from the vertex set or forge a certifiable remove, so each fails closed.
     /// </exception>
     /// <remarks>
     /// A tombstone naming a dot that is not a vertex is accepted and harmless: a remove can be serialized
     /// and merged separately from the insert it tombstones, so its target may legitimately be absent. A
-    /// dot-translation entry whose dropped dot is a tombstoned vertex is accepted too: a laggard merge can
+    /// nearest dot-translation entry whose dropped dot is a tombstoned vertex is accepted too: a laggard merge can
     /// resurrect a dropped ghost while the entry remains, which is harmless because
     /// <see cref="TranslateAnchor"/> consults the vertices first.
     /// </remarks>
@@ -1046,9 +1288,26 @@ public sealed class OffsetAnchoredSequence<TValue>: IEquatable<OffsetAnchoredSeq
             throw new ArgumentException("The base generation and the base frontier disagree on genesis; generation zero materializes exactly at the empty frontier.", nameof(state));
         }
 
+        //The dictionary answers lookups, and the list keeps the order the state gives the vertices in.
         var vertices = new Dictionary<Dot, Vertex>(state.Vertices.Length);
+        var listed = new List<Dot>(state.Vertices.Length);
         foreach(OffsetVertexEntry<TValue> entry in state.Vertices)
         {
+            if(entry is null)
+            {
+                throw new ArgumentException("A sequence state cannot carry a null vertex entry.", nameof(state));
+            }
+
+            if(entry.Id is null)
+            {
+                throw new ArgumentException("A vertex cannot carry a null id.", nameof(state));
+            }
+
+            if(entry.Anchor is null)
+            {
+                throw new ArgumentException("A vertex cannot carry a null anchor.", nameof(state));
+            }
+
             Dot id = FromDotState(entry.Id);
             if(id.Counter < 1)
             {
@@ -1059,9 +1318,11 @@ public sealed class OffsetAnchoredSequence<TValue>: IEquatable<OffsetAnchoredSeq
             {
                 throw new ArgumentException("A vertex id is duplicated.", nameof(state));
             }
+
+            listed.Add(id);
         }
 
-        ValidateAnchors(vertices, state.Base.Length);
+        ValidateAnchors(listed, vertices, state.Base.Length);
 
         //Invariant context-covers-dots for the vertices; orphan tombstone targets are exempt (their insert
         //may not have arrived) but their remove-dots are not, and are covered in the removal loops below.
@@ -1081,6 +1342,16 @@ public sealed class OffsetAnchoredSequence<TValue>: IEquatable<OffsetAnchoredSeq
         var tombstones = new Dictionary<Dot, FrozenSet<Dot>>(state.Tombstones.Length);
         foreach(OffsetTombstoneEntry entry in state.Tombstones)
         {
+            if(entry is null)
+            {
+                throw new ArgumentException("A sequence state cannot carry a null tombstone entry.", nameof(state));
+            }
+
+            if(entry.Target is null)
+            {
+                throw new ArgumentException("A tombstone cannot carry a null target.", nameof(state));
+            }
+
             Dot target = FromDotState(entry.Target);
             if(target.Counter < 1)
             {
@@ -1095,6 +1366,11 @@ public sealed class OffsetAnchoredSequence<TValue>: IEquatable<OffsetAnchoredSeq
             var removeDots = new HashSet<Dot>(entry.RemoveDots.Length);
             foreach(DotState removeDotState in entry.RemoveDots)
             {
+                if(removeDotState is null)
+                {
+                    throw new ArgumentException("A tombstone cannot carry a null remove dot.", nameof(state));
+                }
+
                 Dot removeDot = FromDotState(removeDotState);
                 ValidateRemoveDot(removeDot, vertices, context, allRemoveDots, nameof(state));
                 removeDots.Add(removeDot);
@@ -1109,6 +1385,11 @@ public sealed class OffsetAnchoredSequence<TValue>: IEquatable<OffsetAnchoredSeq
         var removedBaseOffsets = new Dictionary<int, FrozenSet<Dot>>(state.RemovedBaseOffsets.Length);
         foreach(OffsetBaseRemovalEntry entry in state.RemovedBaseOffsets)
         {
+            if(entry is null)
+            {
+                throw new ArgumentException("A sequence state cannot carry a null base removal entry.", nameof(state));
+            }
+
             if(entry.Offset < 0 || entry.Offset >= state.Base.Length)
             {
                 throw new ArgumentException($"A removed base offset {entry.Offset} is outside the base of {state.Base.Length} element(s).", nameof(state));
@@ -1122,6 +1403,11 @@ public sealed class OffsetAnchoredSequence<TValue>: IEquatable<OffsetAnchoredSeq
             var removeDots = new HashSet<Dot>(entry.RemoveDots.Length);
             foreach(DotState removeDotState in entry.RemoveDots)
             {
+                if(removeDotState is null)
+                {
+                    throw new ArgumentException("A base removal cannot carry a null remove dot.", nameof(state));
+                }
+
                 Dot removeDot = FromDotState(removeDotState);
                 ValidateRemoveDot(removeDot, vertices, context, allRemoveDots, nameof(state));
                 removeDots.Add(removeDot);
@@ -1133,32 +1419,79 @@ public sealed class OffsetAnchoredSequence<TValue>: IEquatable<OffsetAnchoredSeq
             }
         }
 
-        var compactedDotAnchors = new Dictionary<Dot, OffsetAnchor>(state.CompactedDotAnchors.Length);
+        var compactedDotAnchors = new Dictionary<Dot, AnchorTranslation<OffsetAnchor>>(state.CompactedDotAnchors.Length);
+        var convertedOffsets = new HashSet<int>();
         foreach(OffsetTranslationEntry entry in state.CompactedDotAnchors)
         {
-            Dot dropped = FromDotState(entry.Dropped);
+            if(entry is null)
+            {
+                throw new ArgumentException("A sequence state cannot carry a null dot-translation entry.", nameof(state));
+            }
+
+            if(entry.Consumed is null)
+            {
+                throw new ArgumentException("A dot-translation entry cannot carry a null consumed dot.", nameof(state));
+            }
+
+            if(entry.Target is null)
+            {
+                throw new ArgumentException("A dot-translation entry cannot carry a null target.", nameof(state));
+            }
+
+            Dot consumed = FromDotState(entry.Consumed);
+            if(consumed.Counter < 1)
+            {
+                throw new ArgumentException("A dot-translation entry's consumed dot counter must be positive.", nameof(state));
+            }
+
+            //Compaction consumes only stable dots, and the context covers every one of them. An uncovered
+            //entry would shadow an insert that has yet to arrive.
+            if(context[consumed.Replica] < consumed.Counter)
+            {
+                throw new ArgumentException("A dot-translation entry's consumed dot is not covered by the context.", nameof(state));
+            }
+
             OffsetAnchor target = FromAnchorState(entry.Target);
             ValidateTargetAnchor(target, vertices, state.Base.Length);
+            ValidateTranslationKind(entry.Kind, target, convertedOffsets, nameof(state));
 
             //The W-shape: a dropped dot presented as a live untombstoned vertex is a forged state — the
             //tombstoned ghost-plus-witness shape stays legal.
-            if(vertices.ContainsKey(dropped) && !tombstones.ContainsKey(dropped))
+            if(vertices.ContainsKey(consumed) && !tombstones.ContainsKey(consumed))
             {
-                throw new ArgumentException("A dot-translation entry's dropped dot is a live untombstoned vertex.", nameof(state));
+                throw new ArgumentException("A dot-translation entry's consumed dot is a live untombstoned vertex.", nameof(state));
             }
 
-            if(!compactedDotAnchors.TryAdd(dropped, target))
+            //The ghost shape belongs to a dropped dot. A converted element stands in the base, so a tombstone
+            //for its dot would hide nothing and a vertex for it would show the element twice.
+            if(entry.Kind == AnchorTranslationKind.Exact && tombstones.ContainsKey(consumed))
             {
-                throw new ArgumentException("A dot-translation entry's dropped dot is duplicated.", nameof(state));
+                throw new ArgumentException("A dot converted into the base is also a tombstone target.", nameof(state));
+            }
+
+            if(!compactedDotAnchors.TryAdd(consumed, new AnchorTranslation<OffsetAnchor>(target, entry.Kind)))
+            {
+                throw new ArgumentException("A dot-translation entry's consumed dot is duplicated.", nameof(state));
             }
         }
 
-        var compactedBaseOffsets = new Dictionary<int, OffsetAnchor>(state.CompactedBaseOffsets.Length);
+        var compactedBaseOffsets = new Dictionary<int, AnchorTranslation<OffsetAnchor>>(state.CompactedBaseOffsets.Length);
+        var shiftedOffsets = new HashSet<int>();
         foreach(OffsetBaseAnchorEntry entry in state.CompactedBaseOffsets)
         {
+            if(entry is null)
+            {
+                throw new ArgumentException("A sequence state cannot carry a null base-offset translation entry.", nameof(state));
+            }
+
             if(entry.PreviousOffset < 0)
             {
                 throw new ArgumentException($"A compacted base offset has a negative previous offset {entry.PreviousOffset}.", nameof(state));
+            }
+
+            if(entry.Target is null)
+            {
+                throw new ArgumentException("A base-offset translation entry cannot carry a null target.", nameof(state));
             }
 
             OffsetAnchor target = FromAnchorState(entry.Target);
@@ -1173,13 +1506,46 @@ public sealed class OffsetAnchoredSequence<TValue>: IEquatable<OffsetAnchoredSeq
             }
 
             ValidateTargetAnchor(target, vertices, state.Base.Length);
-            if(!compactedBaseOffsets.TryAdd(entry.PreviousOffset, target))
+            ValidateTranslationKind(entry.Kind, target, shiftedOffsets, nameof(state));
+            if(!compactedBaseOffsets.TryAdd(entry.PreviousOffset, new AnchorTranslation<OffsetAnchor>(target, entry.Kind)))
             {
                 throw new ArgumentException($"The compacted base offset's previous offset {entry.PreviousOffset} is duplicated.", nameof(state));
             }
         }
 
         return new OffsetAnchoredSequence<TValue>(state.Base, baseFrontier, state.BaseGeneration, removedBaseOffsets.ToFrozenDictionary(), context, vertices.ToFrozenDictionary(), tombstones.ToFrozenDictionary(), compactedDotAnchors.ToFrozenDictionary(), compactedBaseOffsets.ToFrozenDictionary());
+    }
+
+
+    /// <summary>
+    /// Refuses a translation entry whose kind is undefined, and an exact entry that does not name one base
+    /// element of its own.
+    /// </summary>
+    /// <param name="kind">The entry's kind.</param>
+    /// <param name="target">The entry's target, already within the state.</param>
+    /// <param name="exactOffsets">The base offsets earlier exact entries of the same map target.</param>
+    /// <param name="parameterName">The public parameter a refusal names.</param>
+    private static void ValidateTranslationKind(AnchorTranslationKind kind, OffsetAnchor target, HashSet<int> exactOffsets, string parameterName)
+    {
+        if(kind == AnchorTranslationKind.Nearest)
+        {
+            return;
+        }
+
+        if(kind != AnchorTranslationKind.Exact)
+        {
+            throw new ArgumentException($"A translation entry is either exact or nearest, got {kind}.", parameterName);
+        }
+
+        if(target.IsLive || target.BaseOffset < 0)
+        {
+            throw new ArgumentException("An exact translation entry must target a base element.", parameterName);
+        }
+
+        if(!exactOffsets.Add(target.BaseOffset))
+        {
+            throw new ArgumentException($"Two exact translation entries target the base offset {target.BaseOffset}.", parameterName);
+        }
     }
 
 
@@ -1290,19 +1656,30 @@ public sealed class OffsetAnchoredSequence<TValue>: IEquatable<OffsetAnchoredSeq
     }
 
 
-    //Validates every vertex anchor against the base and the vertex set, then proves the live-anchor graph is
-    //acyclic: following vertex anchors through AtLive links must terminate at a head or a base anchor rather
-    //than loop. A global done-set records vertices already proven to terminate, so each chain is walked once.
-    private static void ValidateAnchors(Dictionary<Dot, Vertex> vertices, int baseLength)
+    /// <summary>
+    /// Refuses a vertex anchor that is outside the base or names no vertex, then a live-anchor graph that
+    /// contains a cycle, visiting the vertices in the order the state lists them.
+    /// </summary>
+    /// <param name="listed">The id of every vertex, once each, in the order the state lists them.</param>
+    /// <param name="vertices">The vertices by id. The order it enumerates them in is not defined, so it serves lookups only.</param>
+    /// <param name="baseLength">The number of elements in the base.</param>
+    /// <remarks>
+    /// The path a walk holds ends at the first vertex already checked, so a vertex listed after the vertex it is
+    /// anchored at holds a path of one. The refusal of a base anchor names its offset, so of several such
+    /// anchors the one listed first is reported.
+    /// </remarks>
+    private static void ValidateAnchors(List<Dot> listed, Dictionary<Dot, Vertex> vertices, int baseLength)
     {
-        foreach(Vertex vertex in vertices.Values)
+        foreach(Dot id in listed)
         {
-            ValidateTargetAnchor(vertex.Anchor, vertices, baseLength);
+            ValidateTargetAnchor(vertices[id].Anchor, vertices, baseLength);
         }
 
+        //Following vertex anchors through live links must terminate at a head or a base anchor rather than loop.
+        //A global done-set records vertices already proven to terminate, so each chain is walked once.
         var done = new HashSet<Dot>(vertices.Count);
         var onPath = new HashSet<Dot>();
-        foreach(Dot start in vertices.Keys)
+        foreach(Dot start in listed)
         {
             if(done.Contains(start))
             {
@@ -1408,17 +1785,17 @@ public sealed class OffsetAnchoredSequence<TValue>: IEquatable<OffsetAnchoredSeq
             }
         }
 
-        foreach(KeyValuePair<Dot, OffsetAnchor> entry in CompactedDotAnchors)
+        foreach(KeyValuePair<Dot, AnchorTranslation<OffsetAnchor>> entry in CompactedDotAnchors)
         {
-            if(!other.CompactedDotAnchors.TryGetValue(entry.Key, out OffsetAnchor? otherAnchor) || !entry.Value.Equals(otherAnchor))
+            if(!other.CompactedDotAnchors.TryGetValue(entry.Key, out AnchorTranslation<OffsetAnchor>? otherAnchor) || !entry.Value.Equals(otherAnchor))
             {
                 return false;
             }
         }
 
-        foreach(KeyValuePair<int, OffsetAnchor> entry in CompactedBaseOffsets)
+        foreach(KeyValuePair<int, AnchorTranslation<OffsetAnchor>> entry in CompactedBaseOffsets)
         {
-            if(!other.CompactedBaseOffsets.TryGetValue(entry.Key, out OffsetAnchor? otherTarget) || !entry.Value.Equals(otherTarget))
+            if(!other.CompactedBaseOffsets.TryGetValue(entry.Key, out AnchorTranslation<OffsetAnchor>? otherTarget) || !entry.Value.Equals(otherTarget))
             {
                 return false;
             }
@@ -1466,13 +1843,13 @@ public sealed class OffsetAnchoredSequence<TValue>: IEquatable<OffsetAnchoredSeq
         }
 
         int dotAnchorsHash = 0;
-        foreach(KeyValuePair<Dot, OffsetAnchor> entry in CompactedDotAnchors)
+        foreach(KeyValuePair<Dot, AnchorTranslation<OffsetAnchor>> entry in CompactedDotAnchors)
         {
             dotAnchorsHash ^= HashCode.Combine(entry.Key, entry.Value);
         }
 
         int baseOffsetsHash = 0;
-        foreach(KeyValuePair<int, OffsetAnchor> entry in CompactedBaseOffsets)
+        foreach(KeyValuePair<int, AnchorTranslation<OffsetAnchor>> entry in CompactedBaseOffsets)
         {
             baseOffsetsHash ^= HashCode.Combine(entry.Key, entry.Value);
         }
@@ -1500,31 +1877,55 @@ public sealed class OffsetAnchoredSequence<TValue>: IEquatable<OffsetAnchoredSeq
     }
 
 
-    private void ValidateAnchor(OffsetAddress anchor)
+    /// <summary>
+    /// The anchor an insert after a live dot records: the dot itself while it is a vertex, or the base element
+    /// compaction converted it into.
+    /// </summary>
+    /// <param name="liveId">The dot the address carries.</param>
+    /// <param name="parameterName">The public parameter a refusal names.</param>
+    /// <returns>The anchor to insert after.</returns>
+    /// <exception cref="ArgumentException">Thrown if compaction dropped the element, if the insert has not been observed, or if the dot names no element.</exception>
+    private OffsetAnchor ResolveLiveInsertAnchor(Dot liveId, string parameterName)
     {
-        OffsetAnchor bare = anchor.Anchor;
-        if(bare.LiveId is { } liveId)
+        if(Vertices.ContainsKey(liveId))
         {
-            //A live address is canonical generation zero by construction, so there is nothing to compare.
-            if(!Vertices.ContainsKey(liveId))
-            {
-                throw new ArgumentException("The live anchor is not an element of this sequence.", nameof(anchor));
-            }
-
-            return;
+            return OffsetAnchor.AtLive(liveId);
         }
 
-        //A base address must name this generation, checked before the range check: a stale offset may be out
-        //of range in the current base for the wrong reason, so the generation mismatch is the truthful
-        //diagnosis. The head is canonical generation zero and has no offset to range-check.
-        if(bare.BaseOffset >= 0 && anchor.Generation != BaseGeneration)
+        if(CompactedDotAnchors.TryGetValue(liveId, out AnchorTranslation<OffsetAnchor>? consumed))
         {
-            throw new ArgumentException($"The address names base generation {anchor.Generation} but the sequence is at generation {BaseGeneration}; translate the address through TranslateAnchor before editing at it.", nameof(anchor));
+            return consumed.IsExact
+                ? consumed.Anchor
+                : throw new ArgumentException("Compaction dropped the element the live address names, so the address is stale; translate it through TranslateAnchor to insert at the nearest retained position.", parameterName);
         }
 
-        if(bare.BaseOffset >= Base.Length)
+        throw new ArgumentException(IsStable(liveId, Context)
+            ? "The live address is not an element of this sequence, although the causal context covers it."
+            : "The live address names an insert this sequence has not observed; merge the state that carries it first.", parameterName);
+    }
+
+
+    /// <summary>
+    /// Refuses a base address of another generation or outside the base. The head passes, because it is one
+    /// virtual position in every generation.
+    /// </summary>
+    /// <param name="address">The base or head address.</param>
+    /// <param name="parameterName">The public parameter a refusal names.</param>
+    /// <exception cref="ArgumentException">Thrown if the address names another base generation or an offset outside the base.</exception>
+    private void ValidateBaseAddress(OffsetAddress address, string parameterName)
+    {
+        int offset = address.Anchor.BaseOffset;
+
+        //The generation is checked before the range: a stale offset may be out of range in the current base
+        //for the wrong reason, so the generation mismatch is the truthful diagnosis.
+        if(offset >= 0 && address.Generation != BaseGeneration)
         {
-            throw new ArgumentException($"The base offset {bare.BaseOffset} is outside the base of {Base.Length} element(s).", nameof(anchor));
+            throw new ArgumentException($"The address names base generation {address.Generation} but the sequence is at generation {BaseGeneration}; translate the address through TranslateAnchor before editing at it.", parameterName);
+        }
+
+        if(offset >= Base.Length)
+        {
+            throw new ArgumentException($"The base offset {offset} is outside the base of {Base.Length} element(s).", parameterName);
         }
     }
 
@@ -1602,11 +2003,16 @@ public sealed class OffsetAnchoredSequence<TValue>: IEquatable<OffsetAnchoredSeq
     }
 
 
-    //Classifies every vertex against the frontier without recursion: a post-order walk over the anchor
-    //forest, then one pass classifying children before parents with the four-way taxonomy — unstable is
-    //retained; stable visible converts; stable tombstoned with an uncertified remove converts as
-    //pending-removed, always (a legacy empty set is never certified, so it lands here forever); stable
-    //tombstoned with a certified remove is retained exactly when a child is retained. The second map folds
+    /// <summary>
+    /// Classifies every vertex against the frontier without recursion: a post-order walk over the anchor
+    /// forest, then one pass classifying children before parents with the four-way taxonomy. An unstable
+    /// vertex is retained; a stable visible one converts; a stable tombstoned one with an uncertified remove
+    /// converts as pending-removed, always, and a legacy empty set is never certified; a stable tombstoned one
+    /// with a certified remove is retained exactly when a child is retained.
+    /// </summary>
+    /// <param name="frontier">The stability frontier.</param>
+    /// <param name="childrenByAnchor">The vertices grouped by the anchor they stand after.</param>
+    /// <returns>Whether each vertex is retained.</returns>
     private Dictionary<Dot, bool> ComputeRetention(VectorClock frontier, Dictionary<OffsetAnchor, List<Dot>> childrenByAnchor)
     {
         var postOrder = new List<Dot>(Vertices.Count);
@@ -1681,15 +2087,26 @@ public sealed class OffsetAnchoredSequence<TValue>: IEquatable<OffsetAnchoredSeq
     }
 
 
-    //Walks the live subtree under anchor in canonical sibling order by explicit stack. A stable visible
-    //vertex converts: its value is appended to the new base at its depth-first position. A stable
-    //tombstoned vertex with an uncertified remove converts as pending-removed: appended the same way, its
-    //new offset marked removed with its remove-dot set riding forward. A retained vertex under a retained
-    //parent keeps its recorded anchor, while every other retained vertex is re-anchored at the gap anchor
-    //of its position. A dropped certified tombstone records its gap anchor as its translation. The gap
-    //anchor at any moment is the most recently appended new-base entry, so it never needs separate
-    //bookkeeping. Both conversion branches set the base-changed flag explicitly.
-    private void WalkSubtree(OffsetAnchor anchor, Dictionary<OffsetAnchor, List<Dot>> childrenByAnchor, Dictionary<Dot, bool> retention, VectorClock frontier, List<TValue> newBase, Dictionary<int, FrozenSet<Dot>> newRemoved, Dictionary<Dot, OffsetAnchor> dotAnchor, Dictionary<Dot, OffsetAnchor> retainedAnchors, ref bool baseChanged)
+    /// <summary>
+    /// Walks the live subtree under an anchor in canonical sibling order by explicit stack. A stable visible
+    /// vertex converts: its value is appended to the new base at its depth-first position. A stable tombstoned
+    /// vertex with an uncertified remove converts as pending-removed: appended the same way, its new offset
+    /// marked removed with its remove-dot set riding forward. Both record an exact translation to the offset
+    /// and set the base-changed flag. A retained vertex under a retained parent keeps its recorded anchor,
+    /// while every other retained vertex is re-anchored at the gap anchor of its position. A dropped certified
+    /// tombstone records its gap anchor as a nearest translation. The gap anchor at any moment is the most
+    /// recently appended new-base entry.
+    /// </summary>
+    /// <param name="anchor">The anchor whose subtree is walked.</param>
+    /// <param name="childrenByAnchor">The vertices grouped by the anchor they stand after.</param>
+    /// <param name="retention">Whether each vertex is retained.</param>
+    /// <param name="frontier">The stability frontier.</param>
+    /// <param name="newBase">The new base, appended to in walk order.</param>
+    /// <param name="newRemoved">The new base's removals, added to for pending-removed conversions.</param>
+    /// <param name="dotAnchor">The translations of the dots this compaction consumes, added to.</param>
+    /// <param name="retainedAnchors">The anchors of the retained vertices, added to.</param>
+    /// <param name="baseChanged">Set when a vertex converts.</param>
+    private void WalkSubtree(OffsetAnchor anchor, Dictionary<OffsetAnchor, List<Dot>> childrenByAnchor, Dictionary<Dot, bool> retention, VectorClock frontier, List<TValue> newBase, Dictionary<int, FrozenSet<Dot>> newRemoved, Dictionary<Dot, AnchorTranslation<OffsetAnchor>> dotAnchor, Dictionary<Dot, OffsetAnchor> retainedAnchors, ref bool baseChanged)
     {
         var stack = new Stack<(Dot Child, bool ParentRetained)>();
         PushChildren(anchor, false, childrenByAnchor, stack);
@@ -1705,7 +2122,7 @@ public sealed class OffsetAnchoredSequence<TValue>: IEquatable<OffsetAnchoredSeq
             {
                 int newOffset = newBase.Count;
                 newBase.Add(Vertices[child].Value);
-                dotAnchor[child] = OffsetAnchor.AtBase(newOffset);
+                dotAnchor[child] = ExactAt(newOffset);
                 baseChanged = true;
             }
             else if(!HasCertifiedRemove(removeDots, frontier))
@@ -1713,12 +2130,12 @@ public sealed class OffsetAnchoredSequence<TValue>: IEquatable<OffsetAnchoredSeq
                 int newOffset = newBase.Count;
                 newBase.Add(Vertices[child].Value);
                 newRemoved[newOffset] = removeDots;
-                dotAnchor[child] = OffsetAnchor.AtBase(newOffset);
+                dotAnchor[child] = ExactAt(newOffset);
                 baseChanged = true;
             }
             else
             {
-                dotAnchor[child] = GapAnchor(newBase);
+                dotAnchor[child] = new AnchorTranslation<OffsetAnchor>(GapAnchor(newBase), AnchorTranslationKind.Nearest);
             }
 
             PushChildren(OffsetAnchor.AtLive(child), retained, childrenByAnchor, stack);
@@ -1726,28 +2143,40 @@ public sealed class OffsetAnchoredSequence<TValue>: IEquatable<OffsetAnchoredSeq
     }
 
 
-    //Composes a prior translation target into this generation: Head stays Head, a base offset resolves
-    //through the anchor-typed oldToNew (a reclaimed offset resolves to its gap anchor directly), and a
-    //live anchor stays put when its vertex is retained and otherwise resolves to the fresh entry the walk
-    //recorded for it.
-    private static OffsetAnchor ComposeThroughCompaction(OffsetAnchor anchor, Dictionary<int, OffsetAnchor> oldToNew, Dictionary<Dot, OffsetAnchor> dotAnchor, Dictionary<Dot, bool> retention)
+    /// <summary>
+    /// Composes a prior translation into this generation. The head stays the head, a base offset resolves
+    /// through <paramref name="oldToNew"/>, and a live anchor stays put when its vertex is retained and
+    /// otherwise resolves to the fresh entry the walk recorded for it. The result is exact only when the prior
+    /// translation and the step are both exact.
+    /// </summary>
+    /// <param name="prior">The translation into the generation being compacted.</param>
+    /// <param name="oldToNew">The translation of each base offset of the generation being compacted.</param>
+    /// <param name="dotAnchor">The translations of the dots this compaction consumes.</param>
+    /// <param name="retention">Whether each vertex is retained.</param>
+    /// <returns>The translation into the new generation.</returns>
+    private static AnchorTranslation<OffsetAnchor> ComposeThroughCompaction(AnchorTranslation<OffsetAnchor> prior, Dictionary<int, AnchorTranslation<OffsetAnchor>> oldToNew, Dictionary<Dot, AnchorTranslation<OffsetAnchor>> dotAnchor, Dictionary<Dot, bool> retention)
     {
+        OffsetAnchor anchor = prior.Anchor;
+        AnchorTranslation<OffsetAnchor> step;
         if(anchor.LiveId is { } dot)
         {
             if(retention.TryGetValue(dot, out bool retained) && retained)
             {
-                return anchor;
+                return prior;
             }
 
-            return dotAnchor[dot];
+            step = dotAnchor[dot];
         }
-
-        if(anchor.BaseOffset < 0)
+        else if(anchor.BaseOffset < 0)
         {
-            return OffsetAnchor.Head;
+            return prior;
+        }
+        else
+        {
+            step = oldToNew[anchor.BaseOffset];
         }
 
-        return oldToNew[anchor.BaseOffset];
+        return prior.IsExact ? step : step with { Kind = AnchorTranslationKind.Nearest };
     }
 
 
@@ -1791,7 +2220,7 @@ public sealed class OffsetAnchoredSequence<TValue>: IEquatable<OffsetAnchoredSeq
 
 
     //A remove is certified at the frontier when at least one of its dots has been observed group-wide.
-    //The empty set (a v1-legacy removal) is never certified: that state is retained forever.
+    //The empty set of a legacy removal is never certified: that state is retained forever.
     private static bool HasCertifiedRemove(FrozenSet<Dot> removeDots, VectorClock frontier)
     {
         foreach(Dot removeDot in removeDots)
@@ -1824,7 +2253,7 @@ public sealed class OffsetAnchoredSequence<TValue>: IEquatable<OffsetAnchoredSeq
 
     private static Dot SentinelDot(int offset)
     {
-        return new Dot(SentinelReplica, offset + 1);
+        return new Dot(SentinelReplica, offset + 1L);
     }
 
 

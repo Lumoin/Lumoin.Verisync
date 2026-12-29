@@ -20,8 +20,10 @@ namespace Lumoin.Verisync.Core;
 /// on an exact key tie, so two proposals sharing a key and differing in value fold differently at recorders
 /// that saw them in a different order, and the disagreement is unrecoverable once it has spread. Nothing in
 /// the core enforces this, because a constant-space register retains only two proposals and cannot see a
-/// third. The caller keeps the contract by allocating a fresh <see cref="ProposerLane"/> per concurrent
-/// proposal.
+/// third. The caller keeps the contract by proposing every value under a <see cref="ProposerLane"/> it has never
+/// used at that instance: a fresh lane per proposal of one register instance, and a fresh
+/// <see cref="ProposerEpoch"/> per register instance, because a lane count held in memory starts again when the
+/// process does.
 /// </para>
 /// </remarks>
 [DebuggerDisplay("{DebuggerDisplay,nq}")]
@@ -65,5 +67,5 @@ public readonly record struct ProposalKey(ProposalPriority Priority, ProposerLan
     public static bool operator >=(ProposalKey left, ProposalKey right) => left.CompareTo(right) >= 0;
 
 
-    private string DebuggerDisplay => $"ProposalKey: priority {Priority.Value}, owner {Owner.Replica} lane {Owner.Lane}";
+    private string DebuggerDisplay => $"ProposalKey: priority {Priority.Value}, owner {Owner.Replica} epoch {Owner.Epoch.Value} lane {Owner.Lane}";
 }

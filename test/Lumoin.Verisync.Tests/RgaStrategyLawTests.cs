@@ -6,7 +6,7 @@ using System.Diagnostics.CodeAnalysis;
 namespace Lumoin.Verisync.Tests;
 
 /// <summary>
-/// Registers the <see cref="WellKnownSequenceStrategies.RgaV2"/> strategy with the shared law harness.
+/// Registers the <see cref="WellKnownSequenceStrategies.RgaV3"/> strategy with the shared law harness.
 /// The laws are exercised through the context delegates — the same surface
 /// <see cref="CheckpointedSequence{TSequence, TValue, TAnchor}"/> uses — complementing the type-level
 /// property tests in <see cref="RgaPropertyTests"/>.
@@ -33,6 +33,9 @@ internal sealed class RgaStrategyLawTests: SequenceStrategyLawTests<Rga<int>, in
 
 
     protected override ReplicaId Replica(int replicaIndex) => Replicas[replicaIndex];
+
+
+    protected override Rga<int> CheckRestorable(Rga<int> merged) => RestorableMerge.Check(merged);
 
 
     protected override Dot AnchorOfVisibleElement(Rga<int> sequence, int index)

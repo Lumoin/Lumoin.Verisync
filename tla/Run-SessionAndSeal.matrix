@@ -9,17 +9,58 @@
 # An expected red run is a negative model: a configuration that enables a forbidden behaviour or removes a
 # shipped guard, and whose run must report a violation. A green negative means the model lost its defect and
 # its positive runs prove nothing. A red run must also break the invariant named here, because a negative
-# that goes red on something else has stopped testing what it was written for.
+# that goes red on something else has stopped testing what it was written for. A negative that breaks a
+# temporal property names none, because TLC reports such a violation without the property's name.
 MCSessionPairSafety.cfg	SessionPair.tla	green
 MCSessionPairTC.cfg	SessionPair.tla	green
 MCSessionPairCrashTC.cfg	SessionPair.tla	green
 MCSessionPairDrainClobber.cfg	SessionPair.tla	red
-MCSessionPairEagerDrops.cfg	SessionPair.tla	red
+MCSessionPairDrainMerges.cfg	SessionPair.tla	red	InterruptedAppliedNothing
+MCSessionPairLocalDropsMerge.cfg	SessionPair.tla	red	IncompleteMergedBehindAnswer
+MCSessionPairDoneMerges.cfg	SessionPair.tla	red	IncompleteMergedBehindAnswer
 MCSessionPairLiveness.cfg	SessionPair.tla	green
+MCSessionPairMergedTwice.cfg	SessionPair.tla	red	MergedAtMostOnce
+MCSessionPairDropFolds.cfg	SessionPair.tla	red	OneFoldPerPart
+MCSessionPairCountsPushOnly.cfg	SessionPair.tla	red	NoHonestFrameRejected
+MCSessionPairPushUnasked.cfg	SessionPair.tla	red	OnePartInFlight
+MCSessionPairAnswered.cfg	SessionPair.tla	green
+MCSessionPairRefusedApplies.cfg	SessionPair.tla	red	RefusedAppliesNothingMore
+MCSessionPairUnansweredRefusal.cfg	SessionPair.tla	red	RefusedNeverConverged
+MCSessionPairUnansweredLoss.cfg	SessionPair.tla	red	ConvergedNeverStranded
+MCSessionPairUnansweredAhead.cfg	SessionPair.tla	red	ConvergedBehindLanded
+MCSessionPairDrainConverges.cfg	SessionPair.tla	red	ServingConvergedHoldsTransfers
+MCSessionPairIncompleteWitness.cfg	SessionPair.tla	red	NobodyEndsIncomplete
+MCSessionPairCutOff.cfg	SessionPair.tla	green
+MCSessionPairCutOffEveryPart.cfg	SessionPair.tla	red	MergedOnlyWhole
+MCSessionPairCutOffCompletes.cfg	SessionPair.tla	red	CompletedHoldsTransfers
+MCSessionPairCutOffServingWitness.cfg	SessionPair.tla	red	NoServingEndCutBetweenParts
+MCSessionPairCutOffInitiatorWitness.cfg	SessionPair.tla	red	NoInitiatorCutBetweenParts
+MCSessionPairStrayContinue.cfg	SessionPair.tla	green
+MCSessionPairAnyContinue.cfg	SessionPair.tla	red	PushBehindAnswer
+MCSessionPairRefusalEitherWay.cfg	SessionPair.tla	green
+MCSessionPairRefusalEitherWayWitness.cfg	SessionPair.tla	red	NoRefusalReachesTheServingEnd
+MCSessionPairCrossingRefusal.cfg	SessionPair.tla	red	NoHonestFrameRejected
+MCSessionPairAddOnlySafety.cfg	SessionPair.tla	green
+MCSessionPairAddOnlyAnswered.cfg	SessionPair.tla	green
+MCSessionPairAddOnlyUnanswered.cfg	SessionPair.tla	red	RefusedNeverConverged
+MCPartedTransferSafety.cfg	PartedTransfer.tla	green
+MCPartedTransferSafetyCounters.cfg	PartedTransfer.tla	green
+MCPartedTransferSafetyReplicas.cfg	PartedTransfer.tla	green
+MCPartedTransferWholeContext.cfg	PartedTransfer.tla	red	NoFalseDrop
+MCPartedTransferWholeContextReplicas.cfg	PartedTransfer.tla	red	NoFalseDrop
+MCPartedTransferWholeReplica.cfg	PartedTransfer.tla	red	NoFalseDrop
+MCPartedTransferWholeReplicaReplicas.cfg	PartedTransfer.tla	red	NoFalseDrop
+MCPartedTransferAnyOrder.cfg	PartedTransfer.tla	red	NoFalseDrop
+MCPartedTransferAnyOrderReplicas.cfg	PartedTransfer.tla	red	NoFalseDrop
+MCSealForeignFrontier.cfg	SealProtocol.tla	red	CaughtUpMemberCanApply
+MCSealConcurrentSeals.cfg	SealProtocol.tla	red	RecordedFrontiersAreOrdered
+MCSealRepeatedFrontier.cfg	SealProtocol.tla	red	OneCommitmentPerFrontier
 MCSealSafety.cfg	SealProtocol.tla	green
+MCSealCaughtUpWitness.cfg	SealProtocol.tla	red	NobodyIsCaughtUp
 MCSealIsland.cfg	SealProtocol.tla	red
+MCSealIslandGuarded.cfg	SealProtocol.tla	green
 MCSealRace.cfg	SealProtocol.tla	red
 MCSealProbeOnly.cfg	SealProtocol.tla	red
 MCSealGuarded.cfg	SealProtocol.tla	green
 MCRebirthDetector.cfg	SealRebirth.tla	green
-MCRebirthSilent.cfg	SealRebirth.tla	red
+MCRebirthSilent.cfg	SealRebirth.tla	red	TagStability

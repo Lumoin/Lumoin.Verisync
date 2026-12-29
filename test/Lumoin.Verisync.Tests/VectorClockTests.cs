@@ -140,22 +140,22 @@ internal sealed class VectorClockTests
     [TestMethod]
     public void IncrementThrowsOnOverflowAndLeavesOriginalUnchanged()
     {
-        VectorClock atMax = VectorClock.FromState(new VectorClockState([new ReplicaCounterEntry(Bytes(R1), int.MaxValue)]));
+        VectorClock atMax = VectorClock.FromState(new VectorClockState([new ReplicaCounterEntry(Bytes(R1), long.MaxValue)]));
 
         Assert.ThrowsExactly<OverflowException>(() => atMax.Increment(R1));
 
-        Assert.AreEqual(int.MaxValue, atMax[R1]);
+        Assert.AreEqual(long.MaxValue, atMax[R1]);
     }
 
 
     [TestMethod]
     public void IncrementPastAllThrowsOnOverflowAndLeavesOriginalUnchanged()
     {
-        VectorClock atMax = VectorClock.FromState(new VectorClockState([new ReplicaCounterEntry(Bytes(R1), int.MaxValue)]));
+        VectorClock atMax = VectorClock.FromState(new VectorClockState([new ReplicaCounterEntry(Bytes(R1), long.MaxValue)]));
 
         Assert.ThrowsExactly<OverflowException>(() => atMax.IncrementPastAll(R2));
 
-        Assert.AreEqual(int.MaxValue, atMax[R1]);
+        Assert.AreEqual(long.MaxValue, atMax[R1]);
         Assert.AreEqual(0, atMax[R2]);
     }
 
@@ -166,6 +166,37 @@ internal sealed class VectorClockTests
         var state = new VectorClockState([new ReplicaCounterEntry(Bytes(R1), -1)]);
 
         Assert.ThrowsExactly<ArgumentException>(() => VectorClock.FromState(state));
+    }
+
+
+    [TestMethod]
+    public void FromStateRejectsAReplicaNamedTwice()
+    {
+        var state = new VectorClockState([new ReplicaCounterEntry(Bytes(R1), 2), new ReplicaCounterEntry(Bytes(R2), 1), new ReplicaCounterEntry(Bytes(R1), 3)]);
+        var repeatedAsZero = new VectorClockState([new ReplicaCounterEntry(Bytes(R1), 2), new ReplicaCounterEntry(Bytes(R1), 0)]);
+
+        Assert.ThrowsExactly<ArgumentException>(() => VectorClock.FromState(state));
+        Assert.ThrowsExactly<ArgumentException>(() => VectorClock.FromState(repeatedAsZero));
+    }
+
+
+    [TestMethod]
+    public void FromStateRejectsADefaultEntriesArray()
+    {
+        Assert.ThrowsExactly<ArgumentException>(() => VectorClock.FromState(new VectorClockState(default)));
+    }
+
+
+    /// <summary>A null entry is refused as an argument, and the state without it restores.</summary>
+    [TestMethod]
+    public void FromStateRejectsANullEntry()
+    {
+        var entry = new ReplicaCounterEntry(Bytes(R1), 2);
+
+        ArgumentException thrown = Assert.ThrowsExactly<ArgumentException>(() => VectorClock.FromState(new VectorClockState([entry, null!])));
+
+        Assert.AreEqual("state", thrown.ParamName);
+        Assert.AreEqual(2, VectorClock.FromState(new VectorClockState([entry]))[R1]);
     }
 
 
@@ -190,6 +221,40 @@ internal sealed class VectorClockTests
         VectorClock b = VectorClock.Empty.Increment(R2).Increment(R2);
 
         Assert.AreNotEqual(a.GetHashCode(), b.GetHashCode());
+    }
+
+
+    /// <summary>
+    /// Two clocks over many replicas, differing in one counter, hash differently, so every counter stays visible
+    /// in the hash however many others there are.
+    /// </summary>
+    [TestMethod]
+    public void GetHashCodeReflectsAChangedCounterAmongManyReplicas()
+    {
+        const byte count = 64;
+        VectorClock baseline = VectorClock.Empty;
+        for(byte i = 1; i <= count; i++)
+        {
+            baseline = baseline.Increment(Replica(i));
+        }
+
+        VectorClock altered = baseline.Increment(Replica(count));
+
+        Assert.AreNotEqual(baseline, altered);
+        Assert.AreNotEqual(baseline.GetHashCode(), altered.GetHashCode());
+    }
+
+
+    /// <summary>
+    /// The advance guard names the peer when the peer is null and the bound is below one, because the peer is
+    /// checked first.
+    /// </summary>
+    [TestMethod]
+    public void TheAdvanceGuardReportsANullPeerAheadOfABoundBelowOne()
+    {
+        ArgumentNullException thrown = Assert.ThrowsExactly<ArgumentNullException>(() => VectorClock.Empty.EnsureAdvanceWithin(null!, 0));
+
+        Assert.AreEqual("peer", thrown.ParamName);
     }
 
 

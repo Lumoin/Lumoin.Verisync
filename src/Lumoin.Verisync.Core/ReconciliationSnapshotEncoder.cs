@@ -17,8 +17,8 @@ namespace Lumoin.Verisync.Core;
 /// of which those at or above the range's start fold into cells. There are no Add, Remove, or ProduceNext
 /// operations because producing even one symbol costs a full pass. Duplicate detection is the source's
 /// obligation; repeated items cancel silently under XOR. A range of any width costs one pass, so a caller
-/// amortizes the pass by producing its symbols in ranges; AntiEntropySession produces one range per batch, so
-/// its batch size is the range width.
+/// amortizes the pass by producing its symbols in ranges. An AntiEntropySession responder produces one range for each
+/// trigger, as wide as the trigger asks for, and an initiator one for each frame of symbols it receives.
 /// </para>
 /// <para>This mutable class is single-threaded and is not safe for concurrent calls.</para>
 /// </remarks>
@@ -76,6 +76,9 @@ public sealed class ReconciliationSnapshotEncoder: IDisposable
     /// <summary>The number of appended symbols, including any range whose pass faulted.</summary>
     public int ProducedCount => Cells.Count;
 
+    /// <summary>The number of items the latest pass visited, which is zero before the first one.</summary>
+    internal long ItemCount { get; private set; }
+
 
     /// <summary>Produces the next <paramref name="count"/> symbols in one pass over the snapshot.</summary>
     /// <param name="count">The positive number of symbols to append.</param>
@@ -114,6 +117,7 @@ public sealed class ReconciliationSnapshotEncoder: IDisposable
             start = rangeStart;
             end = rangeEnd;
             inPass = true;
+            ItemCount = 0;
             cancellationToken.ThrowIfCancellationRequested();
             Enumerate(Visit, cancellationToken);
         }
@@ -138,17 +142,7 @@ public sealed class ReconciliationSnapshotEncoder: IDisposable
     /// <exception cref="ArgumentOutOfRangeException">Thrown if the index is outside the produced range.</exception>
     public ReconciliationSymbol SymbolAt(int index)
     {
-        ObjectDisposedException.ThrowIf(disposed, this);
-
-        if(faulted)
-        {
-            throw new InvalidOperationException("A snapshot encoder whose pass faulted cannot read its symbols.");
-        }
-
-        if(inPass)
-        {
-            throw new InvalidOperationException("A snapshot encoder cannot read its symbols while a pass is running.");
-        }
+        EnsureReadable();
 
         if(index < 0 || index >= ProducedCount)
         {
@@ -156,6 +150,26 @@ public sealed class ReconciliationSnapshotEncoder: IDisposable
         }
 
         return new ReconciliationSymbol(Cells.SumAt(index), Cells.ChecksumAt(index));
+    }
+
+
+    /// <summary>
+    /// Copies consecutive produced symbols into memory the caller lends, in the layout
+    /// <see cref="ReconciliationContract.SymbolWidth"/> states. Every argument is checked before anything is written.
+    /// </summary>
+    /// <remarks>No managed object is made for a symbol.</remarks>
+    /// <param name="startIndex">The index of the first symbol; from zero through <see cref="ProducedCount"/>.</param>
+    /// <param name="count">The number of symbols, none of them past <see cref="ProducedCount"/>. Zero copies nothing.</param>
+    /// <param name="destination">The memory to write to, from its start, of at least <paramref name="count"/> symbols. What is left over is not written.</param>
+    /// <exception cref="ObjectDisposedException">Thrown after disposal.</exception>
+    /// <exception cref="InvalidOperationException">Thrown if a pass faulted or is running.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">Thrown when <paramref name="startIndex"/> or <paramref name="count"/> reaches outside the produced range.</exception>
+    /// <exception cref="ArgumentException">Thrown when <paramref name="destination"/> is too short for the symbols.</exception>
+    public void CopySymbolsTo(int startIndex, int count, Span<byte> destination)
+    {
+        EnsureReadable();
+
+        Cells.CopySymbolsTo(startIndex, count, destination);
     }
 
 
@@ -169,6 +183,25 @@ public sealed class ReconciliationSnapshotEncoder: IDisposable
 
         disposed = true;
         Cells.Dispose();
+    }
+
+
+    /// <summary>Refuses a read of the symbols after disposal, after a failed pass, and while a pass is running.</summary>
+    /// <exception cref="ObjectDisposedException">Thrown after disposal.</exception>
+    /// <exception cref="InvalidOperationException">Thrown if a pass faulted or is running.</exception>
+    private void EnsureReadable()
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+
+        if(faulted)
+        {
+            throw new InvalidOperationException("A snapshot encoder whose pass faulted cannot read its symbols.");
+        }
+
+        if(inPass)
+        {
+            throw new InvalidOperationException("A snapshot encoder cannot read its symbols while a pass is running.");
+        }
     }
 
 
@@ -186,6 +219,7 @@ public sealed class ReconciliationSnapshotEncoder: IDisposable
             throw new ArgumentException($"An enumerated item must be exactly {Contract.ItemWidth} bytes.");
         }
 
+        ItemCount++;
         Span<byte> checksumBytes = stackalloc byte[Contract.ChecksumWidth];
         ulong checksum = ReconciliationChecksum.Compute(Contract.ChecksumKeyLow, Contract.ChecksumKeyHigh, item);
         ReconciliationChecksum.Write(checksum, checksumBytes);

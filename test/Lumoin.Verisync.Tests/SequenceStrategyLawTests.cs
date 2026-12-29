@@ -40,6 +40,11 @@ internal abstract class SequenceStrategyLawTests<TSequence, TValue, TAnchor>
     /// <returns>The replica identity.</returns>
     protected abstract ReplicaId Replica(int replicaIndex);
 
+    /// <summary>Asserts that a merged sequence restores to itself, through the strategy's own state shape.</summary>
+    /// <param name="merged">What the merge returned.</param>
+    /// <returns><paramref name="merged"/>.</returns>
+    protected abstract TSequence CheckRestorable(TSequence merged);
+
     /// <summary>A sentinel value no generator ever produces, used to locate the intention test's insert.</summary>
     protected abstract TValue FreshValue { get; }
 
@@ -116,13 +121,13 @@ internal abstract class SequenceStrategyLawTests<TSequence, TValue, TAnchor>
 
 
     [TestMethod]
-    public void TheAnchorTypeCarriesTheFailClosedNull()
+    public void TheAnchorTypeIsAReferenceType()
     {
-        //The translation seam returns TAnchor?, and for an unconstrained type parameter that is a real
-        //nullable only when TAnchor is a reference type: a value-type anchor cannot carry the fail-closed
-        //null through the seam, and every servability null-assertion in this harness would box it and pass
-        //vacuously. Every registered strategy therefore supplies a reference-type anchor.
-        Assert.IsTrue(typeof(TAnchor).IsClass, "The anchor type must be a reference type so the translation seam's null and this harness's null assertions are meaningful.");
+        //The edit members refuse a null anchor, which is a check only a reference type can fail. A value-type
+        //anchor would arrive as its default instead, an address nobody read, and pass that refusal. Every
+        //registered strategy therefore supplies a reference-type anchor. The fail-closed null of the
+        //translation seam is carried by the translation itself, whatever the anchor type is.
+        Assert.IsTrue(typeof(TAnchor).IsClass, "The anchor type must be a reference type so an absent anchor is a null the edit members refuse.");
     }
 
 
@@ -178,9 +183,9 @@ internal abstract class SequenceStrategyLawTests<TSequence, TValue, TAnchor>
             //at the same agreed (frontier, checkpoint), which is exactly what the composition does — a raw
             //cross-generation merge fails closed by design.
             TSequence compactThenMerge = Context.Compact(Context.Merge(input.A, input.B), input.Frontier, input.Checkpoint);
-            TSequence mergeOfCompactions = Context.Merge(
+            TSequence mergeOfCompactions = CheckRestorable(Context.Merge(
                 Context.Compact(input.A, input.Frontier, input.Checkpoint),
-                Context.Compact(input.B, input.Frontier, input.Checkpoint));
+                Context.Compact(input.B, input.Frontier, input.Checkpoint)));
 
             Assert.AreSequenceEqual(ToArray(Context.Values(compactThenMerge)), ToArray(Context.Values(mergeOfCompactions)));
         });
@@ -205,11 +210,12 @@ internal abstract class SequenceStrategyLawTests<TSequence, TValue, TAnchor>
             for(int i = 0; i < count; i++)
             {
                 TAnchor original = AnchorOfVisibleElement(input.Sequence, i);
-                TAnchor? translated = translateAnchor(compacted, original);
+                AnchorTranslation<TAnchor>? translated = translateAnchor(compacted, original);
                 Assert.IsNotNull(translated, "Every visible anchor must remain servable across compaction.");
+                Assert.IsTrue(translated.IsExact, "A visible element survives compaction, so its anchor must translate exactly.");
 
                 (TSequence intoOriginal, _) = Context.InsertAfter(input.Sequence, original, FreshValue, Replica(3));
-                (TSequence intoCompacted, _) = Context.InsertAfter(compacted, translated!, FreshValue, Replica(3));
+                (TSequence intoCompacted, _) = Context.InsertAfter(compacted, translated.Anchor, FreshValue, Replica(3));
 
                 Assert.AreEqual(FreshValue, Context.Values(intoOriginal)[i + 1]);
                 Assert.AreEqual(FreshValue, Context.Values(intoCompacted)[i + 1]);
@@ -223,7 +229,7 @@ internal abstract class SequenceStrategyLawTests<TSequence, TValue, TAnchor>
     {
         Gen.Select(GenFromReplica(0), GenFromReplica(1), (a, b) => (a, b)).Sample(pair =>
         {
-            Assert.AreEqual(Context.Merge(pair.a, pair.b), Context.Merge(pair.b, pair.a));
+            Assert.AreEqual(CheckRestorable(Context.Merge(pair.a, pair.b)), Context.Merge(pair.b, pair.a));
         });
     }
 
@@ -339,7 +345,7 @@ internal abstract class SequenceStrategyLawTests<TSequence, TValue, TAnchor>
             TValue[] full = ToArray(Context.Values(input.Full));
             Assert.AreSequenceEqual(full, ToArray(Context.Values(Context.Merge(input.Full, Context.Empty))));
             Assert.AreSequenceEqual(full, ToArray(Context.Values(Context.Merge(Context.Empty, input.Full))));
-            Assert.AreSequenceEqual(full, ToArray(Context.Values(Context.Merge(input.Full, input.Behind))));
+            Assert.AreSequenceEqual(full, ToArray(Context.Values(CheckRestorable(Context.Merge(input.Full, input.Behind)))));
             Assert.AreSequenceEqual(full, ToArray(Context.Values(Context.Merge(input.Behind, input.Full))));
         });
     }
@@ -392,8 +398,12 @@ internal abstract class SequenceStrategyLawTests<TSequence, TValue, TAnchor>
         TSequence compactedAtF2 = compact(withRemove, f2, projectionAtF2);
         Assert.AreSequenceEqual(survivorOnly, ToArray(Context.Values(compactedAtF1)));
         Assert.AreSequenceEqual(survivorOnly, ToArray(Context.Values(compactedAtF2)));
-        Assert.IsNotNull(translateAnchor(compactedAtF1, anchorB));
-        Assert.IsNotNull(translateAnchor(compactedAtF2, anchorB));
+        AnchorTranslation<TAnchor>? retained = translateAnchor(compactedAtF1, anchorB);
+        AnchorTranslation<TAnchor>? dropped = translateAnchor(compactedAtF2, anchorB);
+        Assert.IsNotNull(retained);
+        Assert.IsNotNull(dropped);
+        Assert.IsTrue(retained.IsExact, "The uncertified remove keeps the element, so its anchor translates exactly.");
+        Assert.IsFalse(dropped.IsExact, "The certified remove drops the element, so its anchor translates to the nearest position.");
 
         AssertRemoveConversionOutcome(compactedAtF1, compactedAtF2, anchorB, anchorA, f1, f2);
     }

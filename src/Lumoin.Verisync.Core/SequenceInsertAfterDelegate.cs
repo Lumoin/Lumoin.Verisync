@@ -15,7 +15,9 @@ namespace Lumoin.Verisync.Core;
 /// <remarks>
 /// The intention-preservation contract: in the inserting replica's local view the new element appears
 /// immediately after <paramref name="after"/>. Strategies differ in how they realise this under
-/// concurrency, but a strategy that cannot honour it locally is not a valid sequence strategy.
+/// concurrency, but a strategy that cannot honour it locally is not a valid sequence strategy. An anchor
+/// whose element compaction dropped is therefore refused, and the caller translates it to accept the nearest
+/// retained position instead.
 /// </remarks>
 public delegate (TSequence Sequence, TAnchor InsertedId) SequenceInsertAfterDelegate<TSequence, in TValue, TAnchor>(
     TSequence sequence,

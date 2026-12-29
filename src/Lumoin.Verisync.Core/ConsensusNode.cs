@@ -26,10 +26,11 @@ namespace Lumoin.Verisync.Core;
 /// unpersisted promise is never observable. Durability needs the restore as its other half: a restarting
 /// host turns the persisted bytes back into an acceptor with <see cref="FastAcceptor{TValue}.FromState"/>
 /// and constructs the node over it, so the node returns on the state it answered from rather than at the
-/// initial acceptor. Omitting the delegate (or supplying the no-durability
-/// implementation) sends each reply immediately and is suitable for tests and ephemeral clusters. A host
-/// that needs different sequencing drives the node itself instead: call <see cref="Handle"/>, persist
-/// <see cref="Acceptor"/>, and only then send the reply.
+/// initial acceptor. The delegate is required. <see cref="EphemeralPersistence.Acceptor{TValue}"/> is the
+/// choice to run without durability: each reply is sent with no write before it and nothing survives a
+/// restart, which suits tests and clusters that need not survive one. A host that needs different sequencing
+/// drives the node itself instead: call <see cref="Handle"/>, persist <see cref="Acceptor"/>, and only then
+/// send the reply.
 /// </para>
 /// </remarks>
 public sealed class ConsensusNode<TValue>
@@ -132,17 +133,17 @@ public sealed class ConsensusNode<TValue>
     /// <param name="requests">The inbound request stream.</param>
     /// <param name="sendReply">The reply sink — see <see cref="SendReplyDelegate{TValue}"/>, a push writer over the chosen transport.</param>
     /// <param name="persistAcceptor">
-    /// An optional durability hook. When supplied, it is awaited before the matching reply is sent whenever the
-    /// acceptor is not already known to be durable, so the promise or accept is durable before it becomes
-    /// observable. A request the acceptor rejects without changing its state (for example a stale prepare below
-    /// the promise) leaves the acceptor reference-identical and, once that state is durable, needs no further
-    /// write. When
-    /// <see langword="null"/>, replies are sent immediately, reproducing the in-memory behavior suitable for
-    /// tests and ephemeral clusters.
+    /// The durability hook. It is awaited before the matching reply is sent whenever the acceptor is not
+    /// already known to be durable, so the promise or accept is durable before it becomes observable. A request
+    /// the acceptor rejects without changing its state (for example a stale prepare below the promise) leaves
+    /// the acceptor reference-identical and, once that state is durable, needs no further write. Given the
+    /// instance <see cref="EphemeralPersistence.Acceptor{TValue}"/> returns, replies are sent with no write and
+    /// nothing is recorded as durable; any other delegate, one that does nothing included, is invoked as a
+    /// durable store.
     /// </param>
     /// <param name="cancellationToken">The cancellation token.</param>
     /// <returns>A task that completes when the request stream ends.</returns>
-    /// <exception cref="ArgumentNullException">Thrown if <paramref name="requests"/> or <paramref name="sendReply"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentNullException">Thrown if <paramref name="requests"/>, <paramref name="sendReply"/> or <paramref name="persistAcceptor"/> is <see langword="null"/>.</exception>
     /// <remarks>
     /// <para>
     /// If <paramref name="persistAcceptor"/> throws, the exception propagates out of this method and the reply
@@ -153,7 +154,7 @@ public sealed class ConsensusNode<TValue>
     /// <para>
     /// The gate is durability rather than mutation, and the two come apart only where the acceptor has moved
     /// past what was last made durable without the current request changing it — after a failed write, after
-    /// requests handled directly through <see cref="Handle"/>, or after a run without a delegate. The loop
+    /// requests handled directly through <see cref="Handle"/>, or after a run that keeps nothing. The loop
     /// remembers the last acceptor it persisted rather than comparing against the state this request
     /// found. Comparing against the request would fail open on exactly the sequence the idempotent accept
     /// retry makes ordinary: an accept advances the acceptor, the write fails and the reply is correctly
@@ -166,17 +167,18 @@ public sealed class ConsensusNode<TValue>
     public async Task RunAsync(
         IAsyncEnumerable<ConsensusRequest<TValue>> requests,
         SendReplyDelegate<TValue> sendReply,
-        PersistAcceptorDelegate<TValue>? persistAcceptor = null,
+        PersistAcceptorDelegate<TValue> persistAcceptor,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(requests);
         ArgumentNullException.ThrowIfNull(sendReply);
+        ArgumentNullException.ThrowIfNull(persistAcceptor);
 
         await foreach(ConsensusRequest<TValue> request in requests.WithCancellation(cancellationToken).ConfigureAwait(false))
         {
             ConsensusReply<TValue> reply = Handle(request);
 
-            if(persistAcceptor is not null && !ReferenceEquals(Acceptor, Persisted))
+            if(!EphemeralPersistence.KeepsNothing(persistAcceptor) && !ReferenceEquals(Acceptor, Persisted))
             {
                 await persistAcceptor(Acceptor, cancellationToken).ConfigureAwait(false);
                 Persisted = Acceptor;

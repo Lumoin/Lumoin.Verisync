@@ -15,6 +15,49 @@ whole proposed values, so a proposer that loses has its proposal discarded and m
 the round. The two are interchangeable only for idempotent, monotone or explicitly abort-on-lose updates;
 linearizable read-modify-write inside the round remains the CASPaxos registers' claim.
 
+### What one write call guarantees
+
+One call to `WriteAsync`, `TryWriteAsync` or `ReconfigureAsync` applies its update to the chain at most once. An
+attempt that misses its quorum leaves a proposal another proposer can still carry and have decided, so a call
+remembers every record it proposed. It computes the update again at a later version only when the earlier version
+is known to have been decided as another record, and it reports `Committed` when the record decided there is one
+it proposed, whether its own round decided it or the register learned it through `Learn` or `ReadAsync` meanwhile.
+The one other `Committed` is a reconfiguration whose change asks for the membership already installed. It names the
+record carrying that membership. It is reported only when no record the call proposed can still be decided: a change
+that asks for nothing after an earlier attempt was left open ends as that attempt does, undecided with its record in
+`Proposed`.
+
+Every record names the attempt that proposed it. It carries its writer, the writer's `ProposerEpoch` and the lane
+the attempt ran on, and a register never uses one lane twice at one version, within one call or across calls. Two
+attempts that compute the same value at the same version therefore propose two unequal records, and one of them can
+be decided while the other is not. A call that finds the version decided as an earlier call's record of the same
+value reports `Superseded`, because its own update is not in the chain.
+
+An attempt checks the register again before its first send, after the update has run and any hedging delay has
+ended. If the register has meanwhile learned that version or a later one, the attempt sends nothing at the
+closed version. It spends one attempt of the budget, and the next one recomputes from the later record. A call
+with no attempt left, `TryWriteAsync` included, then reports `Undecided` with nothing in `Proposed` for that
+attempt. `Attempts` counts what the budget spent, so it counts such an attempt, and `Activated` says whether any
+attempt proposed.
+
+| status | what is known | what a caller does |
+|---|---|---|
+| `Committed` | the record in the outcome is decided and carries the update | nothing |
+| `Superseded` | the version was decided as another record, and this call's update is not in the chain | recompute from the record in the outcome |
+| `Undecided` | nothing; a record in `Proposed` may still be decided later | read before calling again |
+| `OutsideConfiguration` | this replica is not a member at that version, and this call's update is not in the chain | wait for a membership change |
+| `Indeterminate` | the register moved past `Version` without learning its record, so the update was applied once or not at all | read, then decide |
+
+The guarantee ends with the call. A second call remembers nothing of the first, so calling again after
+`Undecided`, `Indeterminate` or an exception accepts that a non-idempotent update may be applied twice. The way
+to avoid that is to resolve the first call. `Proposed` carries the records the call left open at `Version`, and
+the update was applied exactly when the record decided at that version equals one of them. The comparison is over
+the whole record, epoch and lane included; an equal value alone proves nothing, because another call can have
+written it. It rests on the epoch rule below: a reused `ProposerEpoch` can make two attempts equal. A register and a
+host keep their latest record only, so a deployment that needs that comparison keeps a history of the records it is
+offered, or carries an operation identity in the value so that the committed value itself shows whether the update is
+in it.
+
 ### Quorum arithmetic
 
 | replicas | QuePaxa majority | Fast CASPaxos fast quorum | consequence |
@@ -24,8 +67,8 @@ linearizable read-modify-write inside the round remains the CASPaxos registers' 
 | 5 | 3 of 5 | 4 of 5 | QuePaxa's fast path survives one failure; the fast quorum then needs every survivor |
 | 7 | 4 of 7 | 6 of 7 | the fast quorum reaches the second-farthest replica |
 
-QuePaxa's per-instance leader — derived from the previous version's writer, never elected — commits in one
-round trip at the majority radius; a non-leader pays three such trips. Fast CASPaxos commits in one round
+QuePaxa's per-instance leader — the register instance that wrote the previous version, derived and never
+elected — commits in one round trip at the majority radius; a non-leader pays three such trips. Fast CASPaxos commits in one round
 trip from any replica when uncontended but at the fast-quorum radius, falling back under contention to a
 classic recovery round at the majority radius. The argument is about quorum radius, not link length.
 
@@ -110,17 +153,22 @@ different chain. A change is an
 ordinary write whose record names a different membership, decided entirely under the membership that existed
 before it while the new one governs the version after, so no joint consensus is needed. `ReconfigureAsync` is
 that path, and it refuses before a chain's first write because a change carries the committed value forward
-and there is none: bootstrap by writing once under genesis.
+and there is none: bootstrap by writing once under genesis. A change that computes a membership of another chain
+is refused with an `ArgumentException` naming both chains, and nothing is proposed.
 
 ### What a host wires
 
 Each host runs a `QuePaxaVersionedNode<TValue>` over the genesis membership and its own `HostId`, driven by
-a `QuePaxaVersionedRunner<TValue>` whose loop is given a persist delegate. The constructor is the only place
-a store incarnation is taken on a deployment's word, and a deployment owes it the one its store was created
-under. Every later start goes through `FromState`, which refuses a snapshot written by a host other than the
+a `QuePaxaVersionedRunner<TValue>` whose loop requires a persist delegate and an `ObserveLoopEndDelegate`, which
+is told how the loop ended. A host that need not survive a restart says so by passing
+`EphemeralPersistence.VersionedNode<TValue>()`, and nothing it holds survives one.
+The constructor is the only place a store incarnation is taken on a deployment's word, and a deployment owes
+it the one its store was created under. Every later start goes through `FromState`, which refuses a snapshot written by a host other than the
 one restoring it, so a restart that restates anything else -- the value the membership admits, or a replica
-the store never served -- is refused rather than served. A register also requires a recorder
-endpoint resolver, a priority source, a clock and an attempts-per-recorder bound. Four seams are optional.
+the store never served -- is refused rather than served. A register also requires a proposer epoch its replica
+has never used on this chain, a recorder endpoint resolver, a priority source, a clock and an
+attempts-per-recorder bound. Only the bootstrap leader's very first register, started under
+`ProposerEpoch.First`, can commit a chain's first version on the fast path. Four seams are optional.
 
 | optional seam | what is lost by omitting it |
 |---|---|
@@ -217,6 +265,13 @@ silent membership costs it once per member. `Timeout.InfiniteTimeSpan` waits wit
 to ask for that; zero and negative spans are refused, because a report in which nothing answered is what a
 silent cluster produces and a gate cannot tell those apart.
 
+A catch-up answer that is a record of another chain is not an unavailable member. `ReadAsync` adopts nothing
+from it and fails with `ConsensusRefusal.CatchUpAnsweredByAnotherChain`, keeping what earlier members in the
+same read taught it. `QuePaxaVersionedRegister.Learn` refuses such a record with an `ArgumentException`, and
+`DeclinesLearn` asks the question without raising it. `Learn` may be called from any thread, concurrently with
+itself and with a write in flight: the record, the membership and the leader derivation move as one value, and
+only to a higher version.
+
 Pick a deadline above the round trip a probe actually takes, remembering that a host answers a probe through
 its runner and makes its state durable first, so the store's latency is inside it. This is the same
 conservative tuning a timeout has always needed, and it is not the hedging delay, which may be zero and is not
@@ -240,7 +295,8 @@ The fast-path rate is the write counter's own ratio rather than an instrument of
 computed in the library would fix the window it is averaged over. The membership gauges are recorded where a
 register is built and wherever a record moves the membership, which are the only two places it changes, so a
 cluster that never reconfigures still reports its size and quorum. The quorum is the membership's own
-arithmetic, which is the number the procedures above reason with.
+arithmetic, which is the number the procedures above reason with. The attempts histogram records what a call spent
+of its budget, an attempt that stood down without proposing included.
 
 `verisync.consensus.probes` is the one place a member that answered nothing is told apart from one that
 faulted: its outcome dimension is `answered`, `faulted` or `timed_out`, where a readiness report deliberately
@@ -250,16 +306,75 @@ measured only when a caller asks for it, so a deployment that never reads readin
 Two spans are raised, `verisync.consensus.write` and `verisync.consensus.readiness`, carrying what the call
 established and what the report measured. A write that throws leaves its span marked an error.
 
+### When a learned record is made durable
+
+A host that learns under `LearnDurability.Durable` stores the record before the learn completes. One that learns
+under `LearnDurability.InMemory` stores it with the first reply that depends on it, except where the learn owes a
+write of its own. It owes one when the record carries another membership than the host runs under, and when its
+version is not the one directly after the version the host holds. The learn then completes only once the store has
+it. A skip counts because a version the host never saw can have changed the membership and the learned one changed
+it back, so equal memberships across a skip do not show that nothing was installed. A host that holds no record
+runs under genesis and takes version one as its next version, and any later version is a skip.
+
+The reason is the gate that retiring a member waits on. A member that answers for the installing record must not lose it in a
+restart, or the gate could clear on holders that no longer hold. A write that fails stays owed, and every later
+learn makes it before completing. A learn of the next version under an unchanged membership costs no write.
+
+A failed write also ends the runner's loop, and the host serves nothing until it runs a fresh runner over the same
+node. The `ObserveLoopEndDelegate` that `RunAsync` requires is where the host says what happens then: start a fresh
+runner, raise an alarm or stop. It is called once on every end, with the status the loop ended with, after the
+runner has released its claim on the node and before the calls still open are completed. It runs on the thread that
+ends the loop and should return promptly. If it throws, `RunAsync` reports its exception together with the one the
+loop ended on.
+
+`QuePaxaVersionedRunner.LoopStatus` says the same at any time and from any thread: it reads `Faulted` with the store's
+own exception after a failed write, `Cancelled` after the runner's token stopped the loop and `Completed` after a
+drained queue. Once it reads any of the three, this runner holds no claim on the node, so a fresh runner is not
+refused on its account. A call that a failed loop leaves open faults with a `LoopEndedException`, whose `Status` is
+that ended status and whose inner exception is the failure; one that the runner's token leaves open is cancelled.
+
 ### Restart and rejoin
 
 A host restarts from its own durable store, restoring the node from the genesis membership, its own replica
-id and the stored state. A torn snapshot refuses to start; a stale but internally consistent one starts and
-serves an old version. Two restore checks are membership checks: the stored active membership must agree with
+id and the stored state. A torn snapshot refuses to start where the tear shows: a stored leader, version or
+membership that disagrees with the stored record, or a register carrying a proposal of another version or
+another chain, or one whose key and record name different proposers. An old record beside the empty register
+of a newer instance does not show, because it is exactly the state of a host that has just learned the
+old record, and neither does every mix of two registers of one instance. No rule over the stored fields can
+refuse those, so the write lands whole or not at all, or the stored document is self-checking so that
+a torn one is refused rather than restored.
+
+A store that hands back an older state it once acknowledged, such as a restored backup or a write the store
+reported durable and lost, is indistinguishable to the library from a healthy store, and the protocol's safety
+rests on the host's store not doing that. A host whose store holds the last state it acknowledged may still be
+behind the others: it starts, serves an old version, and catches up by learning. Two restore checks are membership checks: the stored active membership must agree with
 the one derived from the stored record, and the stored membership must name the chain the host's genesis
 names. After an outage the live membership is whatever the highest surviving record says, so the operator's
 job is to find that record and get it to a quorum of the membership it names. A replica removed by mistake
 rejoins by being admitted again, which is not a rollback: it joins an instance that did not exist while it
 was out.
+
+That is the recorder's side, and the register has one of its own. A register counts the lanes it proposes on in
+memory, so a register built after a restart cannot know which it has already used, and a proposal from before
+the restart may still be standing at a recorder. The host therefore gives every register it builds a
+`ProposerEpoch` that no register of that replica has carried on that chain. The library stores no epoch and
+detects no reuse. There are two ways to supply one:
+
+- Keep a counter in the host's own store, and make the advanced count durable before the register that carries
+  it proposes. A count that is advanced afterwards is reused by a crash in between.
+- Mint one with `ProposerEpoch.Generate` for every register, which needs no storage. A host whose store lost its
+  contents, or was restored from an older copy, cannot know its counter and mints.
+
+`ProposerEpoch.First` is only for a register the host knows to be the first that replica ever started on the
+chain. A host that cannot tell mints.
+
+A restart costs the reserved priority until the new register's own record is decided. The leader of an instance
+is the exact register instance that wrote the version before it, so a rebuilt register does not lead the
+instance it restarts into, and its first write takes the ordinary phases rather than one round trip. When that
+write is decided the new register leads the next version and the fast path is back. A proposal the old register
+left behind can still be decided through another proposer, which reports the new register's write as superseded
+by a record naming its own replica under the old epoch; the version after that record has a leader that no longer
+runs, and it takes the ordinary phases too.
 
 ### What a governance layer may do to this traffic
 
@@ -298,7 +413,9 @@ width plus checksum width per symbol, times the symbol count the sender chose fo
 | act | consequence |
 |---|---|
 | reuse a replica id across a wipe | refused rather than undetectable: the wiped store is a new store and cannot present the incarnation the membership admits, so it declines every request and no writer counts its answers. Reusing the id is free; presenting the old store's incarnation from a store that lost it is the lie nothing here can catch |
+| reuse a proposer epoch for a second register of one replica on one chain, `ProposerEpoch.First` after a restart included | undetectable, and it can cost agreement: both registers propose on the same lanes, so one proposal key can name two values and one version can end with two decided records. Mint an epoch whenever the last one used is not known for certain |
 | decommission before a quorum of the new membership holds the installing record | the register can be wedged, with no documented recovery |
 | start two hosts from different genesis lists | different chain identities, declining each other forever; the chain never commits its first version |
+| wire a catch-up reader to a host of another chain | refused: a record from that host fails the read and is not adopted, until the wiring is corrected |
 | express a change as an absolute set instead of a delta | a change re-applied after losing its instance reinstates whatever the concurrent winner removed. `With` and `Without` are idempotent so that the retry is safe |
 | change to a membership the caller cannot reach | safe and immediately unavailable. The library cannot evaluate reachability and does not refuse it, so the pre-flight readiness read is the operator's |
