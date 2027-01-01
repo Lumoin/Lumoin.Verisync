@@ -62,8 +62,10 @@ identity no such tie exists, and OneValuePerIdentity checks that.
 Two bounds are taken for cost. MaxStep is 6 in the configurations, because the
 parent's Act decides at steps 4 and 6 alone, and step 7 only carries a
 template into a round the model does not run. LastStepBeforeRestart is the
-last step the first process reaches before it is replaced, and the
-configurations state what they leave out through it.
+last step the first process reaches in any behaviour, whether or not it is
+replaced. At 5 the first process never enters step 6, so it decides at step 4 or
+not at all, and what the configurations certify leaves out a first process that
+goes on through the ordinary phases as well as a restart after step 5.
 
 Recorder symmetry is sound here. A recorder is read only through equality, set
 membership and cardinality while every recorder honours the same leader, and
@@ -80,7 +82,7 @@ CONSTANTS
     FirstProcess,          \* The process that runs first and may die.
     RestartedProcess,      \* The process that replaces it in the same instance.
     RestartIdentity,       \* The identity the replacement proposes under.
-    LastStepBeforeRestart  \* The last step the first process reaches before it is replaced.
+    LastStepBeforeRestart  \* The last step the first process reaches, replaced or not.
 
 ASSUME {FirstProcess, RestartedProcess} \subseteq Proposers
 ASSUME FirstProcess # RestartedProcess
@@ -133,6 +135,8 @@ Restart ==
     /\ UNCHANGED <<rstep, rfirst, ragg, rprior, rbound, rsched, ptmpl, pdec, reqs>>
 
 RestartNext ==
+    \* The bound on the first process holds in every step and not only in the ones
+    \* before a restart.
     \/ /\ Next
        /\ pstep'[FirstProcess] =< LastStepBeforeRestart \/ pstep'[FirstProcess] = NotRunning
        /\ UNCHANGED restarted

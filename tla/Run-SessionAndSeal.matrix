@@ -23,11 +23,24 @@ MCSessionPairMergedTwice.cfg	SessionPair.tla	red	MergedAtMostOnce
 MCSessionPairDropFolds.cfg	SessionPair.tla	red	OneFoldPerPart
 MCSessionPairCountsPushOnly.cfg	SessionPair.tla	red	NoHonestFrameRejected
 MCSessionPairPushUnasked.cfg	SessionPair.tla	red	OnePartInFlight
+MCSessionPairNeverAsks.cfg	SessionPair.tla	red
+MCSessionPairNeverAsksRest.cfg	SessionPair.tla	red	StopsOnlyAtRest
+MCSessionPairLastPartConverges.cfg	SessionPair.tla	red	TerminalConverged
+MCSessionPairLastPartVouches.cfg	SessionPair.tla	red	ServingConvergedHoldsTransfers
+MCSessionPairLocalDropsFold.cfg	SessionPair.tla	red	OneFoldPerPart
+MCSessionPairUnansweredCompletes.cfg	SessionPair.tla	red	CompletedHoldsTransfers
 MCSessionPairAnswered.cfg	SessionPair.tla	green
+MCSessionPairNeverAsksAnswered.cfg	SessionPair.tla	red
+MCSessionPairLandedUnsent.cfg	SessionPair.tla	red
+MCSessionPairSilentRefusal.cfg	SessionPair.tla	red
+MCSessionPairEarlyRefusal.cfg	SessionPair.tla	red	NoHonestFrameRejected
 MCSessionPairRefusedApplies.cfg	SessionPair.tla	red	RefusedAppliesNothingMore
 MCSessionPairUnansweredRefusal.cfg	SessionPair.tla	red	RefusedNeverConverged
+MCSessionPairUnansweredEnds.cfg	SessionPair.tla	red
 MCSessionPairUnansweredLoss.cfg	SessionPair.tla	red	ConvergedNeverStranded
 MCSessionPairUnansweredAhead.cfg	SessionPair.tla	red	ConvergedBehindLanded
+MCSessionPairSentConverges.cfg	SessionPair.tla	red	TerminalConverged
+MCSessionPairDrainRefuses.cfg	SessionPair.tla	red	RefusedBehindRefusal
 MCSessionPairDrainConverges.cfg	SessionPair.tla	red	ServingConvergedHoldsTransfers
 MCSessionPairIncompleteWitness.cfg	SessionPair.tla	red	NobodyEndsIncomplete
 MCSessionPairCutOff.cfg	SessionPair.tla	green
@@ -38,11 +51,24 @@ MCSessionPairCutOffInitiatorWitness.cfg	SessionPair.tla	red	NoInitiatorCutBetwee
 MCSessionPairStrayContinue.cfg	SessionPair.tla	green
 MCSessionPairAnyContinue.cfg	SessionPair.tla	red	PushBehindAnswer
 MCSessionPairRefusalEitherWay.cfg	SessionPair.tla	green
+MCSessionPairSilentInitiatorRefusal.cfg	SessionPair.tla	red
 MCSessionPairRefusalEitherWayWitness.cfg	SessionPair.tla	red	NoRefusalReachesTheServingEnd
 MCSessionPairCrossingRefusal.cfg	SessionPair.tla	red	NoHonestFrameRejected
 MCSessionPairAddOnlySafety.cfg	SessionPair.tla	green
 MCSessionPairAddOnlyAnswered.cfg	SessionPair.tla	green
 MCSessionPairAddOnlyUnanswered.cfg	SessionPair.tla	red	RefusedNeverConverged
+MCSessionPairTraceWhole.cfg	SessionPairTrace.tla	red	RecordingIsNoBehaviour
+MCSessionPairTraceParted.cfg	SessionPairTrace.tla	red	RecordingIsNoBehaviour
+MCSessionPairTracePushOnly.cfg	SessionPairTrace.tla	red	RecordingIsNoBehaviour
+MCSessionPairTraceAddOnly.cfg	SessionPairTrace.tla	red	RecordingIsNoBehaviour
+MCSessionPairTraceRefusedDrop.cfg	SessionPairTrace.tla	red	RecordingIsNoBehaviour
+MCSessionPairTraceInitiatorRefuses.cfg	SessionPairTrace.tla	red	RecordingIsNoBehaviour
+MCSessionPairTraceCrossing.cfg	SessionPairTrace.tla	red	RecordingIsNoBehaviour
+MCSessionPairTraceCut.cfg	SessionPairTrace.tla	red	RecordingIsNoBehaviour
+MCSessionPairTraceMiscountRefused.cfg	SessionPairTrace.tla	green
+MCSessionPairTraceMiscountSaid.cfg	SessionPairTrace.tla	red	EditedRecordingIsNoBehaviour
+MCSessionPairTraceUnaskedRefused.cfg	SessionPairTrace.tla	green
+MCSessionPairTraceUnaskedSaid.cfg	SessionPairTrace.tla	red	EditedRecordingIsNoBehaviour
 MCPartedTransferSafety.cfg	PartedTransfer.tla	green
 MCPartedTransferSafetyCounters.cfg	PartedTransfer.tla	green
 MCPartedTransferSafetyReplicas.cfg	PartedTransfer.tla	green
@@ -52,15 +78,23 @@ MCPartedTransferWholeReplica.cfg	PartedTransfer.tla	red	NoFalseDrop
 MCPartedTransferWholeReplicaReplicas.cfg	PartedTransfer.tla	red	NoFalseDrop
 MCPartedTransferAnyOrder.cfg	PartedTransfer.tla	red	NoFalseDrop
 MCPartedTransferAnyOrderReplicas.cfg	PartedTransfer.tla	red	NoFalseDrop
+MCPartedTransferFoldAtEnd.cfg	PartedTransfer.tla	red	HeldCovered
+MCPartedTransferFoldAtEndReplicas.cfg	PartedTransfer.tla	red	HeldCovered
+MCPartedTransferPartsOnly.cfg	PartedTransfer.tla	red	Converged
+MCPartedTransferPartsOnlyReplicas.cfg	PartedTransfer.tla	red	Converged
 MCSealForeignFrontier.cfg	SealProtocol.tla	red	CaughtUpMemberCanApply
 MCSealConcurrentSeals.cfg	SealProtocol.tla	red	RecordedFrontiersAreOrdered
 MCSealRepeatedFrontier.cfg	SealProtocol.tla	red	OneCommitmentPerFrontier
+MCSealOffChain.cfg	SealProtocol.tla	red	RecordedOnChain
+MCSealUncheckedDigest.cfg	SealProtocol.tla	red	RecordedGenConsistent
 MCSealSafety.cfg	SealProtocol.tla	green
 MCSealCaughtUpWitness.cfg	SealProtocol.tla	red	NobodyIsCaughtUp
 MCSealIsland.cfg	SealProtocol.tla	red
 MCSealIslandGuarded.cfg	SealProtocol.tla	green
 MCSealRace.cfg	SealProtocol.tla	red
 MCSealProbeOnly.cfg	SealProtocol.tla	red
+MCSealProbeOnlyRest.cfg	SealProtocol.tla	red	StopsOnlyAtRest
+MCSealBarrierOnly.cfg	SealProtocol.tla	red
 MCSealGuarded.cfg	SealProtocol.tla	green
 MCRebirthDetector.cfg	SealRebirth.tla	green
 MCRebirthSilent.cfg	SealRebirth.tla	red	TagStability

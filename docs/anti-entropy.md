@@ -206,11 +206,17 @@ session does not refuse on it.
 
 ### Choosing the value
 
-No operation raises the largest counter by more than one. The limit must therefore exceed the number of operations the
-other members can perform while this member is out of contact. Choose it from the group's highest write rate and the
-longest absence the host is willing to reconcile rather than replace.
+No operation of the library's own types raises the largest counter by more than one. A host that builds its own
+context may take a run of counters for one change, one for each entry, and such a change raises the largest counter by
+the number of its entries. The limit must therefore exceed the number of counters the other members can take while
+this member is out of contact. Choose it from the group's highest write rate and the longest absence the host is
+willing to reconcile rather than replace.
 
-1. Multiply the highest rate of writes, over the whole group, by the longest absence.
+The session measures the advance once, for the peer's whole context. A peer further ahead than the limit is refused;
+its context is not taken in steps. A bulk load that takes a counter for each entry is one advance of that many.
+
+1. Multiply the highest rate of writes, over the whole group, by the longest absence. Where a write takes a run of
+   counters, count entries and not writes.
 2. Allow a generous multiple of that. A limit set too low refuses honest peers.
 3. Check what is left to an attacker. A peer needs at least `(long.MaxValue - c) / limit` accepted contexts to take a
    counter from `c` to the end of the range, because each raises the maximum by at most the limit.

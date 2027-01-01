@@ -23,7 +23,9 @@ total. DecideOnCommon reads the decision predicate off the common set where
 Algorithm 1 reads it off the existent set. CarryExistent carries the existent
 set's best into the next round where Algorithm 1 carries the common set's.
 TieDetection is the opposite kind of knob: it selects Algorithm 5 in place of
-Algorithm 1, and is the one variation that is meant to survive a tie.
+Algorithm 1, and is the one variation that is meant to survive a tie. Property T1
+has no constant. A configuration withdraws it by putting AnyReceivers in the place
+of Majorities, which is a tcast that returns on the first input it hears.
 
 Replicas are naturals because the tiebreak orders proposals by the pair
 (priority, replica) and so needs a total order on identities. Replica symmetry
@@ -127,6 +129,10 @@ BestFn(f) == [i \in alive |-> BestOf(f[i])]
 \* Property T1 requires the received set to cover the inputs of a majority of
 \* all replicas, not of the live ones.
 Majorities == {M \in SUBSET alive : 2 * Cardinality(M) > N}
+
+\* What a tcast without property T1 waits for, which a negative configuration
+\* substitutes for Majorities.
+AnyReceivers == SUBSET alive \ {{}}
 
 (* What tcast can hand each live replica as its first output. Two selections
    that deliver the same proposals are the same outcome, and everything the

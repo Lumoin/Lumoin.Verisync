@@ -51,7 +51,7 @@ versions. A record arrives from the call's own round, or from the host or a
 catch-up read, which are one action here because both hand over a decided
 record. The register changes in single steps, which QuePaxaLearn is about.
 
-Three rules are constants, so that the model says what each one buys.
+Three more rules are constants, so that the model says what each one buys.
 ComparesLearnedRecord has the call compare a record the register learned at the
 version it proposed at with everything it proposed there. Withdrawn, such a
 record is taken for a rival's. SkipEndsTheCall ends the call when the register
@@ -59,6 +59,13 @@ moves past that version without its record. Withdrawn, the version is counted as
 lost. KeepsWatchedRecord has the register keep the record learned at the watched
 version after a later one overtakes it. Withdrawn, the register keeps only its
 latest record.
+
+Two rules are operators, and a configuration puts a wrong implementation in their
+place. IsOwnRecord is the comparison itself, on the whole record, and
+IsOwnVersion is a call that compares the version alone and so claims a rival's
+record. OpenAfterCapture drops the proposals of a version that is known to be
+another's, and NothingIsDropped is a call that keeps them beside the ones it sends
+at a later version.
 
 What is left out ends a call early and so cannot add an application. A call that
 ends in an exception or a cancellation reports nothing. A replica outside the
@@ -187,6 +194,13 @@ Answer ==
     THEN kept
     ELSE IF known = OpenVersion THEN chain[known] ELSE NoRecord
 
+\* Whether a decided record is one the call has open.
+IsOwnRecord(r) == r \in open
+
+\* The wrong form, which takes any record of an open proposal's version for the
+\* call's own. A negative configuration substitutes it for IsOwnRecord.
+IsOwnVersion(r) == \E own \in open : own.version = r.version
+
 (* What the register's knowledge says about the open proposals, which is
    QuePaxaWriteProposals.Settle. Unknown means that nothing is open or that the
    version is not known to be decided. *)
@@ -194,7 +208,7 @@ Settled ==
     IF open = {}
     THEN "Unknown"
     ELSE IF Answer # NoRecord
-         THEN IF ComparesLearnedRecord /\ Answer \in open THEN "Committed" ELSE "Superseded"
+         THEN IF ComparesLearnedRecord /\ IsOwnRecord(Answer) THEN "Committed" ELSE "Superseded"
          ELSE IF known >= OpenVersion
               THEN IF SkipEndsTheCall THEN "Indeterminate" ELSE "Superseded"
               ELSE "Unknown"
@@ -202,6 +216,13 @@ Settled ==
 End(result, record) ==
     /\ status' = result
     /\ outcome' = record
+
+\* The proposals that stay open into the next attempt.
+OpenAfterCapture == IF Settled = "Superseded" THEN {} ELSE open
+
+\* The wrong form, which keeps the proposals of a version that is lost. A negative
+\* configuration substitutes it for OpenAfterCapture.
+NothingIsDropped == open
 
 (* The call starts its next attempt, or ends because the register already
    answers it. The register's snapshot is settled against and captured in one
@@ -218,7 +239,7 @@ Capture ==
             /\ target' = known + 1
             /\ watched' = known + 1
             /\ kept' = IF watched = known + 1 THEN kept ELSE NoRecord
-            /\ open' = IF Settled = "Superseded" THEN {} ELSE open
+            /\ open' = OpenAfterCapture
             /\ attempts' = attempts + 1
             /\ UNCHANGED <<status, outcome>>
     /\ UNCHANGED <<chain, earlier, sent, known, proposing, seen>>
@@ -247,7 +268,7 @@ RoundDecides ==
     /\ target' = 0
     /\ proposing' = FALSE
     /\ open' = {}
-    /\ IF chain[target] \in open
+    /\ IF IsOwnRecord(chain[target])
        THEN End("Committed", chain[target])
        ELSE IF attempts = MaxAttempts
             THEN End("Superseded", chain[target])

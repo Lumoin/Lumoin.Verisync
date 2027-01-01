@@ -396,6 +396,110 @@ jobs:
       working-directory: ${{ env.SMOKE_DIR }}
       run: ./bin/Release/net11.0/linux-x64/publish/Lumoin.Verisync.AotSmoke
 
+  # The pull_request trigger ignores Markdown for the whole workflow, so a pull request that changes nothing
+  # but tla/PROMISES.md or tla/README.md does not start this job. The pushes to develop and main ignore
+  # nothing, and the check meets such a change there.
+  models:
+    name: TLA+ models agree with their record
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    outputs:
+      changed: ${{ steps.tla.outputs.changed }}
+    steps:
+    - name: Harden Runner
+      uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c
+      with:
+        disable-sudo: true
+        egress-policy: block
+        allowed-endpoints: ${{ env.COMMON_ALLOWED_ENDPOINTS }}
+
+    # A push can carry any number of commits, so the commit before it is within reach only of the whole history.
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        fetch-depth: 0
+
+    # A pull request is checked out as its merge into the base, so the first parent is the base it is compared
+    # against. A push that creates a branch has no commit before it and a forced push can name one that no
+    # branch holds any more. Both count as a change, and so does a comparison that fails.
+    - name: Decide whether the models changed
+      id: tla
+      env:
+        BEFORE: ${{ github.event.before }}
+      run: |
+        case "$GITHUB_EVENT_NAME" in
+          schedule) changed=false ;;
+          pull_request) base='HEAD^1' ;;
+          push) base="$BEFORE" ;;
+          *) changed=true ;;
+        esac
+        if [ -z "${changed:-}" ]; then
+          if git cat-file -e "${base}^{commit}" && git diff --quiet "$base" HEAD -- tla/; then
+            changed=false
+          else
+            changed=true
+          fi
+        fi
+        echo "The models changed: $changed."
+        echo "changed=$changed" >> "$GITHUB_OUTPUT"
+      shell: bash
+
+    - name: Check the models against their promises and their record
+      run: pwsh tla/Check-Models.ps1
+
+  # The two matrices share nothing, so each has a leg of its own and the longer one bounds the wait. The QuePaxa
+  # matrix takes about two hours and is not run here. Its line in tla/Matrix-Runs.tsv, which the models job
+  # requires to be current, is what says that it ran whole over these files.
+  model-matrices:
+    name: TLA+ matrix ${{ matrix.runner }}
+    needs: [ models ]
+    if: ${{ needs.models.outputs.changed == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - Run-SessionAndSeal
+          - Run-Raft
+    env:
+      # The TLC of this release calls itself version 2.19, and the digest is that of the release's own asset.
+      TLAPLUS_RELEASE: v1.7.4
+      TLA2TOOLS_SHA256: 936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
+    steps:
+    # GitHub redirects the download of a release asset to a host of its own. It stands ahead of the common
+    # endpoints because their folded text ends in a line break and the list is separated by spaces.
+    - name: Harden Runner
+      uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c
+      with:
+        disable-sudo: true
+        egress-policy: block
+        allowed-endpoints: release-assets.githubusercontent.com:443 ${{ env.COMMON_ALLOWED_ENDPOINTS }}
+
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+    - name: Fetch the TLA+ tools
+      run: |
+        jar="$RUNNER_TEMP/tla2tools.jar"
+        curl --fail --silent --show-error --location --retry 3 --output "$jar" "https://github.com/tlaplus/tlaplus/releases/download/${TLAPLUS_RELEASE}/tla2tools.jar"
+        echo "${TLA2TOOLS_SHA256}  ${jar}" | sha256sum --check --strict
+        echo "TLA2TOOLS_JAR=$jar" >> "$GITHUB_ENV"
+      shell: bash
+
+    # The runner image carries several Java versions and changes its default among them, so one is named. An
+    # absent one fails here, because the script would otherwise take whatever java is on PATH.
+    - name: Run the matrix
+      working-directory: tla
+      run: |
+        export JAVA_HOME="${JAVA_HOME_21_X64:?The runner image carries no Java 21.}"
+        ./${{ matrix.runner }}.sh
+      shell: bash
+
   # Pre-release goes to GitHub Packages on the develop branch. The release deploy goes
   # to NuGet.org on tagged GitHub releases via NuGet trusted publishing (OIDC) — no
   # API key needed beyond a registered nuget.org profile.

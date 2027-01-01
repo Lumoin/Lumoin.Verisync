@@ -8,12 +8,14 @@ script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 workers=4
 toolchain_path="${TLAPLUS_HOME:-}"
 tla2tools_jar="${TLA2TOOLS_JAR:-}"
+record=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
         -Workers|--workers) workers="$2"; shift 2 ;;
         -ToolchainPath|--toolchain-path) toolchain_path="$2"; shift 2 ;;
         -Tla2ToolsJar|--tla2tools-jar) tla2tools_jar="$2"; shift 2 ;;
+        -Record|--record) record=1; shift ;;
         *) echo "Unknown argument: $1" >&2; exit 2 ;;
     esac
 done
@@ -110,6 +112,13 @@ if [ "${#runs[@]}" -eq 0 ]; then
     exit 1
 fi
 
+# The digest is taken before the first run and compared after the last, because a record has to name the files
+# the runs read, and a file can be edited while a long matrix is under way.
+if [ "$record" -eq 1 ]; then
+    . "$script_dir/Matrix-Record.sh"
+    inputs_digest=$(matrix_inputs_digest "$(basename "$matrix")") || exit 1
+fi
+
 # SANY parses the distinct specifications the matrix names, in the order they first appear. A specification
 # earns its parse by having a configuration, which is the rule that keeps an unpinned configuration out of
 # this directory.
@@ -149,6 +158,9 @@ for module in "${modules[@]}"; do
 done
 
 failures=()
+tlc_version=
+green=0
+red=0
 for row in "${runs[@]}"; do
     IFS=$'\t' read -r config spec expect invariant <<< "$row"
 
@@ -160,6 +172,15 @@ for row in "${runs[@]}"; do
     captured=$("$java" "${tlc_arguments[@]}" -workers "$workers" -checkpoint 0 -metadir "$meta" -config "$config" "$spec" 2>&1)
     code=$?
     printf '%s\n' "$captured"
+    if [ -z "$tlc_version" ]; then
+        tlc_version=$(printf '%s\n' "$captured" | tr -d '\r' | sed -n 's/^TLC2 Version //p' | sed -n 1p)
+    fi
+
+    if [ "$expect" = green ]; then
+        green=$((green + 1))
+    else
+        red=$((red + 1))
+    fi
 
     # TLC reports 0 for no error, 12 for a safety violation and 13 for a liveness violation.
     if [ "$code" -eq 0 ]; then
@@ -173,7 +194,9 @@ for row in "${runs[@]}"; do
     if [ "$outcome" != "$expect" ]; then
         failures+=("./$config: expected $expect, got $outcome")
     elif [ "$outcome" = red ] && [ -n "$invariant" ]; then
-        if ! printf '%s\n' "$captured" | grep -qF "Invariant $invariant is violated"; then
+        # grep reads to the end instead of stopping at the match, because a writer cut off in a long trace would
+        # fail the pipeline and turn a matching row into a deviation.
+        if ! printf '%s\n' "$captured" | grep -F "Invariant $invariant is violated" >/dev/null; then
             failures+=("./$config: red, but not on $invariant")
         fi
     fi
@@ -192,6 +215,21 @@ if [ "${#failures[@]}" -gt 0 ]; then
 fi
 
 echo "The full matrix matches its pinned expectations."
+
+if [ "$record" -eq 1 ]; then
+    if [ -z "$tlc_version" ]; then
+        echo "TLC printed no version line, so the run cannot be recorded." >&2
+        exit 1
+    fi
+
+    if [ "$(matrix_inputs_digest "$(basename "$matrix")")" != "$inputs_digest" ]; then
+        echo "A file the matrix rests on changed while it ran, so the run cannot be recorded." >&2
+        exit 1
+    fi
+
+    write_matrix_record "$script_dir/Matrix-Runs.tsv" "$(basename "$matrix" .matrix)" "$inputs_digest" "$tlc_version" "$green" "$red" || exit 1
+    echo "The run is recorded in Matrix-Runs.tsv."
+fi
 
 # The last TLC run may be an expected violation, so its exit code must not leak as ours.
 exit 0

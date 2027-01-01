@@ -1,11 +1,14 @@
 -------------------------- MODULE QuePaxaIncarnation --------------------------
 (*
-The duplicated identity, which no other consensus model here can express.
+The duplicated identity at the hosts that answer.
 
-Every other model in this directory ranges over a set of replicas whose
-elements ARE the hosts, so one identity is one host by construction and a
-state in which two hosts answer under one identity is outside the alphabet.
-That is exactly the hazard a membership naming identities alone cannot see: a
+In the other consensus models here a host that records or votes is its
+identity, so one identity is one such host by construction and a state in
+which two hosts answer under one identity is outside the alphabet.
+QuePaxaRestart, QuePaxaRegisters and QuePaxaSuccession tell a process from its
+identity on the other side, at the proposers, and their recorders are single.
+Two answering hosts are exactly the hazard a membership naming identities
+alone cannot see: a
 store wiped and restarted under the same replica identity, or one identity
 provisioned twice, is undetectable by any host there. Both answer as that
 member while holding divergent state, so two quorums can form that intersect

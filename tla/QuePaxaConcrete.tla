@@ -42,6 +42,13 @@ deadlock - a permanently blocked proposer is the defence working. It is also why
 this defence needs no agreed configuration at the recorders, which is the whole
 of its appeal against ReservedFromLeaderOnly.
 
+Two rules of the recorder are operators of their own, so that a configuration can
+put a wrong implementation in their place. Advances is the register's test for a
+new step, and AdvancesOnAnyOtherStep and AdvancesByOneStep are a recorder that
+takes a stale request for a new step and one that does not follow a skipped step.
+AnswersRequest is when a reply is worth creating, and AnswersAtItsStepOnly is a
+recorder that leaves a request below its step unanswered.
+
 Two modelling decisions are worth stating. A reply the requesting proposer has
 already stepped past is not created, because it would be discarded on arrival;
 the recorder still applies the request to its register, so a late request keeps
@@ -253,6 +260,25 @@ Refuse(j, q) ==
     /\ reqs' = reqs \ {q}
     /\ UNCHANGED <<rstep, rfirst, ragg, rprior, rbound, rsched, pstep, ptmpl, pdec, sent, reps>>
 
+\* The register takes a request for a new step when it is tagged above the step
+\* the register stands at.
+Advances(j, q) == q.step > rstep[j]
+
+\* Two wrong forms, which negative configurations substitute for Advances. The
+\* first takes any other step for a new one, a lower one included. The second
+\* follows a proposer by one step and does not jump over a step it has missed.
+AdvancesOnAnyOtherStep(j, q) == q.step # rstep[j]
+
+AdvancesByOneStep(j, q) == rstep[j] = 0 \/ q.step = rstep[j] + 1
+
+\* The recorder's answer can still be read when the proposer stands at the step
+\* it asked about.
+AnswersRequest(j, q) == pstep[q.prop] = q.step
+
+\* The wrong form, which leaves a proposer that has fallen behind without the
+\* reply it would catch up from.
+AnswersAtItsStepOnly(j, q) == pstep[q.prop] = q.step /\ q.step >= rstep[j]
+
 (* Recorder j serves one request it holds. This is Algorithm 3's record, with
    the three cases on the request's step, followed by the reply. The reply is
    only created when the requesting proposer is still at the step it asked
@@ -263,18 +289,24 @@ Serve(j, q) ==
     LET p == Admitted(j, q.proposal, q.step)
         \* The binding is only tracked where a defence reads it. Recording it
         \* anyway would split states that no configuration can tell apart. It
-        \* binds on the claim rather than on the register having accepted it,
-        \* which is indistinguishable here because the reserved priority is only
-        \* ever sent in the round's first step; a configuration that ran the
-        \* reserved priority into a later round would have to gate the binding
-        \* on acceptance.
+        \* binds on the claim rather than on the register having taken the claim
+        \* in, and the two differ. A claim of the first step can be served after
+        \* the register has left that step, and a carried proposal can bring the
+        \* reserved priority to a later one. Neither binding is ever read. Under
+        \* DowngradeAtFirstStepOnly the binding decides only what is recorded at
+        \* the first step, and a register that has left that step records nothing
+        \* there. Up to that step the binding names the claim the register
+        \* holds, which BindingNamesTheRecordedClaim states. A downgrade at
+        \* every step would read the binding above the first step, and it would
+        \* have to be gated on the register taking the claim in. No
+        \* configuration combines the two.
         bound == IF /\ RecorderBindsLeader
                     /\ q.proposal.priority = H
                     /\ rbound[j] = NoProposer
                     /\ Honoured(j, q.proposal)
                  THEN q.proposal.proposer
                  ELSE rbound[j]
-        advances == q.step > rstep[j]
+        advances == Advances(j, q)
         newStep == IF advances THEN q.step ELSE rstep[j]
         newFirst == IF advances THEN p ELSE rfirst[j]
         newAgg == IF advances
@@ -298,7 +330,7 @@ Serve(j, q) ==
         /\ rbound' = [rbound EXCEPT ![j] = bound]
         /\ rsched' = [rsched EXCEPT ![j] = newSched]
         /\ reqs' = reqs \ {q}
-        /\ reps' = IF pstep[q.prop] = q.step
+        /\ reps' = IF AnswersRequest(j, q)
                    THEN reps \union {[prop |-> q.prop, rec |-> j, step |-> q.step,
                                       rs |-> newStep, rf |-> newFirst, ra |-> newPrior]}
                    ELSE reps
@@ -425,10 +457,35 @@ Validity ==
 \* advancing.
 ReplyStepAtLeastRequest == \A r \in reps : r.rs >= r.step
 
-\* A recorder's clock only ever runs forward, which is what Lemma C.10 leans on
-\* when it argues that the first proposal of a step is never overwritten.
+\* What a recorder has answered it does not take back, as far as an unread reply
+\* still says so. A recorder never stands below the step of such a reply, and
+\* while it stands at that step its first proposal is the one the reply carries,
+\* which is what Lemma C.10 leans on when it argues that the first proposal of a
+\* step is never overwritten. A register that has recorded nothing holds nothing.
 StepDiscipline ==
     /\ \A j \in Recorders : rstep[j] = 0 => rfirst[j] = NilProp
     /\ \A r \in reps : r.rs =< rstep[r.rec]
+    /\ \A r \in reps : r.rs = rstep[r.rec] => r.rf = rfirst[r.rec]
+
+\* The proposers whose reserved claims stand in recorder j's register at its step.
+RecordedClaimants(j) ==
+    {p.proposer : p \in {x \in {rfirst[j], ragg[j]} : x.priority = H}}
+
+\* The fact the first-claim binding rests on. Until a recorder leaves the round's
+\* first step, which is as long as its binding is read, it has bound a proposer
+\* exactly when it holds a reserved claim, and it holds no other proposer's.
+BindingNamesTheRecordedClaim ==
+    \A j \in Recorders :
+        rstep[j] =< 4 =>
+            RecordedClaimants(j) = IF rbound[j] = NoProposer THEN {} ELSE {rbound[j]}
+
+(* A reachability witness, checked as a deliberate red. At the step after the first
+   the register still holds what it recorded at the first, so a binding with no claim
+   of that proposer in any field was made on a claim the register did not take in. *)
+EveryBindingIsRecorded ==
+    \A j \in Recorders :
+        (rstep[j] = 5 /\ rbound[j] # NoProposer) =>
+            \E p \in {rfirst[j], ragg[j], rprior[j]} :
+                p.priority = H /\ p.proposer = rbound[j]
 
 =============================================================================

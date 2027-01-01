@@ -447,8 +447,9 @@ public sealed class AntiEntropySession<TElement>: IDisposable
     /// everything it rented. A received entry's dot is held within that context, and a drop may name only dots this side served.
     /// </para>
     /// <para>
-    /// The value must exceed the number of operations the group can perform while this replica is out of contact,
-    /// or an honest peer is refused; <c>docs/anti-entropy.md</c> has the arithmetic.
+    /// The value must exceed the number of counters the group can take while this replica is out of contact, or
+    /// an honest peer is refused. That is the number of operations where each takes one counter, and the number
+    /// of entries where a change takes one for each entry. <c>docs/anti-entropy.md</c> has the arithmetic.
     /// </para>
     /// </remarks>
     public long MaxCounterAdvance { get; }

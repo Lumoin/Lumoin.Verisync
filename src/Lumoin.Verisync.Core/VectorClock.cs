@@ -210,8 +210,11 @@ public sealed class VectorClock: IEquatable<VectorClock>
     /// <returns>The advance of <see cref="LargestCounter"/>, or zero when the peer's is not larger.</returns>
     /// <exception cref="ArgumentNullException">Thrown if <paramref name="peer"/> is <see langword="null"/>.</exception>
     /// <remarks>
-    /// No event adds more than one to the largest counter, whichever way a replica advances, so an honest value
-    /// is at most the number of events the peer has observed and this clock has not.
+    /// Neither <see cref="Increment(ReplicaId)"/> nor <see cref="IncrementPastAll(ReplicaId)"/> adds more than
+    /// one to the largest counter, so between replicas that advance with them an honest value is at most the
+    /// number of events the peer has observed and this clock has not. A host that builds its own context and
+    /// takes a run of counters for one change raises the largest counter by the length of the run, so there an
+    /// honest value is at most the number of counters taken.
     /// </remarks>
     public long CounterAdvance(VectorClock peer)
     {

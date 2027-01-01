@@ -1,7 +1,8 @@
 param(
     [int]$Workers = 4,
     [string]$ToolchainPath = $env:TLAPLUS_HOME,
-    [string]$Tla2ToolsJar = $env:TLA2TOOLS_JAR
+    [string]$Tla2ToolsJar = $env:TLA2TOOLS_JAR,
+    [switch]$Record
 )
 
 $ErrorActionPreference = "Stop"
@@ -117,6 +118,13 @@ if (-not $runs) {
     throw "The pinned matrix $matrixPath names no configuration."
 }
 
+# The digest is taken before the first run and compared after the last, because a record has to name the files
+# the runs read, and a file can be edited while a long matrix is under way.
+if ($Record) {
+    . (Join-Path $PSScriptRoot "Matrix-Record.ps1")
+    $inputsDigest = Get-MatrixInputsDigest $matrixPath
+}
+
 # SANY parses the distinct specifications the matrix names, in the order they first appear. A specification
 # earns its parse by having a configuration, which is the rule that keeps an unpinned configuration out of
 # this directory.
@@ -133,6 +141,7 @@ try {
     }
 
     $failures = @()
+    $tlcVersion = ""
     foreach ($run in $runs) {
         Write-Host "=== TLC $($run.Config) (expected: $($run.Expect)) ==="
         # Each configuration gets its own metadata directory. Two TLC runs
@@ -141,6 +150,10 @@ try {
         $captured = & $java @tlcArguments -workers $Workers -checkpoint 0 -metadir $meta -config $run.Config $run.Spec 2>&1
         $code = $LASTEXITCODE
         $captured | ForEach-Object { Write-Host $_ }
+        if (-not $tlcVersion) {
+            $banner = $captured | Select-String -Pattern "^TLC2 Version (.+)$" | Select-Object -First 1
+            $tlcVersion = if ($banner) { $banner.Matches[0].Groups[1].Value.Trim() } else { "" }
+        }
 
         # TLC reports 0 for no error, 12 for a safety violation and 13 for a liveness violation.
         $outcome = if ($code -eq 0) { "green" } elseif ($code -in 12, 13) { "red" } else { "error($code)" }
@@ -164,6 +177,23 @@ try {
     }
 
     Write-Host "The full matrix matches its pinned expectations." -ForegroundColor Green
+
+    if ($Record) {
+        if (-not $tlcVersion) {
+            throw "TLC printed no version line, so the run cannot be recorded."
+        }
+
+        if ((Get-MatrixInputsDigest $matrixPath) -cne $inputsDigest) {
+            throw "A file the matrix rests on changed while it ran, so the run cannot be recorded."
+        }
+
+        $matrixName = [IO.Path]::GetFileNameWithoutExtension($matrixPath)
+        $green = @($runs | Where-Object { $_.Expect -eq "green" }).Count
+        $red = @($runs | Where-Object { $_.Expect -eq "red" }).Count
+        Write-MatrixRecord (Join-Path $PSScriptRoot "Matrix-Runs.tsv") $matrixName $inputsDigest $tlcVersion $green $red
+        Write-Host "The run is recorded in Matrix-Runs.tsv."
+    }
+
     # The last TLC run is an expected violation, so its exit code must not leak as ours.
     exit 0
 }

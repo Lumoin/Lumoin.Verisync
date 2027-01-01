@@ -9,12 +9,16 @@
 # An expected red run is a negative model: a configuration that enables a forbidden behaviour or removes a
 # shipped guard, and whose run must report a violation. A green negative means the model lost its defect and
 # its positive runs prove nothing. A red run must also break the invariant named here, because a negative
-# that goes red on something else has stopped testing what it was written for.
+# that goes red on something else has stopped testing what it was written for. A red row without a fourth field
+# breaks the one temporal property its configuration lists.
 #
-# Each positive follows the negatives it is paired with and differs from each of them in one constant, except
-# that MCRaftElectionFilterFirst also lets the outsider inject replies and its negative does not. The bound
-# a pair runs at is one its own negative goes red at, so a shorter bound has to show the same red before the
-# pair may use it. A witness follows its positive at the same constants and is an expected red as well: the
+# Each positive follows the negatives it is paired with and differs from each of them in one constant. Two rows
+# stand after a row they are read against instead: MCRaftElectionReplyInflation has the constants of the row
+# before it and shows its other side, and MCRaftLogVolatileWithoutCrashes differs from
+# MCRaftLogFourVolatileReplicas in one constant. The bound a pair
+# runs at is one its own negative goes red at, so a shorter bound has to show the same red before the pair may
+# use it. MCRaftElectionImpersonatedSafe has the constants of the red row before it and lists the invariants
+# that row leaves standing. A witness follows its positive at the same constants and is an expected red as well: the
 # invariant it names says that what the positive is about never happens. Every log configuration quotients the
 # state space by ServerSymmetry, and MCRaftLogFigure8 leaves what each server knows committed out of its view as
 # well, which its negative does not, because the view is sound only where LeaderCompleteness holds. The two keep
@@ -23,9 +27,12 @@
 MCRaftElectionClosed.cfg	RaftElection.tla	green
 MCRaftElectionOutsiderUnguarded.cfg	RaftElection.tla	red	ElectionSafety
 MCRaftElectionOutsiderGuarded.cfg	RaftElection.tla	green
+MCRaftElectionReplyInflation.cfg	RaftElection.tla	red	NoTermInflation
 MCRaftElectionTermInflation.cfg	RaftElection.tla	red	NoTermInflation
+MCRaftElectionOutsiderVoted.cfg	RaftElection.tla	red	VoteNamesAMember
 MCRaftElectionFilterFirst.cfg	RaftElection.tla	green
 MCRaftElectionImpersonated.cfg	RaftElection.tla	red	NoTermInflation
+MCRaftElectionImpersonatedSafe.cfg	RaftElection.tla	green
 MCRaftElectionSenderBound.cfg	RaftElection.tla	green
 MCRaftElectionSenderWitness.cfg	RaftElection.tla	red	NobodyElected
 MCRaftElectionStaleVote.cfg	RaftElection.tla	red	ElectionSafety
@@ -36,12 +43,18 @@ MCRaftElectionVolatileVote.cfg	RaftElection.tla	red	ElectionSafety
 MCRaftElectionDurableVote.cfg	RaftElection.tla	green
 MCRaftElectionRestartWitness.cfg	RaftElection.tla	red	NoElectionBesideARestartedCandidate
 MCRaftElectionForgottenDebt.cfg	RaftElection.tla	red	ElectionSafety
+MCRaftElectionDebtDropped.cfg	RaftElection.tla	red	DebtIsWhatTheDiskLacks
 MCRaftElectionKeptDebt.cfg	RaftElection.tla	green
 MCRaftElectionFailedWriteWitness.cfg	RaftElection.tla	red	NoElectionBesideAFailedWrite
 MCRaftLogVolatileCommit.cfg	RaftLog.tla	red	CommittedIsDurableAtAQuorum
 MCRaftLogVolatileReplicas.cfg	RaftLog.tla	red	LeaderCompleteness
 MCRaftLogDurable.cfg	RaftLog.tla	green
+MCRaftLogFourVolatileCommit.cfg	RaftLog.tla	red	CommittedIsDurableAtAQuorum
+MCRaftLogFourVolatileReplicas.cfg	RaftLog.tla	red	LeaderCompleteness
+MCRaftLogDurableFour.cfg	RaftLog.tla	green
+MCRaftLogVolatileWithoutCrashes.cfg	RaftLog.tla	green
 MCRaftLogFollowerOverwrites.cfg	RaftLog.tla	red	CommittedEntriesStay
+MCRaftLogFollowerForgets.cfg	RaftLog.tla	red
 MCRaftLogFollowerKeeps.cfg	RaftLog.tla	green
 MCRaftLogFollowerRefusesWitness.cfg	RaftLog.tla	red	NoFollowerRefuses
 MCRaftLogFigure8Withdrawn.cfg	RaftLog.tla	red	LeaderCompleteness
@@ -53,7 +66,11 @@ MCRunnerLoopEndTellsBeforeStatus.cfg	RunnerLoopEnd.tla	red	ToldHostSeesTheEnd
 MCRunnerLoopEndCompletesFirst.cfg	RunnerLoopEnd.tla	red	CallsEndAfterTheHost
 MCRunnerLoopEndReleasesTwice.cfg	RunnerLoopEnd.tla	red	OneLoopRuns
 MCRunnerLoopEndRefusedReleases.cfg	RunnerLoopEnd.tla	red	OneLoopRuns
-MCRunnerLoopEndRefusedUntold.cfg	RunnerLoopEnd.tla	red	HostIsToldOnce
+MCRunnerLoopEndRefusedUntold.cfg	RunnerLoopEnd.tla	red	ReturnedRunnerToldItsHost
+MCRunnerLoopEndTellsTwice.cfg	RunnerLoopEnd.tla	red	NoHostIsToldTwice
 MCRunnerLoopEndHostFailureStops.cfg	RunnerLoopEnd.tla	red	NoCallIsLeftOpen
+MCRunnerLoopEndHostWaits.cfg	RunnerLoopEnd.tla	red	NothingIsStuck
 MCRunnerLoopEndShipped.cfg	RunnerLoopEnd.tla	green
 MCRunnerLoopEndWitness.cfg	RunnerLoopEnd.tla	red	NoFreshRunnerRunsBesideAnEnd
+MCRunnerLoopEndNeverReturns.cfg	RunnerLoopEnd.tla	red
+MCRunnerLoopEndReturns.cfg	RunnerLoopEnd.tla	green

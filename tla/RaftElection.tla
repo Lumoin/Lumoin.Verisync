@@ -32,7 +32,7 @@ rather than about the sender, so placing the filter after it keeps the rule
 universal at the cost of letting an outsider move a member's term. Placing the
 filter first denies the outsider that lever and makes the term rule conditional
 on membership. NoTermInflation is what tells the two apart: it holds exactly
-when no member's term exceeds a term some member campaigned at.
+when every member's term is zero or a term some member campaigned at.
 
 RunnerBindsSender is the second layer, in RaftRunner.HandleEnvelopeAsync: an
 envelope from outside the membership is dropped, and so is a request whose
@@ -387,15 +387,16 @@ ElectionSafety ==
     \A e1, e2 \in elected : e1.term = e2.term => e1.server = e2.server
 
 
-\* No member's term exceeds a term some member campaigned at. This separates the
-\* two filter placements: with the filter after the term rule an outsider moves
-\* a member's term to one no member ever reached.
+\* Every member's term is zero or a term some member campaigned at. This separates
+\* the two filter placements: with the filter after the term rule an outsider moves
+\* a member's term to one no member campaigned at. It reads the term in memory.
 NoTermInflation ==
     \A s \in Servers : currentTerm[s] = 0 \/ currentTerm[s] \in campaigned
 
 
-\* A member only ever votes for a member, which is the property the durable-state
-\* restore path assumes when it refuses to load a vote naming a non-member.
+\* The vote a member holds in memory names a member or nobody. The disk only ever
+\* receives a vote that stood in memory, so the durable-state restore path, which
+\* refuses to load a vote naming a non-member, finds none there.
 VoteNamesAMember ==
     \A s \in Servers : votedFor[s] = Nil \/ votedFor[s] \in Servers
 

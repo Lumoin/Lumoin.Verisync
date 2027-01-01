@@ -194,7 +194,7 @@ ChangeTypeOK ==
 \* A host that has answered for an instance never stands at an earlier one. An
 \* answer for an instance says that the version before it is decided, and a host
 \* back at the earlier instance would record for a version it had left.
-AnsweredInstanceIsNeverLeft ==
+NoReturnBeforeAnAnsweredInstance ==
     \A v \in Versions : answered[v] # NothingAnswered => version >= v
 
 \* The register a host serves from holds only proposals of the instance it is

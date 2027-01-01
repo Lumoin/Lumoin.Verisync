@@ -1,0 +1,8 @@
+# The last whole run of each matrix that matched its pins. A runner writes the line of its own matrix when it is
+# given the record switch, and Check-Models.ps1 refuses a line whose digest is not that of the files as they stand.
+#
+# Each row is the matrix, the digest of the files it rests on, the UTC date of the run, the TLC version, and the
+# counts of green and red rows, separated by tabs. Lines opening with a hash are ignored.
+Run-SessionAndSeal	6be94b20495622692457be0da2d29abf037d6e93170eb93c9633b4052f96b33e	2026-12-31	2.19 of 08 August 2024 (rev: 5a47802)	19	68
+Run-Raft	a3649ca5d548d36016ce62561708c62b9aec4ba541717f5046ee75f11a81ae32	2026-12-31	2.19 of 08 August 2024 (rev: 5a47802)	15	35
+Run-QuePaxa	b12fb4fd4dee23aa40f44b0319e5db73550341d51829477fe385469ae3c73265	2026-12-31	2.19 of 08 August 2024 (rev: 5a47802)	30	84

@@ -12,13 +12,13 @@ one flag in the code and records nobody: a release clears it whoever holds it.
 holder names the runner whose claim stands, which is ghost knowledge, and every
 release clears it as the code's does.
 
-An end is EndOrder, a sequence of four steps, and EndRun in both runners is that
-sequence. ShippedOrder releases the claim, publishes the status, tells the host and
-completes the calls still open, and then the task of RunAsync completes. Each step
-is a step of the model, so another runner can act between any two. The host is told
-through a delegate, which the model enters and leaves in separate steps, because
-the host may start a fresh runner from inside it. A runner can also be started from
-elsewhere at any time.
+An end is EndOrder, a sequence over four kinds of step, and ShippedOrder is the
+sequence EndRun takes in both runners. It releases the claim, publishes the status,
+tells the host and completes the calls still open, and then the task of RunAsync
+completes. Each step is a step of the model, so another runner can act between any
+two. The host is told through a delegate, which the model enters and leaves in
+separate steps, because the host may start a fresh runner from inside it. A runner
+can also be started from elsewhere at any time.
 
 A run can fail before its loop does. A refused runner and one started with a
 delegate missing end as faulted by the same steps. Neither holds the claim, so
@@ -32,6 +32,18 @@ Three rules beside the order are constants. RefusedRunnerReleasesNothing leaves 
 owner's claim alone when another runner is refused. TellsARefusedRunnersHost has the
 refused runner's host told as any other. CompletesAfterAHostFailure has the calls
 completed although the delegate threw.
+
+HostWaitsForTheCall is a rule for the host rather than for the runner, and it is
+FALSE where the host keeps to it. The remarks of ObserveLoopEndDelegate say that
+waiting inside the delegate for a call the end leaves open never ends, because the
+call is completed only after the delegate is left. With the constant TRUE the
+delegate is left only once the call is no longer open.
+
+Spec says what may happen and not that anything does. FairSpec adds weak fairness
+of the whole next-state relation: while some step is possible, some step is taken.
+Every step moves one runner forward, so that is enough for each run to return. It
+takes for granted that a loop ends and that a host leaves its delegate when it can,
+which is not the runners' to bring about.
 
 Four things are outside the module. A second RunAsync on one runner is refused
 before it touches the claim, the status or a call. A run started without the very
@@ -48,6 +60,7 @@ CONSTANTS
     RefusedRunnerReleasesNothing,  \* Rule: a runner refused its node leaves the owner's claim alone.
     TellsARefusedRunnersHost,      \* Rule: a runner refused its node tells its host as any other.
     CompletesAfterAHostFailure,    \* Rule: a delegate that throws does not stop the end.
+    HostWaitsForTheCall,           \* Whether the host waits inside the delegate for the call its runner has open.
     NoRunner                       \* The sentinel for a node nobody owns and a start nobody caused.
 
 \* The order of EndRun.
@@ -59,6 +72,7 @@ CompletesBeforeTellingOrder == <<"release", "publish", "complete", "tell">>
 TellsBeforePublishingOrder == <<"release", "tell", "publish", "complete">>
 TellsBeforeReleasingOrder == <<"publish", "tell", "release", "complete">>
 ReleasesTwiceOrder == <<"release", "publish", "tell", "complete", "release">>
+TellsTwiceOrder == <<"release", "publish", "tell", "tell", "complete">>
 
 ASSUME Runners # {}
 ASSUME NoRunner \notin Runners
@@ -66,6 +80,7 @@ ASSUME EndOrder \in Seq({"release", "publish", "tell", "complete"})
 ASSUME RefusedRunnerReleasesNothing \in BOOLEAN
 ASSUME TellsARefusedRunnersHost \in BOOLEAN
 ASSUME CompletesAfterAHostFailure \in BOOLEAN
+ASSUME HostWaitsForTheCall \in BOOLEAN
 
 VARIABLES
     holder,     \* The runner whose claim on the node stands, or NoRunner.
@@ -224,8 +239,13 @@ SkipTelling(r) ==
     /\ UNCHANGED <<holder, start, outcome, status, told, inHost, call, startedBy, blockedBy>>
 
 
+\* Whether the host can leave the delegate now, by returning or by throwing.
+CanLeave(r) == HostWaitsForTheCall => call[r] # "open"
+
+
 HostReturns(r) ==
     /\ inHost[r]
+    /\ CanLeave(r)
     /\ inHost' = [inHost EXCEPT ![r] = FALSE]
     /\ GoesOn(r)
     /\ UNCHANGED <<holder, start, outcome, status, told, call, startedBy, blockedBy>>
@@ -237,6 +257,7 @@ HostReturns(r) ==
    the rest of the end with it. *)
 HostFails(r) ==
     /\ inHost[r]
+    /\ CanLeave(r)
     /\ inHost' = [inHost EXCEPT ![r] = FALSE]
     /\ IF CompletesAfterAHostFailure
        THEN GoesOn(r)
@@ -271,6 +292,8 @@ Next ==
 
 Spec == Init /\ [][Next]_vars
 
+FairSpec == Spec /\ WF_vars(Next)
+
 
 TypeOK ==
     /\ holder \in Runners \union {NoRunner}
@@ -303,28 +326,43 @@ ToldHostSeesTheEnd ==
     \A r \in Runners : told[r] > 0 => (ReadsEnded(r) /\ holder # r)
 
 
-\* An end completes a call only after its host was told and has returned. With the
-\* two above, whoever learns of the end from a call finds the rest of it done.
+\* An end completes a call only after its host was told and has left the delegate,
+\* by returning or by throwing. With the two above, whoever learns of the end from a
+\* call finds the rest of it done. A call the loop answered says nothing of the end.
 CallsEndAfterTheHost ==
     \A r \in Runners : call[r] = "ended" => (told[r] > 0 /\ ~inHost[r])
 
 
-\* No host is told twice, and a runner whose task has completed has told its host.
-HostIsToldOnce ==
-    \A r \in Runners :
-        /\ told[r] <= 1
-        /\ place[r] = "returned" => told[r] = 1
+\* No host is told twice of the end of one runner. This and the next are the two
+\* halves of a host being told exactly once, and different defects break them.
+NoHostIsToldTwice == \A r \in Runners : told[r] <= 1
+
+
+\* A runner whose task has completed has told its host.
+ReturnedRunnerToldItsHost == \A r \in Runners : place[r] = "returned" => told[r] > 0
 
 
 \* A runner whose task has completed leaves no call open.
 NoCallIsLeftOpen == \A r \in Runners : place[r] = "returned" => call[r] # "open"
 
 
-\* A runner that a told host starts is never refused over the claim of the runner
-\* the host was told about. Another runner may have taken the node in between, and a
-\* refusal over that one is lawful.
+\* A runner that a host starts from inside the delegate is never refused over the
+\* claim of the runner the host is being told about. Another runner may have taken
+\* the node in between, and a refusal over that one is lawful. A runner started
+\* after the host left the delegate counts as started from elsewhere, and
+\* ToldHostSeesTheEnd is what says that the claim is gone by then as well.
 FreshRunnerIsNotRefused ==
     \A r \in Runners : startedBy[r] # NoRunner => blockedBy[r] # startedBy[r]
+
+
+\* A state from which no step is possible is one where every runner has returned.
+NothingIsStuck == (ENABLED Next) \/ \A r \in Runners : place[r] = "returned"
+
+
+\* A run that has started comes to its end and its task completes. This is checked
+\* under FairSpec.
+EveryStartedRunReturns ==
+    \A r \in Runners : (place[r] # "idle") ~> (place[r] = "returned")
 
 
 \* A reachability witness, false of the shipped order. The configuration that lists

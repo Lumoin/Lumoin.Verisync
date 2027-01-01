@@ -55,10 +55,14 @@ under a store that keeps its identity. What the chain check covers alone is what
 modelled. A refused restore is a disabled crash.
 
 Two abstractions bound what the module says. A decision's recorders have written
-what they held when they answered, because a reply waits for its write, and that
-they recorded the proposal at all is read from the parent's counted. A later round
-over a quorum of the deciding configuration can therefore decide the same record
-again, which is what LatestDecisionRecoverable counts as a way back.
+what they held when they answered, because a reply waits for its write.
+WrittenByRound is that write, and NothingWrittenByRound is a recorder that answers
+before it, which a configuration substitutes. That a recorder recorded the proposal
+at all is read from the parent's counted. A later round over a quorum of the
+deciding configuration can therefore decide the same record again as long as one of
+the hosts counted is in it and can serve that version after a crash, which is what
+LatestDecisionRecoverable counts as a way back. That the later round happens is not
+modelled.
 *)
 EXTENDS QuePaxaMembership
 
@@ -109,13 +113,20 @@ HidesAChange(h, r) ==
     /\ \E k \in LiveVersionOf(h)..(r.version - 1) :
            \E e \in decisions[k] : e.config # ActiveConfigOf(h)
 
+\* The disks after a round that counted the hosts of Q.
+WrittenByRound(Q) == [h \in Hosts |-> IF h \in Q THEN held[h] ELSE disk[h]]
+
+\* The disks after a round whose recorders answered before their write, which a
+\* negative configuration substitutes for WrittenByRound.
+NothingWrittenByRound(Q) == disk
+
 (* A version settles. Every recorder counted wrote its state before it answered,
    which discharges whatever it owed. The writer's host takes the decided record
    up as a learn, after any answer it gave in the round. It serves the instance it
    decides, so the record is its direct successor. *)
 RestartDecide(k, w, nc, Q) ==
     /\ Decide(k, w, nc, Q)
-    /\ disk' = [h \in Hosts |-> IF h \in Q THEN held[h] ELSE disk[h]]
+    /\ disk' = WrittenByRound(Q)
     /\ owes' = [h \in Hosts |->
                     IF h = w /\ nc # ActiveConfigOf(w)
                     THEN "this learn"
@@ -246,11 +257,14 @@ AnsweredMembershipIsKept ==
     \A h \in Hosts :
         VersionOf(held[h]) < VersionOf(told[h]) => ActiveConfigOf(h) = told[h].config
 
-\* Whether a quorum of the configuration that took this decision still runs. Any
-\* such quorum shares a host with the one that recorded the decided record, and
-\* what a recorder answered from is on its disk.
+\* Whether the configuration that took this decision can be asked again: a quorum
+\* of it still runs, and one of the running hosts was counted in the decision and
+\* has the version before it on its disk, so that no crash puts the host back below
+\* the instance it recorded the decided record in.
 DecidersStillRun(e) ==
-    Cardinality({h \in Members[e.config] : alive[h]}) >= Quorum(e.config)
+    /\ Cardinality({h \in Members[e.config] : alive[h]}) >= Quorum(e.config)
+    /\ \E h \in e.quorum \intersect Members[e.config] :
+           alive[h] /\ VersionOf(disk[h]) >= e.record.version - 1
 
 (* The newest decision can still be continued from. Either a running host holds
    its record, or the configuration that decided it can be asked again. The second

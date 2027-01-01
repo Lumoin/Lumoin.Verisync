@@ -53,6 +53,8 @@ Abstractions:
    members of the model ever meet it.
  - SealsAscend is the register's rule that a new seal must strictly dominate the
    committed one. It is what makes the committed line a chain.
+ - DigestChecked is the digest check of ApplyCommittedSeal, which refuses a seal
+   of another generation or of an incomplete projection.
  - Adopt collapses wholesale replacement plus the merge higher-ballot
    inheritance into copying the donor's context, generation and recorded
    commitment. It requires gossip reachability. Note adoption is
@@ -68,10 +70,11 @@ member's probe is empty) and the write barrier through the apply window (a
 member inserts only once its recorded commitment is current). They are separate
 constants because they are only jointly sufficient: the probe-fold alone still
 wedges on an insert that lands between the seal and a straggling apply
-(MCSealProbeOnly pins that red). Both FALSE is the shipped protocol, whose
-seal-side checks read the sealer alone. The modeled probe-fold attests the FULL
-group; a gate that attests reachable members only is neither in the code nor in
-this model.
+(MCSealProbeOnly pins that red), and the barrier alone on a seal whose frontier
+is not every member's context (MCSealBarrierOnly pins that red). Both FALSE is
+the shipped protocol, whose seal-side checks read the sealer alone. The modeled
+probe-fold attests the FULL group; a gate that attests reachable members only is
+neither in the code nor in this model.
 
 Partitions disable gossip and adoption and nothing else, so for a safety
 property over the other variables they add no reachable state. They add no
@@ -91,6 +94,7 @@ CONSTANTS
     WriteBarrier,       \* When true, a member inserts only once its commitment is current (the other half).
     SealerDominates,    \* When true, a sealer must have observed everything below the frontier it seals.
     SealsAscend,        \* When true, the register admits only a frontier strictly above the committed one.
+    DigestChecked,      \* When true, a member applies only a seal whose digest its own projection reproduces.
     NoCommit            \* A model value standing for the empty register and an unrecorded commitment.
 
 VARIABLES
@@ -211,7 +215,7 @@ ApplyCommitted(m) ==
     /\ IF mCommit[m] = NoCommit THEN TRUE ELSE Dominates(committed.f, mCommit[m].f)
     /\ Dominates(ctx[m], committed.f)
     /\ Dominates(committed.f, ctx[m])
-    /\ DigestMatches(m, committed)
+    /\ DigestChecked => DigestMatches(m, committed)
     /\ mCommit' = [mCommit EXCEPT ![m] = committed]
     /\ gen' = IF committed.bc THEN [gen EXCEPT ![m] = committed.f] ELSE gen
     /\ UNCHANGED <<ctx, committed, disc>>
@@ -326,20 +330,28 @@ RecordedGenConsistent ==
             gen[m] = (IF mCommit[m].bc THEN mCommit[m].f ELSE mCommit[m].g)
 
 \* A member that has not recorded the committed seal, still sits on the
-\* generation it was sealed from, and has observed the frontier exactly. Every
-\* precondition of ApplyCommittedSeal but the digest admits such a member.
+\* generation it was sealed from, and has observed the frontier exactly. The
+\* context and quiescence preconditions of ApplyCommittedSeal admit such a member.
 CaughtUp(m) ==
     IF committed = NoCommit THEN FALSE
     ELSE /\ mCommit[m] # committed
          /\ gen[m] = committed.g
          /\ ctx[m] = committed.f
 
-(* The commitment is one the group can use: whoever catches up with it computes
-   the digest it carries. A commitment sealed over a frontier its sealer had not
-   fully observed carries the digest of an incomplete projection, which no
-   member that did observe the frontier can reproduce. *)
+(* The commitment is one the group can use: whoever catches up with it can apply
+   it, so its digest is the one that member computes and it is not behind the
+   commitment that member has recorded. A commitment sealed over a frontier its
+   sealer had not fully observed carries the digest of an incomplete projection,
+   which no member that did observe the frontier can reproduce. *)
 CaughtUpMemberCanApply ==
-    \A m \in Members : IF CaughtUp(m) THEN DigestMatches(m, committed) ELSE TRUE
+    \A m \in Members : IF CaughtUp(m) THEN ENABLED ApplyCommitted(m) ELSE TRUE
+
+\* What a state without a successor has to be: every member has recorded the
+\* committed seal and has observed exactly the frontier it covers.
+StopsOnlyAtRest ==
+    \/ ENABLED Next
+    \/ /\ committed # NoCommit
+       /\ \A m \in Members : mCommit[m] = committed /\ ctx[m] = committed.f
 
 \* A reachability witness, false of the shipped protocol. A configuration that
 \* lists it must be red, and the red shows that CaughtUpMemberCanApply speaks of

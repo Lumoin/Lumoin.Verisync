@@ -18,6 +18,9 @@ MCAbstractNoUniversalWitness.cfg	QuePaxaAbstract.tla	red	Agreement
 MCAbstractDecideOnCommon.cfg	QuePaxaAbstract.tla	red	Agreement
 MCAbstractCarryExistent.cfg	QuePaxaAbstract.tla	red	Agreement
 MCAbstractTiedPriorities.cfg	QuePaxaAbstract.tla	red	Agreement
+MCAbstractFirstInput.cfg	QuePaxaAbstract.tla	red	Cardinalities
+MCAbstractUnwitnessedSets.cfg	QuePaxaAbstract.tla	red	CrossNodeSubset
+MCAbstractCommonRedelivery.cfg	QuePaxaAbstract.tla	red	Integrity
 MCConcreteSingleLeader.cfg	QuePaxaConcrete.tla	green
 MCConcreteTwoLeaders.cfg	QuePaxaConcrete.tla	red	Agreement
 MCConcreteIdenticalKeyOnly.cfg	QuePaxaConcrete.tla	red	Agreement
@@ -26,6 +29,11 @@ MCConcreteConfiguredLeaderOnly.cfg	QuePaxaConcrete.tla	green
 MCConcreteTwoLeadersGuarded.cfg	QuePaxaConcrete.tla	green
 MCConcreteDeclaredScheduleBinds.cfg	QuePaxaConcrete.tla	green
 MCConcreteSingleLeaderDeclaredSchedule.cfg	QuePaxaConcrete.tla	green
+MCConcreteRewindingRecorder.cfg	QuePaxaConcrete.tla	red	StepDiscipline
+MCConcreteLaggingRecorder.cfg	QuePaxaConcrete.tla	red	ReplyStepAtLeastRequest
+MCConcreteFirstClaimBinding.cfg	QuePaxaConcrete.tla	green
+MCConcreteUnboundClaim.cfg	QuePaxaConcrete.tla	red	BindingNamesTheRecordedClaim
+MCConcreteBindingWitness.cfg	QuePaxaConcrete.tla	red	EveryBindingIsRecorded
 MCConcreteMixedLeaderlessWideDowngrade.cfg	QuePaxaConcrete.tla	red	Agreement
 MCConcreteMixedLeaderlessNarrowDowngrade.cfg	QuePaxaConcrete.tla	green
 MCConcreteSplitLeadersWideDowngrade.cfg	QuePaxaConcrete.tla	red	Agreement
@@ -45,6 +53,7 @@ MCTornDurableShape.cfg	QuePaxaTornWrite.tla	red	TypeOK
 MCTornStepZeroPremise.cfg	QuePaxaTornWrite.tla	green
 MCTornUnguardedRestore.cfg	QuePaxaTornWrite.tla	red	RegisterHoldsOnlyRecorderStates
 MCTornFabricated.cfg	QuePaxaTornWrite.tla	red	DurableRestoreKeepsEveryAnswer
+MCTornFabricatedStepZero.cfg	QuePaxaTornWrite.tla	red	StepZeroDurableStateWasNeverServed
 MCMembershipShipped.cfg	QuePaxaMembership.tla	green
 MCMembershipDisjointChange.cfg	QuePaxaMembership.tla	green
 MCMembershipRemovedProposer.cfg	QuePaxaMembership.tla	green
@@ -60,12 +69,16 @@ MCIncarnationShared.cfg	QuePaxaIncarnation.tla	red	Agreement
 MCIncarnationVolatile.cfg	QuePaxaIncarnation.tla	red	Agreement
 MCIncarnationWitness.cfg	QuePaxaIncarnation.tla	red	NothingDecided
 MCRestartReusedIdentity.cfg	QuePaxaRestart.tla	red	Agreement
+MCRestartOneIdentityTwoValues.cfg	QuePaxaRestart.tla	red	OneValuePerIdentity
 MCRestartFreshIdentity.cfg	QuePaxaRestart.tla	green
 MCRestartWitness.cfg	QuePaxaRestart.tla	red	SecondValueNeverDecidedBesideTheFirst
+MCRestartSilentRecorder.cfg	QuePaxaRestart.tla	red	EveryStepCanFinish
 MCInstanceChangeDurable.cfg	QuePaxaInstanceChange.tla	green
 MCInstanceChangeVolatile.cfg	QuePaxaInstanceChange.tla	red	ServedFirstIsStable
-MCInstanceChangeReturns.cfg	QuePaxaInstanceChange.tla	red	AnsweredInstanceIsNeverLeft
+MCInstanceChangeReturns.cfg	QuePaxaInstanceChange.tla	red	NoReturnBeforeAnAnsweredInstance
+MCInstanceChangeVolatilePrior.cfg	QuePaxaInstanceChange.tla	red	ServedPriorAggregateIsStable
 MCInstanceChangeSplitWrite.cfg	QuePaxaInstanceChange.tla	red	ServedFirstIsStable
+MCInstanceChangeSplitPremise.cfg	QuePaxaInstanceChange.tla	red	UnwrittenDurableInstanceWasNeverServed
 MCInstanceChangeForeignRegister.cfg	QuePaxaInstanceChange.tla	red	RegisterBelongsToItsInstance
 MCInstanceChangeWitness.cfg	QuePaxaInstanceChange.tla	red	NoChangeIsPendingOverAnAnswer
 MCMembershipRestartDurable.cfg	QuePaxaMembershipRestart.tla	green
@@ -75,22 +88,32 @@ MCMembershipRestartRetriedLearn.cfg	QuePaxaMembershipRestart.tla	red	AnsweredMem
 MCMembershipRestartWitness.cfg	QuePaxaMembershipRestart.tla	red	AnsweredRecordIsNeverLost
 MCMembershipRestartSkippedInstall.cfg	QuePaxaMembershipRestart.tla	red	LatestDecisionRecoverable
 MCMembershipRestartSkipWitness.cfg	QuePaxaMembershipRestart.tla	red	NoAnswerHidesAChange
+MCMembershipRestartUnwrittenRound.cfg	QuePaxaMembershipRestart.tla	red	LatestDecisionRecoverable
+MCMembershipRestartOutsiderCounted.cfg	QuePaxaMembershipRestart.tla	red	Agreement
+MCMembershipRestartOutsiderDivides.cfg	QuePaxaMembershipRestart.tla	red	OneConfigurationPerInstance
 MCMembershipRestartProbed.cfg	QuePaxaMembershipRestart.tla	green
 MCMembershipRestartProbedWitness.cfg	QuePaxaMembershipRestart.tla	red	DecidersNeverRetire
 MCMembershipRestartGuardedStore.cfg	QuePaxaMembershipRestart.tla	green
 MCMembershipRestartForeignStore.cfg	QuePaxaMembershipRestart.tla	red	HostsStayInTheirChain
+MCMembershipRestartUncheckedChain.cfg	QuePaxaMembershipRestart.tla	red	NoCrossClusterDecision
 MCRegistersLiveFresh.cfg	QuePaxaRegisters.tla	green
 MCRegistersLiveReused.cfg	QuePaxaRegisters.tla	red	Agreement
+MCRegistersOneIdentityTwoValues.cfg	QuePaxaRegisters.tla	red	OneValuePerIdentity
 MCRegistersTwiceFresh.cfg	QuePaxaRegisters.tla	green
 MCRegistersTwiceReused.cfg	QuePaxaRegisters.tla	red	Agreement
 MCRegistersWitness.cfg	QuePaxaRegisters.tla	red	LaterRegisterNeverWinsBesideTheFirst
+MCRegistersSilentRecorder.cfg	QuePaxaRegisters.tla	red	EveryStepCanFinish
 MCSuccessionEpochLeads.cfg	QuePaxaSuccession.tla	green
 MCSuccessionReplicaLeads.cfg	QuePaxaSuccession.tla	red	Agreement
 MCSuccessionTwoClaims.cfg	QuePaxaSuccession.tla	red	OneIdentityHoldsTheReservedPriority
 MCSuccessionWitness.cfg	QuePaxaSuccession.tla	red	SecondValueNeverDecidedBesideTheFirst
 MCSuccessionLeadsAgain.cfg	QuePaxaSuccession.tla	red	RebuiltRegisterNeverLeads
+MCSuccessionSilentRecorder.cfg	QuePaxaSuccession.tla	red	EveryStepCanFinish
 MCWriteCallOnce.cfg	QuePaxaWriteCall.tla	green
 MCWriteCallUncompared.cfg	QuePaxaWriteCall.tla	red	AtMostOneApplication
+MCWriteCallUncomparedReport.cfg	QuePaxaWriteCall.tla	red	SupersededMeansAbsent
+MCWriteCallComparesVersion.cfg	QuePaxaWriteCall.tla	red	CommittedIsDecided
+MCWriteCallKeepsLost.cfg	QuePaxaWriteCall.tla	red	OpenProposalsShareOneVersion
 MCWriteCallSkipLost.cfg	QuePaxaWriteCall.tla	red	AtMostOneApplication
 MCWriteCallForgetsWatched.cfg	QuePaxaWriteCall.tla	red	SeenDecisionIsReported
 MCWriteCallSharedRecord.cfg	QuePaxaWriteCall.tla	red	DecidedRecordIsOneCalls
@@ -98,5 +121,6 @@ MCWriteCallWitness.cfg	QuePaxaWriteCall.tla	red	NeverIndeterminate
 MCWriteCallEarlierWitness.cfg	QuePaxaWriteCall.tla	red	EarlierNeverWinsBesideTheCall
 MCLearnCompareExchange.cfg	QuePaxaLearn.tla	green
 MCLearnUncompared.cfg	QuePaxaLearn.tla	red	KnowledgeNeverRunsBackwards
+MCLearnUncomparedReturn.cfg	QuePaxaLearn.tla	red	ReturnedLearnIsHeld
 MCLearnSeparateAssignments.cfg	QuePaxaLearn.tla	red	MembershipIsTheCommittedRecords
 MCLearnWitness.cfg	QuePaxaLearn.tla	red	NoLearnIsContended

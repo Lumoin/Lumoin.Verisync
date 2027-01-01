@@ -93,6 +93,19 @@ shipped protocol:
    asked for it.
  - "crossingRejected": a serving end that refused takes the initiator's
    crossing refusal for a frame out of turn, and faults.
+ - "neverAsks": the serving end applies a part of the push and sends no
+   continue frame, so each end waits for the other.
+ - "landedUnsent": the serving end completes and does not send its answer.
+ - "silentRefusal": an end that refuses ends Refused and tells its peer
+   nothing.
+ - "lastPartConverges": the serving end reports converged on the last part of
+   the push, while it still awaits the completion frame.
+ - "sentConverges": the initiator reports converged once its last frame is
+   sent, while it still awaits the answer.
+ - "drainRefuses": an initiator wound down before its answer ends Refused.
+ - "localDropsFold": the initiator makes a partial fold at its local drops.
+ - "earlyRefusalRejected": the initiator takes a refusal for a frame out of
+   turn anywhere but where it awaits the answer, and faults.
 *)
 EXTENDS Naturals, Sequences
 
@@ -110,7 +123,8 @@ CONSTANTS
 
 Defects == {"none", "drainMerges", "localDropsMerge", "everyPartMerges", "doneMerges", "dropFolds",
             "unansweredConverges", "drainConverges", "countsPushOnly", "refusedApplies", "anyContinue",
-            "pushUnasked", "crossingRejected"}
+            "pushUnasked", "crossingRejected", "neverAsks", "landedUnsent", "silentRefusal",
+            "lastPartConverges", "sentConverges", "drainRefuses", "localDropsFold", "earlyRefusalRejected"}
 
 ASSUME Defect \in Defects
 ASSUME MaxParts \in 1..9 /\ MaxDrops \in 0..9
@@ -163,6 +177,13 @@ Refusal == Frame("answer", 0)
 ToResponder(frame) == IF irClosed THEN cIR ELSE Append(cIR, frame)
 ToInitiator(frame) == IF riClosed THEN cRI ELSE Append(cRI, frame)
 
+\* The channels once an end has told its peer its refusal, which the "silentRefusal" defect leaves out.
+RefusalToResponder == IF Defect = "silentRefusal" THEN cIR ELSE ToResponder(Refusal)
+RefusalToInitiator == IF Defect = "silentRefusal" THEN cRI ELSE ToInitiator(Refusal)
+
+\* What an answer frame has told the initiator.
+Words == {"nothing", "landed", "refused"}
+
 TypeOK ==
     /\ fetchParts \in 0..MaxParts /\ answerParts \in 0..MaxParts /\ pushParts \in 0..MaxParts
     /\ dropsAfter \in [1..MaxParts -> 0..MaxDrops] /\ localDrops \in BOOLEAN
@@ -171,11 +192,12 @@ TypeOK ==
     /\ i \in [st: InitiatorStates, ph: InitiatorPhases, pc: InitiatorSteps,
               asked: 0..MaxParts, applied: 0..MaxParts, left: 0..MaxDrops, pushed: 0..MaxParts,
               cnt: 0..MostTransfers, dropped: BOOLEAN, partial: 0..MaxParts, merges: 0..(MaxParts + 2),
-              conv: BOOLEAN, captured: BOOLEAN, refused: BOOLEAN, rejected: BOOLEAN, stopped: BOOLEAN]
+              conv: BOOLEAN, captured: BOOLEAN, refused: BOOLEAN, told: Words, rejected: BOOLEAN,
+              stopped: BOOLEAN]
     /\ r \in [st: ResponderStates, ph: ResponderPhases,
               served: 0..MaxParts, applied: 0..MaxParts, drops: 0..(MaxParts * MaxDrops),
               cnt: 0..MostTransfers, partial: 0..MostTransfers, merges: 0..(MaxParts + 2),
-              conv: BOOLEAN, captured: BOOLEAN, refused: BOOLEAN, held: Nat,
+              conv: BOOLEAN, captured: BOOLEAN, refused: BOOLEAN, held: Nat, finished: BOOLEAN,
               rejected: BOOLEAN, stopped: BOOLEAN]
 
 (* Both prologues have run (ExchangeAsync), so an offer is already on each outbound
@@ -188,13 +210,16 @@ Prologue == IF RemoveAware THEN <<Frame("offer", 0), Frame("context", 0)>> ELSE 
    one of its prologue frames has sent those before it, and a refusal in its
    place or nothing where that refusal is lost, and it has ended Refused. The
    refused field of either record says that this end refused, as distinct from
-   having been told a refusal, which only its state shows. *)
+   having been told a refusal, which the told field shows at the initiator and
+   only the state shows at the responder. The responder's finished field says
+   that it has accepted the completion frame. *)
 Openings ==
     {[frames |-> Prologue, refused |-> FALSE]}
     \cup (IF AllowUnsendable
           THEN {[frames |-> SubSeq(Prologue, 1, sent) \o tail, refused |-> TRUE] :
                     sent \in 0..(Len(Prologue) - 1),
-                    tail \in {<<Refusal>>} \cup (IF AllowCrash THEN {<<>>} ELSE {})}
+                    tail \in {IF Defect = "silentRefusal" THEN <<>> ELSE <<Refusal>>}
+                             \cup (IF AllowCrash THEN {<<>>} ELSE {})}
           ELSE {})
 
 Init ==
@@ -211,13 +236,13 @@ Init ==
         /\ i = [st |-> IF own.refused THEN "Refused" ELSE "Pinning", ph |-> "None", pc |-> "idle",
                 asked |-> 0, applied |-> 0, left |-> 0, pushed |-> 0,
                 cnt |-> 0, dropped |-> FALSE, partial |-> 0, merges |-> 0,
-                conv |-> FALSE, captured |-> ~RemoveAware, refused |-> own.refused,
+                conv |-> FALSE, captured |-> ~RemoveAware, refused |-> own.refused, told |-> "nothing",
                 rejected |-> FALSE, stopped |-> own.refused]
         /\ r = [st |-> IF peer.refused THEN "Refused" ELSE "Pinning", ph |-> "None",
                 served |-> 0, applied |-> 0, drops |-> 0,
                 cnt |-> 0, partial |-> 0, merges |-> 0,
                 conv |-> FALSE, captured |-> ~RemoveAware, refused |-> peer.refused, held |-> 0,
-                rejected |-> FALSE, stopped |-> peer.refused]
+                finished |-> FALSE, rejected |-> FALSE, stopped |-> peer.refused]
 
 -----------------------------------------------------------------------------
 (* Initiator frame receipt. The consumer is serial: a frame dispatches only
@@ -236,7 +261,9 @@ InitiatorLegalFrame(f) ==
                              /\ (f.n = 1) = (i.applied + 1 = answerParts)
       [] f.t = "continue" -> \/ i.st = "Resolving" /\ i.ph \in {"SendingFetch", "SendingPush"}
                              \/ Defect = "anyContinue"
-      [] f.t = "answer" -> IF f.n = 1 THEN i.st = "Completing" ELSE i.st \notin {"Completed", "Refused"}
+      [] f.t = "answer" -> \/ i.st = "Completing"
+                           \/ /\ f.n = 0 /\ i.st \notin {"Completed", "Refused"}
+                              /\ Defect # "earlyRefusalRejected"
       [] OTHER -> FALSE
 
 InitiatorReceives(kind) ==
@@ -279,8 +306,8 @@ InitiatorReceiveContinue ==
 InitiatorReceiveAnswer ==
     /\ InitiatorReceives("answer")
     /\ i' = IF Head(cRI).n = 1
-            THEN [i EXCEPT !.st = "Completed", !.conv = TRUE, !.stopped = TRUE]
-            ELSE [i EXCEPT !.st = "Refused", !.stopped = TRUE]
+            THEN [i EXCEPT !.st = "Completed", !.conv = TRUE, !.told = "landed", !.stopped = TRUE]
+            ELSE [i EXCEPT !.st = "Refused", !.told = "refused", !.stopped = TRUE]
 
 \* A frame the guards reject ends the loop loudly with the control state frozen.
 InitiatorFailClosed ==
@@ -307,6 +334,7 @@ InitiatorLocalDrops ==
     /\ InitiatorRuns("localDrops")
     /\ i' = [i EXCEPT !.pc = IF fetchParts = 0 THEN "merge" ELSE "fetch",
                       !.dropped = localDrops,
+                      !.partial = IF localDrops /\ Defect = "localDropsFold" THEN @ + 1 ELSE @,
                       !.merges = IF localDrops /\ Defect = "localDropsMerge" THEN @ + 1 ELSE @]
     /\ UNCHANGED cIR
 
@@ -355,7 +383,7 @@ InitiatorSendCompletion ==
     /\ cIR' = ToResponder(Frame("completion", i.cnt))
     /\ i' = IF Defect = "unansweredConverges"
             THEN [i EXCEPT !.pc = "idle", !.st = "Completed", !.conv = TRUE, !.stopped = TRUE]
-            ELSE [i EXCEPT !.pc = "idle", !.st = "Completing"]
+            ELSE [i EXCEPT !.pc = "idle", !.st = "Completing", !.conv = @ \/ Defect = "sentConverges"]
 
 (* The frame at the initiator's next send does not fit its channel
    (SendFrameAsync). The initiator ends Refused, sends the refusal in the
@@ -371,7 +399,7 @@ InitiatorRefuseSend(lost) ==
     /\ AllowUnsendable /\ ~i.stopped /\ InitiatorAtSend
     /\ lost => AllowCrash
     /\ i' = [i EXCEPT !.st = "Refused", !.refused = TRUE, !.stopped = TRUE]
-    /\ cIR' = IF lost THEN cIR ELSE ToResponder(Refusal)
+    /\ cIR' = IF lost THEN cIR ELSE RefusalToResponder
     /\ UNCHANGED <<truth, cRI, irClosed, riClosed, strayed, r>>
 
 (* The drain epilogue (ExchangeAsync, DrainState): the loop exits once the closed
@@ -379,7 +407,8 @@ InitiatorRefuseSend(lost) ==
 InitiatorDrain ==
     /\ ~i.stopped /\ i.pc = "idle" /\ riClosed /\ cRI = <<>>
     /\ i' = [i EXCEPT !.st = CASE i.st = "Resolving" -> "Incomplete"
-                               [] i.st = "Completing" -> "Unanswered"
+                               [] i.st = "Completing" ->
+                                      IF Defect = "drainRefuses" THEN "Refused" ELSE "Unanswered"
                                [] OTHER -> "Interrupted",
                       !.merges = IF Defect = "drainMerges" /\ RemoveAware /\ i.captured /\ @ = 0 THEN 1 ELSE @,
                       !.stopped = TRUE]
@@ -409,7 +438,7 @@ ResponderSends(frame, sent, unsent) ==
        /\ UNCHANGED cRI
     \/ /\ AllowUnsendable
        /\ r' = [RefusingNow(unsent) EXCEPT !.stopped = TRUE]
-       /\ \/ cRI' = ToInitiator(Refusal)
+       /\ \/ cRI' = RefusalToInitiator
           \/ AllowCrash /\ UNCHANGED cRI
 
 (* The host refuses what it was handed (RefuseTransferAsync). The state is
@@ -419,10 +448,10 @@ ResponderSends(frame, sent, unsent) ==
 ResponderHostRefuses ==
     /\ AllowRefusal
     /\ \/ /\ r' = RefusingNow(r)
-          /\ cRI' = ToInitiator(Refusal)
+          /\ cRI' = RefusalToInitiator
        \/ /\ AllowUnsendable
           /\ r' = [RefusingNow(r) EXCEPT !.stopped = TRUE]
-          /\ cRI' = ToInitiator(Refusal)
+          /\ cRI' = RefusalToInitiator
        \/ /\ AllowCrash
           /\ r' = [RefusingNow(r) EXCEPT !.stopped = TRUE]
           /\ UNCHANGED cRI
@@ -504,10 +533,12 @@ ResponderReceiveElements ==
            applied == [r EXCEPT !.applied = @ + 1, !.cnt = @ + 1,
                                 !.partial = IF RemoveAware THEN @ + 1 ELSE @,
                                 !.merges = IF RemoveAware /\ Defect = "everyPartMerges" THEN @ + 1 ELSE @,
-                                !.ph = IF isLast THEN "PushReceived" ELSE "ReceivingPush"]
+                                !.ph = IF isLast THEN "PushReceived" ELSE "ReceivingPush",
+                                !.conv = @ \/ (isLast /\ Defect = "lastPartConverges")]
+           asks == ~isLast /\ Defect # "neverAsks"
        IN \/ ResponderHostRefuses
-          \/ isLast /\ r' = applied /\ UNCHANGED cRI
-          \/ ~isLast /\ ResponderSends(Continue, applied, applied)
+          \/ ~asks /\ r' = applied /\ UNCHANGED cRI
+          \/ asks /\ ResponderSends(Continue, applied, applied)
 
 \* A drop is applied and counted, and folds nothing (HandleDropAsync).
 ResponderReceiveDrop ==
@@ -529,8 +560,8 @@ ResponderReceiveCompletion ==
        \/ \E lost \in BOOLEAN :
             /\ lost => AllowCrash
             /\ r' = [r EXCEPT !.merges = IF RemoveAware THEN @ + 1 ELSE @,
-                              !.conv = TRUE, !.st = "Completed", !.stopped = lost]
-            /\ cRI' = IF lost THEN cRI ELSE ToInitiator(Landed)
+                              !.conv = TRUE, !.st = "Completed", !.finished = TRUE, !.stopped = lost]
+            /\ cRI' = IF lost \/ Defect = "landedUnsent" THEN cRI ELSE ToInitiator(Landed)
 
 (* The initiator's refusal (HandleCompletionAnswer). The responder ends Refused
    and answers nothing; its loop runs on until its host winds it down. *)
@@ -559,7 +590,7 @@ ResponderRefuseBatch(lost) ==
     /\ AllowUnsendable /\ ~r.stopped /\ r.st = "Reconciling"
     /\ lost => AllowCrash
     /\ r' = [RefusingNow(r) EXCEPT !.stopped = TRUE]
-    /\ cRI' = IF lost THEN cRI ELSE ToInitiator(Refusal)
+    /\ cRI' = IF lost THEN cRI ELSE RefusalToInitiator
     /\ UNCHANGED <<truth, cIR, irClosed, riClosed, strayed, i>>
 
 \* Count drift, misordered frames and duplicate completions fail closed before any fold runs.
@@ -695,15 +726,16 @@ CompletedHoldsTransfers ==
         /\ AnswerWhole /\ PushWhole /\ i.dropped = localDrops
         /\ RemoveAware => i.merges = 1 /\ r.merges = 1
 
-(* The answered completion. An initiator that says converged stands behind a
-   serving end that completed with every transfer applied and nothing
-   refused. *)
-ConvergedBehindLanded == i.conv => r.st = "Completed" /\ ~r.refused /\ PushWhole
+(* The answered completion. An initiator that says converged has been told that
+   the exchange landed, and stands behind a serving end that completed with every
+   transfer applied and nothing refused. *)
+ConvergedBehindLanded ==
+    i.conv => i.told = "landed" /\ r.st = "Completed" /\ ~r.refused /\ PushWhole
 
-(* The serving end's half: one that says converged has applied everything its
-   peer had to transfer and refused none of it. The done signal cannot carry
-   this, because it precedes every transfer. *)
-ServingConvergedHoldsTransfers == r.conv => ~r.refused /\ PushWhole
+(* The serving end's half: one that says converged has accepted the completion
+   frame, has applied everything its peer had to transfer and has refused none of
+   it. The done signal cannot carry this, because it precedes every transfer. *)
+ServingConvergedHoldsTransfers == r.conv => r.finished /\ ~r.refused /\ PushWhole
 
 \* An exchange either end refused is converged at neither.
 RefusedNeverConverged == (i.refused \/ r.refused) => (~i.conv /\ ~r.conv)
@@ -721,17 +753,34 @@ ConvergedNeverStranded == (i.conv /\ r.stopped) => PushWhole
 RefusedAppliesNothingMore == r.refused => Held(r) = r.held
 
 (* The turn-taking. A part and the continue frame that asks for the next one
-   share one turn, so at most one of them is under way in either direction. *)
+   share one turn, so at most one of them is under way, counted over both
+   directions together. *)
 TurnFrames(channel) == Len(SelectSeq(channel, LAMBDA f : f.t \in {"fetch", "elements", "continue"}))
 OnePartInFlight == TurnFrames(cIR) + TurnFrames(cRI) <= 1
 
 \* The push begins only once the answer is whole.
 PushBehindAnswer == i.pushed > 0 => AnswerWhole
 
-(* Between two honest ends no guard rejects a frame: every frame arrives in a
-   phase its handler accepts or after a refusal that has it ignored, and every
-   completion frame's count agrees. *)
+(* No guard has rejected a frame: every frame arrives in a phase its handler
+   accepts or after a refusal that has it ignored, and every completion frame's
+   count agrees. That both ends are honest is AllowStray = FALSE. *)
 NoHonestFrameRejected == ~i.rejected /\ ~r.rejected
+
+(* What a state without a successor has to be. The initiator has stopped, in a
+   state that ends its session, on a frame it rejected or in a crash. The serving
+   end is in a state that ends its session, or has stopped in one of the other
+   two ways, and unless it has stopped nothing is on its way to it. Where nothing
+   can cut the exchange short, both ends are Completed or both are Refused. *)
+StopsOnlyAtRest ==
+    \/ ENABLED Next
+    \/ /\ i.stopped
+       /\ \/ i.st \in {"Completed", "Refused", "Unanswered", "Incomplete", "Interrupted"}
+          \/ i.rejected \/ AllowCrash
+       /\ \/ r.st \in {"Completed", "Refused", "Incomplete", "Interrupted"}
+          \/ r.stopped /\ (r.rejected \/ AllowCrash)
+       /\ r.stopped \/ cIR = <<>>
+       /\ \/ AllowCrash \/ AllowWindDown \/ AllowCut \/ AllowStray
+          \/ i.st = r.st /\ i.st \in {"Completed", "Refused"}
 
 (* The reachability witnesses. Each denies that an end occurs, so its run is
    required to be red. The first is the drain that finds the done signal and no
@@ -762,10 +811,10 @@ Convergence ==
        /\ i.conv /\ r.conv
        /\ RemoveAware => (i.merges = 1 /\ r.merges = 1))
 
-(* Crash-free, wind-down-free liveness of the answer: every exchange ends at
-   the initiator with the serving end's word, a landed exchange is told as
-   converged and a refused one as refused. *)
-ExchangeAnswered == <>(i.st \in {"Completed", "Refused"})
+(* Crash-free, wind-down-free liveness of the answer: every exchange that the
+   initiator does not refuse itself ends there with the serving end's word, a
+   landed exchange is told as converged and a refused one as refused. *)
+ExchangeAnswered == <>(i.refused \/ (i.st \in {"Completed", "Refused"} /\ i.told # "nothing"))
 
 LandedToldConverged == (r.st = "Completed") ~> (i.st = "Completed" /\ i.conv)
 

@@ -15,8 +15,10 @@ single atomic Decide guarded by a quorum of that instance's configuration.
 
 The composition between the two modules is a named predicate rather than a
 checked refinement. QuePaxaConcrete assumes the recorders of one instance run
-under one configuration, and OneConfigurationPerInstance is exactly that
-assumption discharged as a checked invariant here. That composition is argued
+under one configuration, and OneConfigurationPerInstance is that assumption
+discharged as a checked invariant for the hosts of one chain. Hosts of two chains
+serve two registers, and ClusterBinds is what keeps a host of one from being
+counted by the other. That composition is argued
 in the same register as the existing QuePaxaConcrete onto QuePaxaAbstract
 argument, and it is exact for the leader hypothesis while it holds for the
 recorder set only because QuePaxaConcrete carries a single Recorders constant.
@@ -43,8 +45,8 @@ rule.
 Five deployment rules are constants in the shipped mould, so the model is what
 says each is load-bearing rather than tidy: ConfigDerivedFromRecord,
 VersionGateBinds, RepliesOnlyFromMembers, ClusterBinds and DecommissionGated. A
-sixth, ProposerMustBeMember, is the one whose withdrawal is expected to stay
-green, which is what prices the removed-proposer filter honestly as operability
+sixth, ProposerMustBeMember, is the one whose withdrawal stays green, which is
+what prices the removed-proposer filter honestly as operability
 rather than safety.
 
 What this module does not do. It does not model the intra-instance protocol, the
@@ -203,7 +205,7 @@ Decide(k, w, nc, Q) ==
               config     |-> c,
               quorum     |-> Q,
               caughtUp   |-> \A h \in Q : LiveVersionOf(h) = k,
-              oneCluster |-> \A g1, g2 \in Q : ClusterOf(g1) = ClusterOf(g2)]}]
+              oneCluster |-> \A h \in Q : ClusterOf(h) = Cluster[nc]]}]
         /\ held' = [held EXCEPT ![w] = r]
         /\ UNCHANGED alive
 
@@ -317,9 +319,10 @@ DecisionsCountOnlyCaughtUpHosts ==
     \A k \in Versions : \A e \in counted[k] : e.caughtUp
 
 
-\* No decision's quorum spans two chains. This is what the chain identity buys
-\* at the recorder, and it is checked separately from Agreement because the
-\* mixing is reachable one decision before a fork is.
+\* No decision counts a host of a chain other than its record's, which is also the
+\* proposer's, because a record carries its proposer's chain forward. This is what
+\* the chain identity buys at the recorder, and it is checked separately from
+\* Agreement because the mixing is reachable one decision before a fork is.
 NoCrossClusterDecision ==
     \A k \in Versions : \A e \in counted[k] : e.oneCluster
 

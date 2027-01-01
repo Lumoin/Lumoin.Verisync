@@ -55,6 +55,10 @@ with Ordered = TRUE.
  - FoldMode = "full": a part folds the peer's whole context.
  - FoldMode = "wholeReplica": a part folds every replica up to and including
    the one of its last entry, to the peer's counter.
+ - FoldMode = "atEnd": a part folds nothing, and the whole context is folded
+   once the transfer is whole.
+ - FoldMode = "partsOnly": each part folds its prefix, and the whole context is
+   not folded once the transfer is whole.
  - Ordered = FALSE: the entries of a transfer arrive in any order.
 *)
 EXTENDS Naturals, FiniteSets
@@ -62,10 +66,10 @@ EXTENDS Naturals, FiniteSets
 CONSTANTS
     NumReplicas,    \* The dot issuers are 1..NumReplicas, ordered as numbers.
     MaxCounter,     \* The counters are 1..MaxCounter.
-    FoldMode,       \* "prefix", "wholeReplica" or "full": what a part folds.
+    FoldMode,       \* "prefix" is the rule, and each other mode names what is folded instead.
     Ordered         \* TRUE when a transfer travels in ascending dot order.
 
-ASSUME FoldMode \in {"prefix", "wholeReplica", "full"}
+ASSUME FoldMode \in {"prefix", "wholeReplica", "full", "atEnd", "partsOnly"}
 ASSUME Ordered \in BOOLEAN
 
 Replicas == 1..NumReplicas
@@ -82,7 +86,11 @@ Least(s) == CHOOSE d \in s : \A e \in s : e = d \/ Precedes(d, e)
 PartFold(c, d) ==
     CASE FoldMode = "full" -> c
       [] FoldMode = "wholeReplica" -> [r \in Replicas |-> IF r <= d[1] THEN c[r] ELSE 0]
+      [] FoldMode = "atEnd" -> [r \in Replicas |-> 0]
       [] OTHER -> [r \in Replicas |-> IF r < d[1] THEN c[r] ELSE IF r = d[1] THEN d[2] ELSE 0]
+
+\* What the receiver folds once a transfer from a sender whose context is c is whole.
+WholeFold(c) == IF FoldMode = "partsOnly" THEN [r \in Replicas |-> 0] ELSE c
 
 \* The entries of a transfer that may arrive next.
 Arriving(s) == IF Ordered THEN {Least(s)} ELSE s
@@ -147,7 +155,7 @@ AnswerPart ==
 AnswerDone ==
     /\ phase = "answer"
     /\ answerLeft = {}
-    /\ contextI' = Join(contextI, sentR)
+    /\ contextI' = Join(contextI, WholeFold(sentR))
     /\ phase' = "push"
     /\ UNCHANGED <<removed, entriesI, entriesR, contextR, sentI, sentR, answerLeft, pushLeft, dropLeft>>
 
@@ -174,7 +182,7 @@ Complete ==
     /\ phase = "push"
     /\ pushLeft = {}
     /\ dropLeft = {}
-    /\ contextR' = Join(contextR, sentI)
+    /\ contextR' = Join(contextR, WholeFold(sentI))
     /\ phase' = "done"
     /\ UNCHANGED <<removed, entriesI, contextI, entriesR, sentI, sentR, answerLeft, pushLeft, dropLeft>>
 

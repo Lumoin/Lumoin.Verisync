@@ -3,14 +3,16 @@
 Raft's log rules: the Figure 8 commit restriction, the persist-before-reply
 obligation, and the follower's refusal to remove an entry it knows committed.
 The configurations run five servers, which is the membership of the paper's
-Figure 8. The first two hazards can be written at three servers as well; what
-the Figure 8 hazard cannot do without is a fourth term.
+Figure 8, or four, which have the same quorum of three. The hazards can be
+written at three servers as well; what the Figure 8 hazard cannot do without is a
+fourth term.
 
 Elections are abstracted to a single Elect action that raises the term and
 requires the paper's election restriction against a quorum, rather than being
-run message by message. That abstraction is sound for these two properties:
-the restriction is what a real election enforces through votes, and running the
-votes explicitly would only add interleavings that reach the same leader states.
+run message by message. That abstraction is sound for the statements of this
+module, which read the leader and the logs and never a vote: the restriction is
+what a real election enforces through votes, and running the votes explicitly
+would only add interleavings that reach the same leader states.
 RaftElection carries the message-level election, including the sender identity
 the vote tally must filter, which this module does not model.
 
@@ -67,13 +69,18 @@ not a guard here either: EntryTermsAdmissible says that no log a leader could
 send is such a run.
 
 LeaderCompleteness is the property the first two rules protect: every committed
-entry is present, at the same index and term, in the log of every leader that
-follows. It is the invariant the paper's Figure 8 discussion exists to preserve,
-and a violation of it is the point at which an applied command can be taken
-back. CommittedEntriesStay is the property the third rule protects, and it is a
-weaker one: a server that keeps running never loses an entry it knows
-committed. It says nothing about a server that restarted, nor about two servers
-agreeing on what is committed.
+entry is present, at the same index and term, in the log of the leader of the
+current term, whichever server that is. It is the invariant the paper's Figure 8
+discussion exists to preserve, and a violation of it is the point at which an
+applied command can be taken back. A deposed leader that still believes it leads
+is not in the module, so nothing is said of one.
+
+The third rule protects a weaker property, which takes two statements: a server
+that keeps running never loses an entry it knows committed.
+CommittedEntriesStay says it of one state, where the log holds every entry the
+server knows committed, and KnownCommittedOnlyGrows says it of a step, which adds
+to what the server knows committed and changes none of it unless the server
+restarts. Neither says anything about two servers agreeing on what is committed.
 *)
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 
@@ -103,8 +110,10 @@ ASSUME CrashesEnabled \in BOOLEAN
    membership therefore carries every behaviour to a behaviour and every
    invariant to itself, so quotienting by it is sound.
 
-   The declaration covers the invariants these configurations check and nothing
-   else. A liveness property needs it withdrawn, because the quotient can hide
+   The declaration covers the invariants these configurations check and
+   KnownCommittedOnlyGrows, which speaks of one step at a time and reads a server
+   as the actions do, so a step breaks it exactly when the permuted step does. A
+   liveness property needs the declaration withdrawn, because the quotient can hide
    the temporal counterexample rather than report it.
 
    Init gives every server the same empty log in memory and on disk and the
@@ -218,12 +227,13 @@ Persist(s) ==
 \* learn of a commit. The commit index only rises. The step is disabled where the
 \* follower refuses, because a refused append changes neither the log nor what is
 \* known committed, and where neither half would change anything. The follower's
-\* disk is untouched until Persist runs.
+\* disk is untouched until Persist runs. What it learns stops at the end of the
+\* leader's log, which is below what the leader knows committed only where
+\* CommittedEntriesStay fails.
 Replicate(s, f) ==
     LET spliced == IF IsPrefix(logs[s], logs[f]) THEN logs[f] ELSE logs[s]
-        learned == IF Len(known[s]) > Len(known[f])
-                   THEN SubSeq(logs[s], 1, Len(known[s]))
-                   ELSE known[f]
+        shown == IF Len(known[s]) <= Len(logs[s]) THEN Len(known[s]) ELSE Len(logs[s])
+        learned == IF shown > Len(known[f]) THEN SubSeq(logs[s], 1, shown) ELSE known[f]
     IN
         /\ leader = s
         /\ s # f
@@ -295,23 +305,35 @@ TypeOK ==
         /\ \A i \in 1..Len(known[s]) : known[s][i] \in 1..MaxTerm
 
 
-\* Every committed entry is present, at the same index and term, in the log of
-\* the leader of every later term. A leader that lacks a committed entry is a
-\* leader that can overwrite it, which is the point an applied command is taken
-\* back.
+\* The log of the current term's leader opens with the longest prefix any leader
+\* has declared committed, at the same indices and terms. A leader that lacks a
+\* committed entry is a leader that can overwrite it, which is the point an applied
+\* command is taken back. The ghost prefix changes only when a longer one is
+\* committed, and a leader about to commit something that conflicts with it breaks
+\* this invariant before it commits.
 LeaderCompleteness ==
     leader = NoLeader \/ IsPrefix(committedLog, logs[leader])
 
 
-\* Every entry a server knows committed is still in its log, at the same index
-\* and term. A restart empties what the server knows, so the invariant speaks of
-\* the time since the server last started and of nothing before it.
+\* Every entry a server knows committed is in its log, at the same index and term.
+\* A restart empties what the server knows, so the invariant speaks of the time
+\* since the server last started and of nothing before it. It compares two parts of
+\* one state, so an append that replaced the entry in both would pass it, and
+\* KnownCommittedOnlyGrows is what such a step breaks.
 CommittedEntriesStay ==
     \A s \in Servers : IsPrefix(known[s], logs[s])
 
 
-\* The terms of every log never decrease and never exceed the current term, so no
-\* append any leader here could send is refused for its entry terms.
+\* What a server knows committed only grows: a step leaves every entry of it at the
+\* same index and term, or empties it, which only a crash does.
+KnownCommittedOnlyGrows ==
+    [][\A s \in Servers : known'[s] = <<>> \/ IsPrefix(known[s], known'[s])]_vars
+
+
+\* The terms of every log in memory never decrease along it and never exceed the
+\* current term, so no append any leader here could send is refused for its entry
+\* terms. No configuration breaks it, because it rests on no rule that a constant
+\* withdraws: the term never falls, and a leader appends at the current one.
 EntryTermsAdmissible ==
     \A s \in Servers : \A i \in 1..Len(logs[s]) :
         /\ logs[s][i] <= term
@@ -319,9 +341,11 @@ EntryTermsAdmissible ==
 
 
 \* No follower is in a position to refuse the leader's append. It holds while the
-\* first two rules do, and a witness configuration that withdraws the second is
-\* required to break it: the state it reaches is one where an append is due to a
-\* follower and refused, which is why the refusal needs no step of its own.
+\* first two rules do, and a configuration that withdraws the second is required to
+\* break it: the state it reaches is one where an append is due to a follower and
+\* refused, which is why the refusal needs no step of its own. A committed entry
+\* past the end of the leader's log is no conflict, and with the refusal withdrawn
+\* nothing is refused and the statement is empty.
 NoFollowerRefuses ==
     \A f \in Servers : IF leader = NoLeader THEN TRUE ELSE ~Refuses(leader, f)
 
